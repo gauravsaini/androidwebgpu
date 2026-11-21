@@ -1,0 +1,86 @@
+# T747 zygote-sender tap for T747 service-flight-25 — live supervisor-side tap, written as the flight runs
+[   28.459296] init: Sending signal 9 to service 'exec 7 (/system/bin/vdc keymaster earlyBootEnded)' (pid 313) process group...
+[   28.460464] libprocessgroup: Successfully killed process cgroup uid 1000 pid 313 in 0ms
+[   50.137178] init: Sending signal 9 to service 'odsign' (pid 473) process group...
+[   50.173462] libprocessgroup: Successfully killed process cgroup uid 0 pid 473 in 32ms
+[   50.322362] init: Sending signal 9 to service 'exec 11 (/system/bin/fsverity_init --lock)' (pid 477) process group...
+[   57.887772] init: Sending signal 9 to service 'bpfloader' (pid 484) process group...
+[   57.888698] libprocessgroup: Successfully killed process cgroup uid 0 pid 484 in 0ms
+[   79.078610] init: Sending signal 9 to service 'exec 17 (/system/bin/bootstat --set_system_boot_reason)' (pid 589) process group...
+[   79.079836] libprocessgroup: Successfully killed process cgroup uid 1000 pid 589 in 0ms
+[   79.630638] init: Sending signal 9 to service 'exec 18 (/system/bin/flags_health_check BOOT_FAILURE)' (pid 597) process group...
+[   79.631676] libprocessgroup: Successfully killed process cgroup uid 1000 pid 597 in 0ms
+[  179.810310] init: Sending signal 9 to service 'idmap2d' (pid 772) process group...
+[  179.826932] libprocessgroup: Successfully killed process cgroup uid 1000 pid 772 in 15ms
+[  427.574656] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 1224) process group...
+[  427.575976] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1224 in 0ms
+[  427.757778] init: Sending signal 9 to service 'artd' (pid 835) process group...
+[  427.758868] libprocessgroup: Successfully killed process cgroup uid 1082 pid 835 in 0ms
+[  456.333902] init: Sending signal 9 to service 'idmap2d' (pid 1343) process group...
+[  456.345814] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1343 in 11ms
+11-10 23:24:22.986 I/libprocessgroup(  673): Successfully killed process cgroup uid 1037 pid 1392 in 0ms
+[  482.217562] init: Sending signal 9 to service 'idmap2d' (pid 1455) process group...
+[  482.228434] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1455 in 10ms
+[  503.075354] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 1672) process group...
+[  503.089390] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1672 in 13ms
+[  510.453550] init: Sending signal 9 to service 'bootanim' (pid 629) process group...
+[  510.454664] libprocessgroup: Successfully killed process cgroup uid 1003 pid 629 in 0ms
+[  517.393680] init: Sending signal 9 to service 'logd-auditctl' (pid 1796) process group...
+[  521.064924] init: Sending signal 9 to service 'exec 21 (/system/bin/bootstat --record_boot_complete --record_boot_reason --record_time_since_factory_reset -l)' (pid 1795) process group...
+[  521.093696] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1795 in 0ms
+[  527.649010] init: Sending signal 9 to service 'apexd' (pid 323) process group...
+[  527.650056] libprocessgroup: Successfully killed process cgroup uid 0 pid 323 in 0ms
+11-10 23:25:19.018 I/libprocessgroup(  673): Successfully killed process cgroup uid 1002 pid 1538 in 0ms
+[  552.622280] init: Sending signal 9 to service 'zygote' (pid 506) process group...
+[  552.707244] libprocessgroup: Successfully killed process cgroup uid 0 pid 506 in 84ms
+[  554.193824] init: Sending signal 9 to service 'audioserver' (pid 579) process group...
+[  554.234640] libprocessgroup: Successfully killed process cgroup uid 1041 pid 579 in 40ms
+11-10 23:25:49.715 I/Process ( 1642): Sending signal. PID: 1642 SIG: 9
+11-10 23:25:49.878 I/Process ( 1943): Sending signal. PID: 1943 SIG: 9
+11-10 23:25:49.952 I/Process ( 1275): Sending signal. PID: 1275 SIG: 9
+11-10 23:25:49.974 I/Process ( 1931): Sending signal. PID: 1931 SIG: 9
+11-10 23:25:50.053 E/Zygote  (  506): Exit zygote because system server (pid 673) has terminated
+11-10 23:25:50.276 I/Process ( 1266): Sending signal. PID: 1266 SIG: 9
+[  632.595046] init: Sending signal 9 to service 'apexd' (pid 2212) process group...
+[  632.596336] libprocessgroup: Successfully killed process cgroup uid 0 pid 2212 in 0ms
+[  660.631952] init: Sending signal 9 to service 'exec 24 (/system/bin/extra_free_kbytes.sh 10800)' (pid 2320) process group...
+[  660.633452] libprocessgroup: Successfully killed process cgroup uid 0 pid 2320 in 0ms
+[  660.805928] init: Sending signal 9 to service 'idmap2d' (pid 2278) process group...
+[  660.818584] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2278 in 12ms
+[  692.582560] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 2388) process group...
+[  692.583974] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2388 in 0ms
+11-10 23:28:14.706 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1037 pid 2461 in 0ms
+[  714.921576] init: Sending signal 9 to service 'idmap2d' (pid 2534) process group...
+[  714.936864] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2534 in 14ms
+[  734.443410] init: Sending signal 9 to service 'bootanim' (pid 2045) process group...
+[  734.445020] libprocessgroup: Successfully killed process cgroup uid 1003 pid 2045 in 0ms
+[  747.095446] init: Sending signal 9 to service 'exec 25 (/bin/rm -rf /data/per_boot)' (pid 2881) process group...
+[  747.096794] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2881 in 0ms
+11-10 23:29:04.008 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1000 pid 2648 in 333ms
+11-10 23:29:43.174 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10083 pid 2438 in 818ms
+[  852.704214] init: Sending signal 9 to service 'apexd' (pid 2851) process group...
+[  852.705360] libprocessgroup: Successfully killed process cgroup uid 0 pid 2851 in 0ms
+11-10 23:29:58.024 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10083 pid 2438 in 0ms
+11-10 23:30:02.813 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10028 pid 3161 in 1051ms
+11-10 23:30:52.552 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10077 pid 3410 in 0ms
+    00000072'd2acd000-00000072'd2acdfff r--         0      1000  /system/lib64/android.hardware.configstore-utils.so (BuildId: 50b8613d6aaae9cf420af50b7e4835011-10 23:31:07.164 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 3460 in 489ms
+11-10 23:31:09.593 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 3460 in 0ms
+11-10 23:32:02.648 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10083 pid 3689 in 436ms
+      #10 pc 000000000020166c  /system/lib64/libhwui.so (android::uirenderer::renderthread::DrawFrameTask::run()+1500) (BuildId: f1f522b4440ab02c2feff7196d03d9111-10 23:32:10.865 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10083 pid 3689 in 0ms
+11-10 23:32:13.883 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 3733 in 942ms
+11-10 23:32:14.157 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 3733 in 0ms
+11-10 23:34:22.865 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10104 pid 4840 in 1554ms
+11-10 23:36:04.183 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 5160 in 0ms
+11-10 23:36:08.522 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 5273 in 0ms
+11-10 23:36:10.248 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1001 pid 5363 in 161ms
+11-10 23:36:23.656 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10077 pid 5470 in 0ms
+11-10 23:37:28.728 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10077 pid 5851 in 885ms[ 1340.127490] init: Control message: Could not find 'android.hardware.media.c2@1.0::IComponentStore/software' for ctl.interface_start from pid: 286 (/system/bin/hwservicemanager)
+11-10 23:39:01.692 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10077 pid 6288 in 0ms
+11-10 23:39:14.677 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10083 pid 6151 in 900ms
+11-10 23:39:25.865 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10077 pid 6421 in 0ms
+11-10 23:39:30.390 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10073 pid 4483 in 0ms
+11-10 23:39:30.391 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10030 pid 3392 in 0ms
+11-10 23:39:32.173 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1000 pid 3661 in 0ms
+11-10 23:39:32.175 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10052 pid 3565 in 0ms
+11-10 23:39:33.133 I/libprocessgroup( 2181): Successfully killed process cgroup uid 1000 pid 3336 in 0ms
+11-10 23:39:33.134 I/libprocessgroup( 2181): Successfully killed process cgroup uid 10080 pid 3036 in 0ms

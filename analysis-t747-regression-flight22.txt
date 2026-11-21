@@ -1,0 +1,915 @@
+Total lines: 27606 (trailing partial line: 0)
+Total bytes: 3740533
+
+--- ALL T723_PROBE lines (full text) — DECISIVE: 27 line(s) ---
+L356: T723_PROBE: start (EGL dispatch probe, uid 1000)
+L357: [   19.309873] T723_PROBE: start (EGL dispatch probe, uid 1000)
+L359: T723_PROBE: uid=0 euid=0 gid=0 egid=0
+L360: [   19.313883] T723_PROBE: uid=0 euid=0 gid=0 egid=0
+L362: T723_PROBE: setresgid rc=0
+L363: [   19.316637] T723_PROBE: setresgid rc=0
+L365: T723_PROBE: setresuid rc=0
+L366: [   19.318456] T723_PROBE: setresuid rc=0
+L368: T723_PROBE: after uid=1000 euid=1000 gid=1000 egid=1000
+L369: [   19.319750] T723_PROBE: after uid=1000 euid=1000 gid=1000 egid=1000
+L371: T723_PROBE SP3: open timeline fd=-13
+L372: T723_PROBE SP3 DONE control_fd=-999
+L373: T723_PROBE SP1: load_stub rc=0 base=0x7d00d42000 size=52416
+L374: T723_PROBE SP1: create=0x7d00d47c84 dup=0x7d00d47cb0
+L375: T723_PROBE SP1: create sync=0x5001
+L376: T723_PROBE SP1: dup rc=-1
+L377: T723_PROBE SP1: fence_check skip fd=-1
+L378: T723_PROBE SP1 DONE direct_fd=-1
+L379: T723_PROBE SP2: eglGetDisplay=0x3141
+L380: T723_PROBE SP2: eglInitialize ok=1 major=1 minor=4 error=0x3000
+L381: T723_PROBE SP2: create sync=0x5001 error=0x3000
+L382: T723_PROBE SP2: getprocaddress dup=0x7f99f437a8
+L383: T723_PROBE SP2: map addr=0x7f99f437a8 start=0x7f99f3a000 path=/sysimg/system/lib64/libEGL.so
+L384: T723_PROBE SP2: dup rc=-1 error=0x3000
+L385: T723_PROBE SP2: fence_check skip fd=-1
+L386: T723_PROBE SP2 DONE meta_fd=-1
+L387: T723_PROBE DONE drop_ok=1 control_fd=-999 direct_fd=-1 meta_fd=-1
+
+T723_PROBE start lines (probe executed: expect >=1): 2
+lines: 356, 357
+
+T723_PROBE DONE summary lines (expect >=1): 1
+lines: 387
+
+SP1 DONE lines (direct driver call: expect >=1): 1
+lines: 378
+
+SP2 DONE lines (META-EGL dispatch call: expect >=1): 1
+lines: 386
+
+SP3 DONE lines (sw_sync control: expect >=1): 1
+lines: 372
+
+DROP_FAIL lines (expect 0 — results must be uid-1000 context): 0
+lines: 
+
+SP1 RESOLVE_FAIL lines (expect 0): 0
+lines: 
+
+SP2 GETPROCADDRESS_NULL lines (expect 0): 0
+lines: 
+
+--- SP1 dup rc lines (direct-call result): 1 line(s) ---
+L376: T723_PROBE SP1: dup rc=-1
+
+--- SP2 dup rc lines (META-EGL-call result): 1 line(s) ---
+L384: T723_PROBE SP2: dup rc=-1 error=0x3000
+
+--- SP2 resolved-address lines (what META-EGL resolves): 1 line(s) ---
+L382: T723_PROBE SP2: getprocaddress dup=0x7f99f437a8
+
+--- SP1 create-sync lines (direct-call sync handle): 1 line(s) ---
+L375: T723_PROBE SP1: create sync=0x5001
+
+--- SP2 create-sync lines (META-EGL create-sync handle): 1 line(s) ---
+L381: T723_PROBE SP2: create sync=0x5001 error=0x3000
+
+--- SP2 maps_lookup lines (backing file of resolved address): 1 line(s) ---
+L392: [T737] proc unmounted: /proc/self/maps unreadable
+
+maps lines showing the IMAGE libEGL loaded (expect >=1 — LD_LIBRARY_PATH fix proof): 1
+lines: 383
+
+maps lines showing the RAMDISK libEGL loaded (expect 0 — the T736 fallback): 0
+lines: 
+
+--- ALL [T737] early-ramdisk hook lines (full text) — carried forward from T737: 9 line(s) ---
+L346: [T737] mount /sysimg (vda) rc=0
+L348: [T737] INTERP tripwire: toybox alive after /sysimg mount
+L349: [T737] INTERP tripwire rc=0
+L351: [T737] mount /vendor (loop1) rc=0
+L352: [T737] mount debugfs (/sys/kernel/debug) rc=0
+L353: [T737] mount proc (/proc) rc=0
+L390: [T737] t723-probe finished rc=0
+L391: [T737] unmount proc (/proc) rc=0
+L392: [T737] proc unmounted: /proc/self/maps unreadable
+
+mount /sysimg rc=0 lines (expect >=1): 1
+lines: 346
+
+mount /sysimg FAILED lines (expect 0): 0
+lines: 
+
+mount /vendor rc=0 lines (expect >=1): 1
+lines: 351
+
+mount /vendor FAILED lines (expect 0): 0
+lines: 
+
+mount debugfs rc=0 lines (expect >=1): 1
+lines: 352
+
+mount proc rc=0 lines (expect >=1): 1
+lines: 353
+
+unmount proc rc=0 lines (expect >=1 — INIT-PROC-MOUNT-CONFLICT fix): 1
+lines: 391
+
+unmount proc FAILED lines (expect 0): 0
+lines: 
+
+proc-unmounted verification lines (expect >=1): 1
+lines: 392
+
+proc-still-mounted lines (expect 0): 0
+lines: 
+
+t723-probe finished lines (expect >=1): 1
+lines: 390
+
+probe binary missing lines (expect 0): 0
+lines: 
+
+'inaccessible or not found' lines (T723-blindness signature: expect 0 before the init handoff): 0
+lines: 
+
+--- ALL [T739] unmount-before-handoff hook lines (full text) — DECISIVE: 7 line(s) ---
+L524: [T739] unmount /sysimg (vda) rc=0
+L553: [T739] unmount /vendor (loop1) rc=0
+L582: [T739] unmount debugfs (/sys/kernel/debug) rc=0
+L584: [T739] handoff state verified: /sysimg /vendor /sys/kernel/debug unmounted
+L585: [T739] handoff state verified: /data mounted
+L588: [T739] unmount proc (verify) rc=0
+L589: [T739] kernel-init probe done; handing off to Android init
+
+unmount /sysimg rc=0 lines (expect >=1 — T737 wall fix): 1
+lines: 524
+
+unmount /sysimg FAILED lines (expect 0): 0
+lines: 
+
+unmount /vendor rc=0 lines (expect >=1): 1
+lines: 553
+
+unmount /vendor FAILED lines (expect 0): 0
+lines: 
+
+unmount debugfs rc=0 lines (expect >=1): 1
+lines: 582
+
+unmount debugfs FAILED lines (expect 0): 0
+lines: 
+
+handoff-state-verified lines (expect >=1 — T734 state restored): 1
+lines: 584
+
+/data-mounted verification lines (expect >=1): 1
+lines: 585
+
+handoff-state-DIRTY lines (expect 0): 0
+lines: 
+
+handoff-state-UNVERIFIED lines (expect 0): 0
+lines: 
+
+unmount proc (verify) rc=0 lines (expect >=1 — /proc re-scoped): 1
+lines: 588
+
+unmount proc (verify) FAILED lines (expect 0): 0
+lines: 
+
+HANDOFF ABORTED lines (expect 0 — abort means FAIL, first failing link named): 0
+lines: 
+
+T739 handoff lines (expect >=1): 1
+lines: 589
+
+--- ALL [T740] orphaned-script kill hook lines (full text) — DECISIVE: 3 line(s) ---
+L493: [T740] killing orphaned background scripts: t493 pid=202 t501 pid=203
+L494: [T740] t493-probe.sh killed pid=202
+L495: [T740] t501-keystore2-dump.sh killed pid=203
+
+kill-block entry lines (expect >=1): 1
+lines: 493
+
+t493-probe.sh killed lines (expect >=1): 1
+lines: 494
+
+t501-keystore2-dump.sh killed lines (expect >=1): 1
+lines: 495
+
+t493 STILL ALIVE lines (expect 0): 0
+lines: 
+
+t501 STILL ALIVE lines (expect 0): 0
+lines: 
+
+Post-handoff spam (after line 589, expect ~0 if the kill worked):
+  can't create /dev/null post-handoff: 0 (total in UART: 0; T739 flight-14 total was 4480)
+  inaccessible or not found post-handoff: 0 (total in UART: 0; T739 flight-14 total was 337)
+
+--- ALL T734_KERNEL_OK marker lines (full text) — exec-path control: 1 line(s) ---
+L193: [   14.655239] T734_KERNEL_OK
+
+--- ALL [T734] early-ramdisk hook lines (full text) — probe exec + rc: 1 line(s) ---
+L195: [T734] kernel-init probe finished rc=0
+
+T734_KERNEL_OK count (control: expect >=1, early, guest <10 s): 1
+lines: 193
+
+--- ALL T733_PROBE_OK marker lines (full text) — registration: 3 line(s) ---
+L3138: [  277.207822] T733_PROBE_OK
+L14095: [ 1072.330374] T733_PROBE_OK
+L26009: [ 1474.205828] T733_PROBE_OK
+
+--- ALL T728_PROBE_OK marker lines (full text) — registration: 3 line(s) ---
+L3133: [  277.090481] T728_PROBE_OK
+L14093: [ 1071.735749] T728_PROBE_OK
+L26004: [ 1474.048814] T728_PROBE_OK
+
+--- ALL T733_MINIMAL_OK marker lines (full text) — minimal binary under init (expect 0): 0 line(s) ---
+
+--- ALL init service-refusal lines (full text): 2 line(s) ---
+L2532: [  250.665094] init: Could not start service 'vendor.camera-provider-ranchu' as part of class 'hal': File /system/bin/sh(labeled "u:object_r:shell_exec:s0") has incorrect label or no domain transition from u:r:init:s0 to another SELinux domain defined. Have you configured your service correctly? https://source.android.com/security/selinux/device-policy#label_new_services_and_address_denials. Note: this error shows up even in permissive mode in order to make auditing denials possible.
+L14092: [ 1071.238826] init: Command 'start t728probe' action=sys.boot_completed=1 (/system/etc/init/t728probe.rc:13) took 590ms and failed: Could not start service: File /system/bin/t728probe(labeled "u:object_r:system_file:s0") has incorrect label or no domain transition from u:r:init:s0 to another SELinux domain defined. Have you configured your service correctly? https://source.android.com/security/selinux/device-policy#label_new_services_and_address_denials. Note: this error shows up even in permissive mode in order to make auditing denials possible.
+
+init starting service 't728probe' (context only): 0
+lines: 
+
+start-command lines citing t728probe (trigger fired): 1
+lines: 14092
+
+T720_PROBE DONE status=PASS lines (hold requires >=1): 1
+lines: 230
+
+T720_PROBE DONE status=FAIL lines (hold requires 0): 0
+lines: 
+
+T721 fence-log lines (hold requires >=1): 1
+lines: 14631
+
+Invalid present fence lines (hold requires 0): 0
+lines: 
+
+ALL sw_sync lines (context): 290
+lines: 197, 198, 200, 201, 212, 213, 228, 13218, 13229, 13246, 13247, 13274, 13277, 13278, 13301, 13308, 13309, 13310, 13311, 13312, 26892, 26894, 26895, 26896, 26897, 26901, 26902, 26903, 26908, 26909, 26910, 26911, 26912, 26913, 26915, 26916, 26970, 26971, 26972, 26973
+(250 middle lines omitted; count is exact)
+
+T628 REJECT allocate2 lines (hold requires 0): 0
+lines: 
+
+T628 CALL allocate2 lines: 10
+lines: 3528, 3532, 12602, 12606, 12610, 24195, 24199, 24203, 27419, 27598
+
+EPERM lines (hold requires 0): 0
+lines: 
+
+simplefb: mapped lines (hold requires >=1): 1
+lines: 14629
+
+Watchdog KILLING lines (hold requires 0): 0
+lines: 
+
+sys.boot_completed lines (hold requires >=1): 22
+lines: 13688, 13726, 13847, 13853, 13890, 13901, 13904, 13909, 13910, 13911, 14082, 14092, 14424, 14477, 14566, 14607, 14629, 14645, 14663, 14666, 25619, 25648
+
+boot_completed lines: 22
+lines: 13688, 13726, 13847, 13853, 13890, 13901, 13904, 13909, 13910, 13911, 14082, 14092, 14424, 14477, 14566, 14607, 14629, 14645, 14663, 14666, 25619, 25648
+
+FATAL EXCEPTION lines: 4
+lines: 15786, 16115, 16118, 16124
+
+Kernel panic/Oops/BUG lines (hold requires 0): 0
+lines: 
+
+RenderEngine EGL dup-fail lines: 0
+lines: 
+
+driver loaded lines: 5
+lines: 3395, 3946, 13244, 16717, 26693
+
+META-EGL banner lines: 1
+lines: 3400
+
+D/libEGL lines: 5
+lines: 3395, 3946, 13244, 16717, 26693
+
+init parsing the composer rc (fix file present, expect >=1): 0
+lines: 
+
+post-fs-data action lines (fix trigger, expect >=1): 2
+lines: 2055, 2057
+
+--- post-fs-data actions citing the composer rc (full text): 0 line(s) ---
+
+--- chmod 0755 debugfs lines as logged by init (full text; 0 if init does not log the command): 0 line(s) ---
+
+debugfs mount lines (T721 trigger, expect >=1): 0
+lines: 
+
+--- ALL Watchdog KILLING lines (full text) — T741 fixed pattern: 0 line(s) ---
+
+ALL W/Watchdog lines (context): 0
+lines: 
+
+media.c2 one-second waits (preceding distress): 197
+lines: 9979, 10015, 10077, 10126, 10150, 10176, 10187, 10199, 10217, 10251, 10265, 10276, 10301, 10328, 10357, 10411, 10423, 10445, 10464, 10489, 26798, 26855, 26922, 26990, 27016, 27053, 27068, 27092, 27110, 27244, 27266, 27303, 27369, 27394, 27416, 27455, 27472, 27502, 27555, 27582
+(157 middle lines omitted; count is exact)
+
+Camera service unavailable lines (preceding distress): 124
+lines: 8153, 8307, 8435, 8550, 8647, 8762, 8834, 8897, 8987, 9228, 9299, 9308, 9311, 9313, 9315, 9514, 9599, 9666, 9757, 9823, 14976, 14990, 15042, 15098, 15122, 15152, 15189, 15240, 15423, 15445, 15512, 15530, 15573, 15602, 15608, 15615, 15627, 15635, 15642, 15651
+(84 middle lines omitted; count is exact)
+
+gralloc memfd lines (gralloc crash context): 0
+lines: 
+
+tombstone lines (native crash dumps): 664
+lines: 921, 1131, 1132, 1133, 1138, 1139, 1140, 1141, 1142, 1143, 1457, 1458, 1459, 1460, 1461, 1462, 1463, 1464, 1465, 2216, 26968, 26969, 27062, 27103, 27118, 27119, 27120, 27121, 27298, 27341, 27342, 27377, 27379, 27381, 27382, 27383, 27384, 27445, 27446, 27447
+(624 middle lines omitted; count is exact)
+
+system_server start lines (restart count): 0
+lines: 
+
+OnBootPhase_500 lines (first system_server phase): 286
+lines: 8390, 8391, 8392, 8393, 8394, 8395, 8396, 8398, 8399, 8400, 8408, 8409, 8455, 8456, 8463, 8464, 8465, 8466, 8467, 8468, 20913, 20914, 20915, 20916, 20917, 20918, 20919, 20920, 20921, 20922, 20923, 20924, 20925, 20926, 20927, 20928, 20929, 20930, 20931, 20932
+(246 middle lines omitted; count is exact)
+
+OnBootPhase_550 lines: 306
+lines: 9520, 9521, 9522, 9523, 9524, 9525, 9526, 9527, 9528, 9529, 9530, 9531, 9532, 9538, 9539, 9540, 9541, 9542, 9543, 9544, 21744, 21745, 21746, 21747, 21750, 21751, 21752, 21753, 21754, 21757, 21758, 21851, 21852, 21853, 21854, 21855, 21860, 21861, 21862, 21863
+(266 middle lines omitted; count is exact)
+
+OnBootPhase_600 lines (boot reached phase 600): 306
+lines: 11024, 11025, 11026, 11027, 11028, 11029, 11030, 11031, 11032, 11033, 11041, 11042, 11043, 11044, 11045, 11046, 11047, 11048, 11049, 11050, 22265, 22266, 22267, 22268, 22269, 22270, 22271, 22272, 22273, 22278, 22279, 22280, 22281, 22282, 22283, 22284, 22285, 22286, 22287, 22288
+(266 middle lines omitted; count is exact)
+
+ALL system_server lines (context): 317
+lines: 717, 718, 719, 720, 722, 732, 766, 768, 769, 783, 784, 787, 793, 1040, 1041, 1042, 1043, 1085, 1086, 1087, 25474, 25475, 25477, 25479, 25719, 25721, 25778, 25786, 25787, 25913, 26897, 26983, 27032, 27033, 27060, 27102, 27122, 27550, 27585, 27588
+(277 middle lines omitted; count is exact)
+
+storaged not found: 383 (T734 flight-9: 316; T739 flight-14: 492; T740 flight-15: 492; T741 flight-18: 308)
+artd could not be found: 0 (T734 flight-9: 1; T739 flight-14: 6; T740 flight-15: 0; T741 flight-18: 0)
+Waiting for service 'media.metrics': 8 (T734 flight-9: 4; T739 flight-14: 4; T740 flight-15: 8; T741 flight-18: 10)
+
+avc:  denied (two spaces) total: 2912
+avc:  denied for /dev/mem: 6
+avc denied (sensorservice): 18
+
+--- ALL 'exited due to signal 9' death lines (full text) — SIGKILL DECISIVE: 3 line(s) ---
+L13919: 11-10 23:28:30.278 I/Zygote  (  537): Process 1975 exited due to signal 9 (Killed)
+L15606: 11-10 23:30:09.815 I/Zygote  (  537): Process 1885 exited due to signal 9 (Killed)
+L16111: 11-10 23:30:38.232 I/Zygote  (  537): Process 731 exited due to signal 9 (Killed)
+
+--- Zygote failed-to-write lines (full text): 1 line(s) ---
+L16110: 11-10 23:30:38.231 E/Zygote  (  537): Zygote failed to write to system_server FD: Connection refused
+
+lmkd lines (any — killer candidate 1): 19
+lines: 760, 761, 762, 1920, 1921, 1922, 1923, 1924, 1925, 2206, 2207, 2208, 2209, 5955, 6005, 15783, 15784, 18860, 18874
+
+lowmemorykiller lines (killer candidate 1): 7
+lines: 879, 880, 881, 5955, 15783, 15784, 18860
+
+'Low on memory' lines (RAM-pressure signal): 0
+lines: 
+
+onTrimMemory lines (RAM-pressure signal): 0
+lines: 
+
+ActivityManager 'Killing ... system_server' lines (killer candidate 2): 0
+lines: 
+
+'Force finishing' lines (ActivityManager kill reasons): 0
+lines: 
+
+'Process ... has died' lines (ActivityManager death notices): 1
+lines: 10995
+
+'has died' lines (all death notices): 1
+lines: 10995
+
+init 'Sending signal 9 to service system_server' lines (init-killer hypothesis: expect 0): 0
+lines: 
+
+init 'Sending signal 9 to service ...' lines (all init kills — any naming system_server would name the killer): 32
+lines: 708, 753, 828, 968, 1000, 1097, 1367, 1843, 2311, 6306, 6798, 7972, 9440, 12158, 12986, 13238, 13834, 14038, 14076, 15095, 15215, 15339, 18083, 18470, 19617, 19628, 21452, 22793, 25027, 25976, 25993, 27048
+
+--- ALL am_kill lines (full text) — ActivityManager kills; system_server as VICTIM would name the killer: 1 line(s) ---
+L15414: 11-10 23:29:47.194 I/am_kill (  731): [0,1885,com.android.phone,-800,bg anr]
+am_kill victim pids: ['1885'] (flight-18: system_server 678 appears as KILLER, not victim — e.g. L15186 victim 1576)
+
+meminfo lines (guest RAM state around the death): 0
+lines: 
+
+dumpsys meminfo lines: 0
+lines: 
+
+psi lines (pressure-stall info): 1
+lines: 879
+
+memory-pressure lines: 2
+lines: 879, 3374
+
+'show map' lines (RAM state): 0
+lines: 
+
+SIGKILL deaths (all 'exited due to signal 9' lines — mostly routine app kills): 3 line(s); interpolated guest times: [1063.621, 1132.795, 1145.27]
+Distinct pids that exited due to signal 9: ['731', '1885', '1975']
+
+--- ALL 'Exit zygote because system server (pid N) has terminated' lines — SYSTEM_SERVER DEATH IDENTITY: 1 line(s) ---
+L16112: 11-10 23:30:38.233 E/Zygote  (  537): Exit zygote because system server (pid 731) has terminated
+system_server pid(s) that terminated (per Exit-zygote lines): ['731'] (flight-18: ['678' SIGKILL + '2176' SIGSEGV])
+
+'exited due to signal 11' (SIGSEGV) death lines — a SEPARATE death mode from the SIGKILL question (flight-18: pid 2176, L115605): 1
+lines: 13882
+
+--- ALL 'System server process N has been created' lines — REFORK IDENTITY: 2 line(s) ---
+L3961: 01-01 00:04:58.928 I/Zygote  (  537): System server process 731 has been created
+L16930: 11-10 23:32:06.030 I/Zygote  ( 2329): System server process 2437 has been created
+
+Zygote 'Forked child process' lines (refork count): 25
+lines: 3960, 9788, 9842, 10864, 10960, 11534, 12127, 12649, 12862, 12907, 13671, 14952, 15486, 15715, 16929, 22366, 25789, 26054, 26087, 26103, 26137, 26149, 26177, 26279, 27415
+
+system_server created lines (flight-18: pid 2176): 2
+lines: 3961, 16930
+Flood check around death at guest 1063.621s: 256 timestamped lines in +/-60 s = 2.1 lines/s (a kill line naming the pid would still be visible unless the rate is extreme; compare with the flight-18 window)
+Flood check around death at guest 1132.795s: 171 timestamped lines in +/-60 s = 1.4 lines/s (a kill line naming the pid would still be visible unless the rate is extreme; compare with the flight-18 window)
+Flood check around death at guest 1145.270s: 148 timestamped lines in +/-60 s = 1.2 lines/s (a kill line naming the pid would still be visible unless the rate is extreme; compare with the flight-18 window)
+
+--- NAMED start-<probe> failures (expect the t728probe SELinux-label refusals; t733probe must start) ---
+Command 'start t728probe' lines: 1 at [14092]
+Command 'start t733probe' lines: 0 at []
+'Could not start service' lines: 2 at [2532, 14092] (flight-18: 2, L14917 + L27105, both 'start t728probe' SELinux label)
+
+--- ALL 'Could not start service' lines (full text): 2 line(s) ---
+L2532: [  250.665094] init: Could not start service 'vendor.camera-provider-ranchu' as part of class 'hal': File /system/bin/sh(labeled "u:object_r:shell_exec:s0") has incorrect label or no domain transition from u:r:init:s0 to another SELinux domain defined. Have you configured your service correctly? https://source.android.com/security/selinux/device-policy#label_new_services_and_address_denials. Note: this error shows up even in permissive mode in order to make auditing denials possible.
+L14092: [ 1071.238826] init: Command 'start t728probe' action=sys.boot_completed=1 (/system/etc/init/t728probe.rc:13) took 590ms and failed: Could not start service: File /system/bin/t728probe(labeled "u:object_r:system_file:s0") has incorrect label or no domain transition from u:r:init:s0 to another SELinux domain defined. Have you configured your service correctly? https://source.android.com/security/selinux/device-policy#label_new_services_and_address_denials. Note: this error shows up even in permissive mode in order to make auditing denials possible.
+
+Guest kernel time: first=0.0s last=1500.554839s max=1500.554839s
+Dup-fail rate (whole span): 0 / 1500.6s * 1000 = 0.000 per 1000 s (baselines: T721 flight-01 4.058, T721 revert 6.660)
+First sys.boot_completed firing: guest 1044.345s
+Presenting time (guest max - first boot_completed): 456.2s (T734 calibration needs ~40 s to the first dup-fail)
+Dup-fail rate (presenting-time basis): 0 / 456.2s * 1000 = 0.000 per 1000 s — T722 differential criteria: BELOW BOTH baselines 4.058/6.660 = fix works
+Verdict signal: BELOW BOTH BASELINES
+
+--- TOMBSTONE MINING (T743 Step 2) ---
+
+tombstone lines, case-sensitive (T742: 631): 664
+lines: 921, 1131, 1132, 1133, 1138, 1139, 1140, 1141, 1142, 1143, 1457, 1458, 1459, 1460, 1461, 1462, 1463, 1464, 1465, 2216, 26968, 26969, 27062, 27103, 27118, 27119, 27120, 27121, 27298, 27341, 27342, 27377, 27379, 27381, 27382, 27383, 27384, 27445, 27446, 27447
+(624 middle lines omitted; count is exact)
+
+Tombstone lines, capital-T (context): 24
+lines: 6252, 6253, 6254, 6663, 8233, 8531, 9178, 9557, 11066, 11740, 14922, 15155, 19084, 19085, 19583, 20522, 20771, 21081, 21561, 22048, 22471, 25048, 25627, 25731
+
+system_server_watchdog DropBox lines (705 kill: 9 in flight-20; a second entry would name 1960): 7
+lines: 14209, 14621, 14755, 14780, 14805, 14813, 14814
+
+system_server_pre_watchdog DropBox lines (watchdog noticed a slowdown but did not kill): 27
+lines: 6747, 6815, 6816, 6824, 6836, 6837, 6838, 6863, 6894, 11014, 11106, 11108, 11120, 11214, 11215, 11270, 11292, 11293, 24574, 24735, 25315, 25332, 25474, 25475, 25477, 25479, 26983
+
+SYSTEM_TOMBSTONE DropBox lines: 5
+lines: 24110, 24151, 24804, 24874, 26954
+
+tombstone_00 mentions (the ONE tombstone file): 35
+lines: 23041, 23132, 23287, 23330, 23346, 23470, 23471, 23543, 23604, 23897, 23930, 23981, 24050, 24185, 24186, 24283, 24515, 25293, 25294, 25324, 25325, 25330, 25334, 26120, 26165, 26166, 26223, 26224, 26561, 26562, 26813, 26814, 27298, 27341, 27342
+
+tombstone_01+ mentions (expect 0 — only tombstone_00 exists): 0
+lines: 
+
+--- tombstone_00 text-dump header (full text — pid/process/signal identity): 2 line(s) ---
+L23346: ================ CRASH FILE: /data/tombstones/tombstone_00 ================
+L24050: ================ END CRASH FILE: /data/tombstones/tombstone_00 ================
+
+--- ALL CRASH FILE headers (full inventory — every dump the UART carries): 34 line(s) ---
+L6815: ================ CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699658442682.txt.gz ================
+L6894: ãäcM6$>C»§	a¦"¦LÈ41p"u¬U F÷ûsbOM¸Àh X}R4óäÔUI­¦'©ýZM|ÞuÆO_ÝÇÖ:ðèPVÚò|ÜGçïàË>»ÏÉGÞÆGÕßÃ0T1u¼ãª¿ßæ¨¡Îg'?éüIç?Nbm/m 	XÏ/ýµç;Ô^sN!ßÐN/È½«­÷BÊð^}¸1Ae>¸>ôÞ¥6ÖejþôØ³ú÷Ø®&U?]ÄÊÂvÒ2îÆì^¸ÕÆÐ×òF]%ÀMä*q!ïam¨à("]Ç½EçåV#'x<«£'ïü,qçnÝÙÑkÕ<ùûÊLlþ×oÝÉù«0³@+j£ÁÕî%!õöÉ.D	¨tPkå9.ä¹ubá¤àÙK¯¯ÓÙÌ¯îjf¢!© 0GqL¡eKI"_qºm~Sèk£ÌïúäïúêpÛN<<½àõÏ9ãµ4~îqÒk'¢=èY¯[Ð¡l¡C¨î:¡Á	NhðïO3g/Ö8 ñ.8ùC?$"Ùé9ïbNð®ZÚö1^ºïåå»>OChÚX(ü G\`DbbëmPôÑØGÑ	MþÑäûU¾Xåp¢Opràd8Øàú¬ºÈ¼²+ à( üëÍ×râ.4qÇut@Êú=ÀËZÞÇãÐÂy5¡ïËÕ<èÍ3ÎCT$°&mÔÂPÑÎ)[N£ð ^xë]\Ë·Ñùj15ÞjðEý¹#uqÁãË¨§IdìqR»ÓüÅûËcop6èW_wDþÇgãñ£	KhõÎmìÀþ½:â4]½o¥ÌÈÉ³5è³ùïúFa×DÛÁK^SÿÎ¯Ù½ÜEnpyèz×ÉlüW1k Á| ä '9!È~Ù¥çí§ÞZOøHQ{Æ°Ðú:ðºÕBïÛA±s<ðýÍB¸mYÔ;÷íoÆj±²ÞÑGtÈn=0- â}»k»ååÿÿ]  ================ END CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699658442682.txt.gz ================
+L11106: ================ CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699658837606.txt.gz ================
+L11270: ================ END CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699658837606.txt.gz ================
+L13357: ================ CRASH FILE: /data/system/dropbox/system_app_anr@1699658957115.txt ================
+L13478: ================ END CRASH FILE: /data/system/dropbox/system_app_anr@1699658957115.txt ================
+L13668: ================ CRASH FILE: /data/system/dropbox/drop194.tmp ================
+L13669:        ================ END CRASH FILE: /data/system/dropbox/drop194.tmp ================
+L13682: ================ CRASH FILE: /data/system/dropbox/system_app_anr@1699658991654.txt.gz ================
+L13714: ================ END CRASH FILE: /data/system/dropbox/system_app_anr@1699658991654.txt.gz ================
+L14209: ================ CRASH FILE: /data/system/dropbox/system_server_watchdog@1699659023442.txt ================
+L14621: ================ END CRASH FILE: /data/system/dropbox/system_server_watchdog@1699659023442.txt ================
+L23041: ================ CRASH FILE: /data/tombstones/tombstone_00.pb ================
+L23287: ================ END CRASH FILE: /data/tombstones/tombstone_00.pb ================
+L23346: ================ CRASH FILE: /data/tombstones/tombstone_00 ================
+L24050: ================ END CRASH FILE: /data/tombstones/tombstone_00 ================
+L24058: ================ CRASH FILE: /data/system/dropbox/drop65.tmp ================
+L24059:        ================ END CRASH FILE: /data/system/dropbox/drop65.tmp ================
+L24110: ================ CRASH FILE: /data/system/dropbox/SYSTEM_TOMBSTONE@1699659356900.txt.gz ================
+L24151: ================ END CRASH FILE: /data/system/dropbox/SYSTEM_TOMBSTONE@1699659356900.txt.gz ================[ 1412.565106] init: Untracked pid 3095 exited with status 0
+L24283: ================ CRASH FILE: /data/tombstones/tombstone_00.pb1298183654302961852.tmp ================
+L24515: T :&/apex/com.android.runtime/bin/linker64B 778e892cd98f2f60906cdfcbe6d817b0àüÇÚýÇÚ.ýÇÚÿÇÚ (:[anon:thread signal stack]*ÿÇÚ ÿÇÚ (:[anon:arc4random data]( ÿÇÚÀÿÇÚ (:[anon:abort message](ÀÿÇÚàÿÇÚ :[anon:atexit handlers]*àÿÇÚÈÚ (:[anon:arc4random data]ÈÚ ÈÚ :[vvar] ÈÚÀÈÚ 0:[vdso]`ÀÈÚÈÚV (:&/apex/com.android.runtime/bin/linker64B 778e892cd98f2f60906cdfcbe6d817b0ÈÚÀÈÚ (:[anon:.bss]ÀÈÚàÈÚ :[anon:.bss]àÈÚ ÈÚ (:[anon:.bss]Àåüîü (:[stack]	/dev/null	/dev/null	/dev/null/dev/binderfs/bindersocket:[44090]$socket:[44097]	unique_fd  ÕÁ$socket:[44098]	unique_fd ¤ÕÁ ================ END CRASH FILE: /data/tombstones/tombstone_00.pb1298183654302961852.tmp ================
+L24574: ================ CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699659373116.txt.gz ================
+L24735: ================ END CRASH FILE: /data/system/dropbox/system_server_pre_watchdog@1699659373116.txt.gz ================
+L24804: ================ CRASH FILE: /data/system/dropbox/SYSTEM_TOMBSTONE_PROTO_WITH_HEADERS@1699659374888.dat.gz ================
+L24874: ================ END CRASH FILE: /data/system/dropbox/SYSTEM_TOMBSTONE_PROTO_WITH_HEADERS@1699659374888.dat.gz ================[ 1432.717504] init: Control message: Could not find 'android.hardware.media.c2@1.0::IComponentStore/software' for ctl.interface_start from pid: 293 (/system/bin/hwservicemanager)
+L25151: ================ CRASH FILE: /data/system/dropbox/system_app_anr@1699659390028.txt.gz ================
+L25295: ================ END CRASH FILE: /data/system/dropbox/system_app_anr@1699659390028.txt.gz ================
+L25533: ================ CRASH FILE: /data/system/dropbox/system_app_anr@1699659402820.txt.gz ================
+L25575: ================ END CRASH FILE: /data/system/dropbox/system_app_anr@1699659402820.txt.gz ================
+L25660: ================ CRASH FILE: /data/system/dropbox/drop206.tmp ================
+L25712: ================ END CRASH FILE: /data/system/dropbox/drop206.tmp ================
+L25853: ================ CRASH FILE: /data/system/dropbox/system_app_anr@1699659415519.txt.gz ================
+L25901: ================ END CRASH FILE: /data/system/dropbox/system_app_anr@1699659415519.txt.gz ================
+Tombstone lines within +/-200 of system_server death (Exit-zygote L16112): 9 at [15949, 15950, 15968, 16001, 16002, 16009, 16010, 16027, 16028] (flight-20 1960 death: 0)
+
+--- SYSTEM_SERVER_CRASH FILE (T743 — the killer mechanism) ---
+
+system_server_crash DropBox lines: 0
+lines: 
+
+--- KillApplicationHandler lines (the self-kill handler): 0 line(s) ---
+
+NullPointerException lines (all — the storaged/IStoraged one is CAUGHT, the GateKeeper one is fatal): 0
+lines: 
+
+--- reportDeviceSetupComplete lines (the fatal call chain): 0 line(s) ---
+
+KillApplicationHandler lines: 0
+lines: 
+
+--- KMSG STREAM (T743 — kernel lines only) ---
+Kernel-format (kmsg) lines in UART: 2476
+
+kernel 'Out of memory' lines (OOM-killer: expect 0): 0
+lines: 
+
+'Killed process' lines (OOM-killer victim: expect 0): 0
+lines: 
+
+oom-killer lines (expect 0): 0
+lines: 
+
+lowmemorykiller lines (repeated here for the kmsg verdict — kill-decision lines must be 0): 7
+lines: 879, 880, 881, 5955, 15783, 15784, 18860
+
+--- MEMINFO / RAM-PRESSURE STREAM (T743) ---
+
+OomAdjuster 'Not killing cached processes' lines (AM evaluated memory and chose NOT to kill — periodic): 8
+lines: 5085, 5954, 6414, 11006, 11753, 13202, 17976, 18859
+
+memory-pressure lines: 2
+lines: 879, 3374
+
+Mem-Info / MemFree / MemAvailable lines (numeric memory state, if any): 0
+lines: 
+meminfo lines: 0 (flight-20: 0 — RAM pressure unmeasured, not disproven)
+
+--- SIGSEGV INVENTORY (T744 Step 2.2 — every Fatal signal 11) ---
+L13023: 11-10 23:27:46.652 pid=1848 (droid.bluetooth) tid=1848 (droid.bluetooth) fault=0x67750
+L26989: 11-10 23:36:12.632 pid=3022 (droid.bluetooth) tid=3022 (droid.bluetooth) fault=0x9b51e
+Total Fatal signal 11 lines: 2 (flight-21: 10)
+
+RenderThread-cluster fault addr 0x8893 lines (expect 5 — the 0x8893 cluster): 0
+lines: 
+
+RenderThread Fatal signal 11 lines (expect 5): 0
+lines: 
+
+binder-thread Fatal signal 11 lines (the 3235 fault: expect 1): 0
+lines: 
+
+bluetooth Fatal signal 11 lines (expect 4 — independent cluster): 2
+lines: 13023, 26989
+
+--- RENDERTHREAD 0x8893 CLUSTER (T744 — the libhwui defect) ---
+
+createPatternedIndexBuffer #00 pc lines (expect 10 in flight-21: 5 crashes x 2 UART copies — live + tombstone-file dump): 0
+lines: 
+
+AtlasTextOp::onPrepareDraws lines (text path into #00: expect 6 in flight-21 — 2 crashes x 2 copies + ANR-dump copies): 0
+lines: 
+
+refNonAAQuadIndexBuffer lines (quad path into #00: expect 4 in flight-21): 0
+lines: 
+
+LatticeOp NonAALatticeOp lines (quad path caller): 0
+lines: 
+x0=x1=0x8893 register lines: 0 at [] (expect 10 in flight-21 — 5 crashes x 2 UART copies; the same bad value in 4 registers = a corrupted object pointer, not a random wild address)
+
+F/DEBUG RenderThread header lines (expect 10 in flight-21 — 5 crashes x 2 UART copies; debuggerd captures app native crashes): 0
+lines: 
+
+--- SYSTEM_SERVER 3235 BINDER SIGSEGV (T744 Step 2.1 — the dying window) ---
+
+--- 3235 fault line (full text — the ONLY record of the fault itself): 0 line(s) ---
+
+3235 Fatal signal 11 lines (expect 1): 0
+lines: 
+
+'exited due to signal 11' lines (3235 is one of these — signal 11, NOT 9): 1
+lines: 13882
+Dying-window reconstruction: fault or death line NOT FOUND — the 3235 SIGSEGV is ABSENT from this flight (report as such)
+
+--- DYING WINDOWS (T746 — one per system_server pid that died) ---
+pid 731 (signal 9, NO Fatal signal 11 line): death L16112 g=1145.278 — dying window is the +/-200-line neighbourhood in the SYSTEM_SERVER DEATH WINDOW section below
+
+--- DEATH-NOTIFICATION CAUSAL CHAIN (T744 — 4618 death -> 3235 SIGSEGV) ---
+
+4618 death report (the last RenderThread crash, reported 23:38:23.991): 0
+lines: 
+
+'Uncaught exception from death notification' lines (expect 1 in flight-21 — UNIQUE to 4618's death): 0
+lines: 
+
+connectionToken NPE lines (expect 1 — InputManagerService.removeInputChannel:802): 0
+lines: 
+
+removeSpyWindowGestureMonitor lines (the spy-gesture-monitor teardown path): 0
+lines: 
+
+'disposed without first being removed' lines (expect 7 in flight-21 — recurrent fragility; only 4618's case produced the NPE + SIGSEGV): 0
+lines: 
+
+--- WIN DEATH lines for launcher3 (the foreground Quickstep window): 0 line(s) ---
+
+4618 'has died' notice (fg TOP — the foreground launcher): 0
+lines: 
+
+--- TOMBSTONE CAPTURE AUDIT (T744 Step 2.3 — what captures a system_server native crash?) ---
+
+'not an app' lines (expect 3 in flight-21: 1970 + 2x 3235-manager; NONE is for 3235's own crash): 1
+lines: 25731
+
+tombstone_02+ mentions (expect 0 — no tombstone file for 3235): 0
+lines: 
+
+system_server_crash lines (expect 6 in flight-21 = ONE file, pid 1970's GateKeeper-NPE self-kill, L27538-27570, NOT a native crash): 0
+lines: 
+
+F/DEBUG lines (all — app crashes have blocks; 3235 has none): 60
+lines: 15072, 15073, 15074, 15077, 15079, 15080, 15081, 15082, 15083, 15084, 15085, 15087, 15088, 15089, 15093, 15096, 15100, 15101, 15102, 15103, 25587, 25588, 25589, 25590, 25591, 25593, 25596, 25597, 25598, 25599, 25600, 25601, 25602, 25604, 25606, 25608, 25609, 25610, 25611, 25624
+(20 middle lines omitted; count is exact)
+
+SYSTEM_TOMBSTONE DropBox lines (the fingerprint HAL's tombstones): 5
+lines: 24110, 24151, 24804, 24874, 26954
+
+maps lines showing the IMAGE libEGL (the T723 SP2 single map line — NOT a 3235 maps dump): 1
+lines: 383
+Maps for pid 3235: NO /proc/3235/maps dump exists in the UART (the 3235+lib64/maps grep returns only nativeloader/BpfNetMaps log lines) — 0xd1008403 CANNOT be resolved to a library/offset from flight-21. Stated plainly; the faulting-thread stack is the missing evidence.
+
+--- CANDIDATE EXHAUSTION (T744 Step 2.4) ---
+
+OomAdjuster 'Not killing' lines (expect 28 — AM evaluated memory and chose NOT to kill): 8
+lines: 5085, 5954, 6414, 11006, 11753, 13202, 17976, 18859
+
+zero memory-pressure lines (expect 12 in flight-21 — every ANR /proc/pressure/memory block reads all 0.00; no pressure): 2
+lines: 13372, 14216
+
+'Killed process' lines (OOM-killer victim: expect 0): 0
+lines: 
+
+Watchdog KILLING lines (expect 1 in flight-21 — the pid 683 kill, third occurrence of the T742-705 mode; the 3235 death was signal 11, not a watchdog signal 9): 0
+lines: 
+
+kernel binder lines for the faulting thread 4302 (expect 0 — its activity is not in the UART): 0
+lines: 
+
+binder transaction-failed 29189 lines (EINVAL delivery failures on OTHER threads 3235:3235 / 3235:3278, not the faulting thread): 5
+lines: 15086, 23121, 26719, 26720, 27411
+
+--- BLUETOOTH CLUSTER (T744 — independent, recorded) ---
+
+--- bluetooth Fatal signal 11 lines (full text — 4 crashes, 4 distinct addrs): 2 line(s) ---
+L13023: 11-10 23:27:46.652 F/libc    ( 1848): Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x67750 in tid 1848 (droid.bluetooth), pid 1848 (droid.bluetooth)
+L26989: 11-10 23:36:12.632 F/libc    ( 3022): Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x9b51e in tid 3022 (droid.bluetooth), pid 3022 (droid.bluetooth)
+
+bluetooth ANR lines (4321 failed to complete startup, 23:38:22): 0
+lines: 
+
+--- KILL-VERB GREP (T745 Step 2 — DECISIVE, run FIRST) ---
+
+--- ALL 'Killing ' lines (full text) — every ActivityManager kill in the flight: 1 line(s) ---
+L15411: 11-10 23:29:46.996 I/ActivityManager(  731): Killing 1885:com.android.phone/1001 (adj -800): bg anr
+
+'Killing 731' lines (731 as VICTIM — expect 0; a hit names the killer): 0
+lines: 
+
+'Killing ... system_server' lines (expect 0): 0
+lines: 
+
+'Killing ' lines (count — flight-22: exactly 1, L15411 Killing 1885 BY 731): 1
+lines: 15411
+
+am_kill lines naming pid 731 (expect 0 — 731 appears only as KILLER, e.g. flight-22 L15411 victim 1885): 1
+lines: 15414
+
+--- SYSTEM_SERVER DEATH WINDOW (T745 — the death + restart) ---
+system_server death at L16112: 11-10 23:30:38.233 E/Zygote  (  537): Exit zygote because system server (pid 731) has terminated
+  Last line naming pid 731 before the death: L15668 — silence gap 444 lines
+    L15668: 11-10 23:30:18.987 I/crash_dump64( 2247): performing dump of process 731 (target tid = 731)
+  Zygote/init/lmkd/watchdog/composer lines within +/-200 of L16112: 118
+    L15912: 11-10 23:30:37.380 I/android.hardware.graphics.composer@2.1-service(  543):   Unknown command: 121
+    L15913: 11-10 23:30:37.381 I/android.hardware.graphics.composer@2.1-service(  543):   Unknown command: 144
+    L15914: 11-10 23:30:37.381 I/android.hardware.graphics.composer@2.1-service(  543):   BC_TRANSACTION
+    L15915: 11-10 23:30:37.382 I/android.hardware.graphics.composer@2.1-service(  543): Size of receive buffer: 256, needRead: true, doReceive: true
+    L15916: 11-10 23:30:37.382 I/android.hardware.graphics.composer@2.1-service(  543): About to read/write, write size = 76
+    L15917: 11-10 23:30:37.443 I/android.hardware.graphics.composer@2.1-service(  543): Finished read/write, write size = 76
+    L15918: 11-10 23:30:37.443 I/android.hardware.graphics.composer@2.1-service(  543): Our err: 0x0, write consumed: 76 (of 76), read consumed: 8
+    L15925: 11-10 23:30:37.446 I/android.hardware.graphics.composer@2.1-service(  543): Remaining data size: 0
+    L15926: 11-10 23:30:37.446 I/android.hardware.graphics.composer@2.1-service(  543): Received commands from driver: 0000720c 00007206   '.r...r..'
+    L15927: 11-10 23:30:37.447 I/android.hardware.graphics.composer@2.1-service(  543):   BR_NOOP
+    L15928: 11-10 23:30:37.463 I/android.hardware.graphics.composer@2.1-service(  543):   BR_TRANSACTION_COMPLETE
+    L15929: 11-10 23:30:37.464 I/android.hardware.graphics.composer@2.1-service(  543): Processing waitForResponse Command: BR_NOOP
+    L15930: 11-10 23:30:37.464 I/android.hardware.graphics.composer@2.1-service(  543): Size of receive buffer: 0, needRead: false, doReceive: true
+    L15931: 11-10 23:30:37.464 I/android.hardware.graphics.composer@2.1-service(  543): Processing waitForResponse Command: BR_TRANSACTION_COMPLETE
+    L15932: 11-10 23:30:37.465 I/android.hardware.graphics.composer@2.1-service(  543): BC_REPLY thr 0x7a501664f8 / obj 518814808384: Parcel(
+    L15934: 11-10 23:30:37.550 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000000: 00000000 00000000 00000000 0000001c '................'
+    L15935: 11-10 23:30:37.551 I/android.hardware.graphics.composer@2.1-service(  543): Finished read/write, write size = 12
+    L15936: 11-10 23:30:37.551 I/android.hardware.graphics.composer@2.1-service(  543): Our err: 0x0, write consumed: 12 (of 12), read consumed: 72
+    L15941: 11-10 23:30:37.553 I/android.hardware.graphics.composer@2.1-service(  543): Remaining data size: 0
+    L15943: 11-10 23:30:37.554 I/android.hardware.graphics.composer@2.1-service(  543): Received commands from driver:
+    L15944: 11-10 23:30:37.555 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000000: 0000720c 80407202 cbc5b940 00000078 '.r...r@.@...x...'
+    L15945: 11-10 23:30:37.556 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000010: 3bc58e50 00000078 00000017 00000010 'P..;x...........'
+    L15946: 11-10 23:30:37.556 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000020: 0000028f 000003e8 0000008c 00000000 '................'
+    L15947: 11-10 23:30:37.556 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000030: 00000008 00000000 b9dea0a8 00000077 '............w...'
+    L15948: 11-10 23:30:37.557 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000040: b9dea138 00000077                   '8...w...        '
+    L15949: [ 1143.418488] type=1400 audit(1699659092.420:826): avc:  denied  { read } for  comm="logcat_streamer" name="tombstones" dev="loop2" ino=16396 scontext=u:r:kern
+    L15950: [ 1143.420674] type=1400 audit(1699659092.420:827): avc:  denied  { open } for  comm="logcat_streamer" path="/data/tombstones" dev="loop2" ino=16396 scontext=u:
+    L15951: 11-10 23:30:37.557 I/android.hardware.graphics.composer@2.1-service(  543):   BR_NOOP
+    L15955: 11-10 23:30:37.557 I/android.hardware.graphics.composer@2.1-service(  543):   BR_TRANSACTION: target.ptr=518814808384 (cookie 516398878288)
+    L15956: 11-10 23:30:37.557 I/android.hardware.graphics.composer@2.1-service(  543):     code=0x00000017, flags=0x10
+    L15957: 11-10 23:30:37.562 I/android.hardware.graphics.composer@2.1-service(  543):     data=514219483304 (0x8c bytes)
+    L15959: 11-10 23:30:37.563 I/android.hardware.graphics.composer@2.1-service(  543):     offsets=514219483448 (0x8 bytes)
+    L15960: 11-10 23:30:37.565 I/android.hardware.graphics.composer@2.1-service(  543): Processing top-level Command: BR_NOOP
+    L15961: 11-10 23:30:37.566 I/android.hardware.graphics.composer@2.1-service(  543): Size of receive buffer: 0, needRead: false, doReceive: true
+    L15962: 11-10 23:30:37.566 I/android.hardware.graphics.composer@2.1-service(  543): Processing top-level Command: BR_TRANSACTION
+    L15968: [ 1143.535741] type=1400 audit(1699659092.420:828): avc:  denied  { getattr } for  comm="logcat_streamer" path="/data/tombstones" dev="loop2" ino=16396 scontext
+    L15972: 11-10 23:30:37.569 I/android.hardware.graphics.composer@2.1-service(  543): BR_TRANSACTION thr 0x77b8ce7c70 / obj 518814808384 / code 0x00000017: Parcel(
+    L15973: 11-10 23:30:37.570 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000000: 72646e61 2e64696f 64726168 65726177 'android.hardware'
+    L15974: 11-10 23:30:37.570 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000010: 6172672e 63696870 6f632e73 736f706d '.graphics.compos'
+    L15975: 11-10 23:30:37.571 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000020: 32407265 3a3a312e 6d6f4349 65736f70 'er@2.1::ICompose'
+    L15976: 11-10 23:30:37.571 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000030: 696c4372 00746e65 00000004 70742a85 'rClient......*tp'
+    L15977: 11-10 23:30:37.572 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000040: 00000000 b9dea140 00000077 00000010 '....@...w.......'
+    L15978: 11-10 23:30:37.572 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000050: 00000000 00000000 00000000 00000000 '................'
+    L15979: 11-10 23:30:37.573 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000060: 00000000 70742a85 00000001 00000000 '.....*tp........'
+    L15980: 11-10 23:30:37.573 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000070: 00000000 00000000 00000000 00000000 '................'
+    L15981: 11-10 23:30:37.573 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000080: 00000000 00000000 00000000          '............    '
+    L15982: 11-10 23:30:37.574 I/android.hardware.graphics.composer@2.1-service(  543):   Object #0 @ 0x3c (buffer size 16):
+    L15984: 11-10 23:30:37.574 I/android.hardware.graphics.composer@2.1-service(  543):     0x00000000: 00000000 00000000 00000000 00000000 '................')
+    L15985: 11-10 23:30:37.581 I/android.hardware.graphics.composer@2.1-service(  543): Data addr = android.hardware.graphics.composer@2.1::IComposerClient, offsets addr=0x
+    L15992: [ 1143.752975] type=1400 audit(1699659092.720:829): avc:  denied  { ioctl } for  comm="HwBinder:543_1" path="/sys/kernel/debug/sync/sw_sync" dev="debugfs" ino=7
+    L16001: 11-10 23:31:32.420 I/auditd  (  217): type=1400 audit(0.0:826): avc:  denied  { read } for  comm="logcat_streamer" name="tombstones" dev="loop2" ino=16396 scont
+    L16002: 11-10 23:31:32.420 I/logcat_streamer(  217): type=1400 audit(0.0:826): avc:  denied  { read } for  name="tombstones" dev="loop2" ino=16396 scontext=u:r:kernel:s
+    L16009: 11-10 23:31:32.420 I/auditd  (  217): type=1400 audit(0.0:827): avc:  denied  { open } for  comm="logcat_streamer" path="/data/tombstones" dev="loop2" ino=16396
+    L16010: 11-10 23:31:32.420 I/logcat_streamer(  217): type=1400 audit(0.0:827): avc:  denied  { open } for  path="/data/tombstones" dev="loop2" ino=16396 scontext=u:r:ke
+    L16020: [ 1144.470998] type=1400 audit(1699659093.420:831): avc:  denied  { dac_read_search } for  comm="logcat_streamer" capability=2  scontext=u:r:kernel:s0 tcontext=
+    L16027: 11-10 23:31:32.420 I/auditd  (  217): type=1400 audit(0.0:828): avc:  denied  { getattr } for  comm="logcat_streamer" path="/data/tombstones" dev="loop2" ino=16
+    L16028: 11-10 23:31:32.420 I/logcat_streamer(  217): type=1400 audit(0.0:828): avc:  denied  { getattr } for  path="/data/tombstones" dev="loop2" ino=16396 scontext=u:r
+    L16049: 11-10 23:30:37.624 I/android.hardware.graphics.composer@2.1-service(  543): Sending commands to driver:
+    L16050: 11-10 23:30:37.625 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000000: 40486312 ffffffff 00000000 00000000 '.cH@............'
+    L16051: 11-10 23:30:37.625 I/android.hardware.graphics.composer@2.1-service(  543):   0x00000010: 00000000 00000000 00000000 00000000 '................'
+  Next system_server creation after the death: L16930 (flight-22: L16930, ~88 s after the death)
+
+--- ZYGOTE SIGNAL-9 (T745 — the second unexplained signal-9) ---
+
+--- ALL init 'Service zygote received signal 9' lines (full text — the sender is NOT named; a hit here is the recurrence): 1 line(s) ---
+L15094: [ 1090.913725] init: Service 'zygote' (pid 537) received signal 9
+
+--- ALL init 'Sending signal 9 to service zygote' lines (full text): 1 line(s) ---
+L15095: [ 1090.914595] init: Sending signal 9 to service 'zygote' (pid 537) process group...
+
+--- ALL libprocessgroup cgroup-kill lines (full text): 32 line(s) ---
+L709: [   79.656303] libprocessgroup: Successfully killed process cgroup uid 0 pid 222 in 3ms
+L754: [   86.720074] libprocessgroup: Successfully killed process cgroup uid 0 pid 287 in 14ms
+L829: [  100.851253] libprocessgroup: Successfully killed process cgroup uid 1000 pid 307 in 52ms
+L970: [  109.046942] libprocessgroup: Successfully killed process cgroup uid 1000 pid 324 in 1ms
+L1001: [  110.803346] libprocessgroup: Successfully killed process cgroup uid 1036 pid 331 in 13ms
+L1368: [  144.303744] libprocessgroup: Successfully killed process cgroup uid 0 pid 477 in 1ms
+L1844: [  163.946056] libprocessgroup: Successfully killed process cgroup uid 0 pid 481 in 32ms
+L2312: [  196.054004] libprocessgroup: Successfully killed process cgroup uid 0 pid 494 in 6ms
+L6307: [  402.338137] libprocessgroup: Successfully killed process cgroup uid 1000 pid 876 in 113ms
+L6799: [  494.644092] libprocessgroup: Successfully killed process cgroup uid 0 pid 1011 in 1ms
+L7973: [  822.603394] libprocessgroup: Successfully killed process cgroup uid 1082 pid 1018 in 0ms
+L9441: [  847.510986] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1496 in 1ms
+L12159: [  910.298489] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1798 in 43ms
+L12987: [  977.025362] libprocessgroup: Successfully killed process cgroup uid 1003 pid 713 in 49ms
+L13239: [ 1003.967895] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2023 in 7ms
+L13835: [ 1058.946941] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2221 in 30ms
+L14039: [ 1068.454426] libprocessgroup: Successfully killed process cgroup uid 1036 pid 2257 in 1ms
+L14077: [ 1070.519109] libprocessgroup: Successfully killed process cgroup uid 0 pid 2260 in 55ms
+L15099: [ 1091.105442] libprocessgroup: Successfully killed process cgroup uid 0 pid 537 in 189ms
+L15223: [ 1094.935462] libprocessgroup: Successfully killed process cgroup uid 1041 pid 651 in 57ms
+L15326: 11-10 23:30:39.120 I/auditd  (  543): type=1400 audit(0.0:807): avc:  denied  { ioctl } for  comm="HwBinder:543_1" path="/sys/kernel/debug/sync/sw_sync" dev="debugfs" ino=7480 ioctlcmd=0x5701 scontext=u:r:hal_graphics_composer_default:s0 tcontext=u:object_r:debugfs:s0 tclass=file permissive=1[ 1099.758740] libprocessgroup: Successfully killed process cgroup uid 0 pid 332 in 36ms
+L15342: 11-10 23:29:36.092 W/libc    (  293): Unable to set property "ctl.interface_start" to "android.hardware.media.c2@1.0::IComponentStore/software": error code: 0x20[ 1100.135468] libprocessgroup: Successfully killed process cgroup uid 1041 pid 585 in 40ms
+L18084: [ 1248.236858] libprocessgroup: Successfully killed process cgroup uid 0 pid 2477 in 1ms
+L18471: [ 1287.639212] libprocessgroup: Successfully killed process cgroup uid 0 pid 2607 in 1ms
+L19618: [ 1317.370119] libprocessgroup: Successfully killed process cgroup uid 0 pid 2698 in 0ms
+L19630: [ 1317.474686] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2652 in 10ms
+L21453: [ 1352.578945] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2774 in 3ms
+L22794: [ 1379.088664] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2862 in 42ms
+L25028: [ 1439.629901] libprocessgroup: Successfully killed process cgroup uid 1003 pid 2315 in 0ms
+L25977: [ 1472.774607] libprocessgroup: Successfully killed process cgroup uid 1036 pid 3413 in 1ms
+L25994: [ 1473.743596] libprocessgroup: Successfully killed process cgroup uid 0 pid 3416 in 0ms
+L27049: [ 1492.562465] libprocessgroup: Successfully killed process cgroup uid 0 pid 3276 in 0ms
+L709: [   79.656303] libprocessgroup: Successfully killed process cgroup uid 0 pid 222 in 3ms
+L754: [   86.720074] libprocessgroup: Successfully killed process cgroup uid 0 pid 287 in 14ms
+L829: [  100.851253] libprocessgroup: Successfully killed process cgroup uid 1000 pid 307 in 52ms
+L970: [  109.046942] libprocessgroup: Successfully killed process cgroup uid 1000 pid 324 in 1ms
+L1001: [  110.803346] libprocessgroup: Successfully killed process cgroup uid 1036 pid 331 in 13ms
+L1368: [  144.303744] libprocessgroup: Successfully killed process cgroup uid 0 pid 477 in 1ms
+L1844: [  163.946056] libprocessgroup: Successfully killed process cgroup uid 0 pid 481 in 32ms
+L2312: [  196.054004] libprocessgroup: Successfully killed process cgroup uid 0 pid 494 in 6ms
+L6307: [  402.338137] libprocessgroup: Successfully killed process cgroup uid 1000 pid 876 in 113ms
+L6799: [  494.644092] libprocessgroup: Successfully killed process cgroup uid 0 pid 1011 in 1ms
+L7973: [  822.603394] libprocessgroup: Successfully killed process cgroup uid 1082 pid 1018 in 0ms
+L9441: [  847.510986] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1496 in 1ms
+L12159: [  910.298489] libprocessgroup: Successfully killed process cgroup uid 1000 pid 1798 in 43ms
+L12987: [  977.025362] libprocessgroup: Successfully killed process cgroup uid 1003 pid 713 in 49ms
+L13239: [ 1003.967895] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2023 in 7ms
+L13835: [ 1058.946941] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2221 in 30ms
+L14039: [ 1068.454426] libprocessgroup: Successfully killed process cgroup uid 1036 pid 2257 in 1ms
+L14077: [ 1070.519109] libprocessgroup: Successfully killed process cgroup uid 0 pid 2260 in 55ms
+L15099: [ 1091.105442] libprocessgroup: Successfully killed process cgroup uid 0 pid 537 in 189ms
+L15223: [ 1094.935462] libprocessgroup: Successfully killed process cgroup uid 1041 pid 651 in 57ms
+L15326: 11-10 23:30:39.120 I/auditd  (  543): type=1400 audit(0.0:807): avc:  denied  { ioctl } for  comm="HwBinder:543_1" path="/sys/kernel/debug/sync/sw_sync" dev="debugfs" ino=7480 ioctlcmd=0x5701 scontext=u:r:hal_graphics_composer_default:s0 tcontext=u:object_r:debugfs:s0 tclass=file permissive=1[ 1099.758740] libprocessgroup: Successfully killed process cgroup uid 0 pid 332 in 36ms
+L15342: 11-10 23:29:36.092 W/libc    (  293): Unable to set property "ctl.interface_start" to "android.hardware.media.c2@1.0::IComponentStore/software": error code: 0x20[ 1100.135468] libprocessgroup: Successfully killed process cgroup uid 1041 pid 585 in 40ms
+L18084: [ 1248.236858] libprocessgroup: Successfully killed process cgroup uid 0 pid 2477 in 1ms
+L18471: [ 1287.639212] libprocessgroup: Successfully killed process cgroup uid 0 pid 2607 in 1ms
+L19618: [ 1317.370119] libprocessgroup: Successfully killed process cgroup uid 0 pid 2698 in 0ms
+L19630: [ 1317.474686] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2652 in 10ms
+L21453: [ 1352.578945] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2774 in 3ms
+L22794: [ 1379.088664] libprocessgroup: Successfully killed process cgroup uid 1000 pid 2862 in 42ms
+L25028: [ 1439.629901] libprocessgroup: Successfully killed process cgroup uid 1003 pid 2315 in 0ms
+L25977: [ 1472.774607] libprocessgroup: Successfully killed process cgroup uid 1036 pid 3413 in 1ms
+L25994: [ 1473.743596] libprocessgroup: Successfully killed process cgroup uid 0 pid 3416 in 0ms
+L27049: [ 1492.562465] libprocessgroup: Successfully killed process cgroup uid 0 pid 3276 in 0ms
+... (12 middle lines omitted; count is exact)
+
+ZygoteInit START lines (the '>>>>>> START ... ZygoteInit' form; flight-22: exactly 2 — 537 at boot L2332, 2329 after the death L16131; a third would mean a zygote restart): 2
+lines: 2332, 16131
+
+'started service zygote' lines (flight-22: 0 after guest 1090.9 — the zygote was never restarted by init): 0
+lines: 
+
+Zygote 'Forked child process' lines (flight-22: 2223 + 2281 forked by 537 AFTER its signal-9 — the paradox): 25
+lines: 3960, 9788, 9842, 10864, 10960, 11534, 12127, 12649, 12862, 12907, 13671, 14952, 15486, 15715, 16929, 22366, 25789, 26054, 26087, 26103, 26137, 26149, 26177, 26279, 27415
+
+--- ZYGOTE SENDER (T746 — per event pid) ---
+zygote-signal-9 events: 1 [(15094, '537')]
+  event pid 537 (L15094): Sending-signal lines naming it: 1 [15095]; cgroup-kill lines for it: 1 [15099]
+
+--- WATCHDOG DUMP (T745 — the blocked main thread) ---
+
+--- ALL 'Blocked in handler' lines (full text — the Watchdog's own distress signal): 5 line(s) ---
+L13051: 11-10 23:27:48.271 I/watchdog(  731): Blocked in handler on  on main thread (main) for 94s
+L13409:     subject: "Blocked in handler on  on main thread (main) for 30s"
+L13415:     subject: "Blocked in handler on  on main thread (main) for 94s"
+L14268: Subject: Blocked in handler on  on main thread (main) for 94s
+L14274:     subject: "Blocked in handler on  on main thread (main) for 30s"
+
+--- ALL system_server_watchdog DropBox lines (full text — a second entry for a new pid would name a Watchdog kill): 7 line(s) ---
+L14209: ================ CRASH FILE: /data/system/dropbox/system_server_watchdog@1699659023442.txt ================
+L14621: ================ END CRASH FILE: /data/system/dropbox/system_server_watchdog@1699659023442.txt ================
+L14755: [ 1081.914083] type=1400 audit(1699659024.788:785): avc:  denied  { read } for  comm="logcat_streamer" name="system_server_watchdog@1699659023442.txt" dev="loop2" ino=513 scontext=u:r:kernel:s0 tcontext=u:object_r:dropbox_data_file:s0 tclass=file permissive=1
+L14780: [ 1082.100751] type=1400 audit(1699659024.788:786): avc:  denied  { open } for  comm="logcat_streamer" path="/data/system/dropbox/system_server_watchdog@1699659023442.txt" dev="loop2" ino=513 scontext=u:r:kernel:s0 tcontext=u:object_r:dropbox_data_file:s0 tclass=file permissive=1
+L14805: 11-10 23:30:24.788 I/logcat_streamer(  217): type=1400 audit(0.0:785): avc:  denied  { read } for  name="system_server_watchdog@1699659023442.txt" dev="loop2" ino=513 scontext=u:r:kernel:s0 tcontext=u:object_r:dropbox_data_file:s0 tclass=file permissive=1
+L14813: 11-10 23:30:24.788 I/auditd  (  217): type=1400 audit(0.0:786): avc:  denied  { open } for  comm="logcat_streamer" path="/data/system/dropbox/system_server_watchdog@1699659023442.txt" dev="loop2" ino=513 scontext=u:r:kernel:s0 tcontext=u:object_r:dropbox_data_file:s0 tclass=file permissive=1
+L14814: 11-10 23:30:24.788 I/logcat_streamer(  217): type=1400 audit(0.0:786): avc:  denied  { open } for  path="/data/system/dropbox/system_server_watchdog@1699659023442.txt" dev="loop2" ino=513 scontext=u:r:kernel:s0 tcontext=u:object_r:dropbox_data_file:s0 tclass=file permissive=1
+
+'Slow delivery took' lines (main-thread backlog — flight-22: L13089 600132ms AutoCorker; recurs in 2437): 18
+lines: 6751, 10212, 10747, 11375, 13089, 13512, 15153, 15162, 15315, 15365, 21832, 22200, 24560, 25879, 26788, 27045, 27101, 27252
+
+'Slow dispatch took' lines (main-thread backlog — flight-22: L15150 25033ms, L13493 8052ms): 124
+lines: 6227, 6314, 6372, 6415, 6479, 6694, 6699, 6749, 9838, 9852, 10184, 10271, 10746, 10750, 10751, 10771, 10863, 10874, 10887, 10934, 25738, 25755, 25788, 25794, 25809, 25876, 25890, 26067, 26425, 26786, 26870, 27070, 27072, 27084, 27130, 27204, 27248, 27358, 27366, 27444
+(84 middle lines omitted; count is exact)
+
+half_watchdog lines (30 s CriticalEventLog marker): 2
+lines: 13408, 14273
+
+zero memory-pressure lines (flight-22: the watchdog dump's /proc/pressure/memory reads all 0.00 — OOM ruled out WITH NUMBERS): 2
+lines: 13372, 14216
+
+tombstoned intercepts for pid 731 (flight-22: L15140-15143 native-backtrace intercept, failed 'due to input' — Watchdog dump activity, same capture gap as 3235): 10
+lines: 6509, 10170, 13932, 14801, 14879, 14898, 15305, 15368, 15461, 15480
+
+Watchdog KILLING lines (expect 0 in flight-22 — the kill line is ABSENT; a hit here names the killer): 0
+lines: 
+
+--- T744 CHAIN NON-RECURRENCE (T745 — summary) ---
+
+connectionToken NPE lines (flight-22: 0 — the 3235 trigger did not recur): 0
+lines: 
+
+createPatternedIndexBuffer lines (flight-22: 0 — no RenderThread cluster): 0
+lines: 
+
+0x8893 fault-addr lines (flight-22: 0): 0
+lines: 
+
+binder-thread Fatal signal 11 lines (flight-22: 0 — no binder SIGSEGV): 0
+lines: 
+
+'disposed without first being removed' lines (flight-22: 0): 0
+lines: 
+
+--- 1090S WINDOW (T747 — per zygote-signal-9 event) ---
+bootanim 'starting service' lines (whole flight): 2 [(3540, 288.515), (15078, 1089.634)]
+SurfaceFlinger ctl.start for bootanim lines (whole flight): 2 [(3563, 288.854), (15092, 1090.822)]
+zygote-signal-9 events with interpolated guest times: [(15094, '537', 1090.914)]
+  bootanim start L3540 g=288.515: zygote event within 5 s after: NO (control case — restart without an event)
+  bootanim start L15078 g=1089.634: zygote event within 5 s after: YES [1090.914]
+  event pid 537 L15094 g=1090.914 window [1070.9, 1150.9]: bootanim starts [(15078, 1089.634)]; SF ctl.start [(15092, 1090.822)]; binder-shedding lines 11 [(15052, 1087.928), (15053, 1087.931), (15055, 1088.018), (15057, 1088.064), (15058, 1088.078), (15059, 1088.079), (15060, 1088.079), (15061, 1088.118), (15062, 1088.12), (15075, 1089.577)]; system_server deaths [(16112, 1145.278)]; init zygote group-kill [(15095, 1090.915)]
+
+--- CRASH-FILE TIMESTAMP CHECK (T747 — T746 lesson) ---
+system_server_crash@ files in WHOLE UART: 0 []
+  death Exit-zygote L16112 pid 731 wall-ms 1699659038233: crash files within +/-120 s: 0 [] — no crash file in window
+
+=== REPORT COMPLETE ===

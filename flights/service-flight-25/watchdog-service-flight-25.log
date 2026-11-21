@@ -1,0 +1,357 @@
+# T747 watchdog tap for T747 service-flight-25 ‚Äî live supervisor-side tap, written as the flight runs
+01-01 00:02:50.690 W/Looper  (  673): Slow dispatch took 226ms android.fg h=android.os.Handler c=com.android.server.om.OverlayManagerService$$ExternalSyntheticLambda0@4c00001 m=0
+11-10 23:19:40.383 W/Looper  (  673): Slow dispatch took 122ms android.ui h=android.os.Handler c=android.os.Handler$BlockingRunnable@4320cc7 m=0
+11-10 23:19:41.092 W/Looper  (  673): Slow dispatch took 128ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@52af25a m=0
+11-10 23:23:48.400 W/Looper  (  673): Slow delivery took 217ms android.fg h=com.android.server.pm.permission.PermissionManagerServiceImpl$OnPermissionChangeListeners c=null m=1
+11-10 23:23:48.871 W/Looper  (  673): Slow dispatch took 271ms android.fg h=android.os.Handler c=<recycled PooledLambda@6e14e15> m=0
+11-10 23:23:49.311 W/Looper  (  673): Slow dispatch took 141ms android.fg h=android.os.Handler c=<recycled PooledLambda@3de68ef> m=0
+11-10 23:23:53.061 W/Looper  (  673): Slow dispatch took 139ms android.perm h=android.os.Handler c=com.android.internal.infra.ServiceConnector$Impl$$ExternalSyntheticLambda2@6f48d23 m=0
+11-10 23:24:05.059 W/Looper  ( 1266): Slow dispatch took 2736ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:06.297 W/Looper  ( 1266): Slow delivery took 3184ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:06.297 W/Looper  ( 1266): Slow dispatch took 1237ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:17.910 W/Looper  (  673): Slow dispatch took 167ms android.fg h=android.os.Handler c=<recycled PooledLambda@d79cdcd> m=0
+11-10 23:24:18.032 W/Looper  (  673): Slow dispatch took 117ms android.fg h=android.os.Handler c=<recycled PooledLambda@658d193> m=0
+11-10 23:24:18.033 W/Looper  (  673): Slow delivery took 286ms android.fg h=android.os.Handler c=<recycled PooledLambda@e5e35d0> m=0
+11-10 23:24:18.204 W/Looper  (  673): Slow dispatch took 117ms android.fg h=android.os.Handler c=<recycled PooledLambda@658d193> m=0
+11-10 23:24:18.438 W/Looper  (  673): Slow dispatch took 150ms android.fg h=android.os.Handler c=<recycled PooledLambda@16279c9> m=0
+11-10 23:24:18.575 W/Looper  (  673): Slow dispatch took 137ms android.fg h=android.os.Handler c=<recycled PooledLambda@27f48ce> m=0
+11-10 23:24:18.830 W/Looper  (  673): Slow dispatch took 102ms android.fg h=android.os.Handler c=<recycled PooledLambda@5b4f3ef> m=0
+11-10 23:24:19.329 W/Looper  (  673): Slow dispatch took 267ms android.fg h=android.os.Handler c=<recycled PooledLambda@d6c90a9> m=0
+11-10 23:24:19.446 W/Looper  (  673): Slow dispatch took 116ms android.fg h=android.os.Handler c=<recycled PooledLambda@15b15cf> m=0
+11-10 23:24:19.808 W/Looper  (  673): Slow dispatch took 361ms android.fg h=android.os.Handler c=<recycled PooledLambda@d79cdcd> m=0
+11-10 23:24:20.026 W/Looper  (  673): Slow dispatch took 199ms android.fg h=android.os.Handler c=<recycled PooledLambda@a77254> m=0
+11-10 23:24:20.337 W/Looper  (  673): Slow dispatch took 159ms android.fg h=android.os.Handler c=runnable@47882f2(com.android.server.pm.permission.PermissionManagerServiceImpl@861ad43,com.android.deskclock,0) m=0
+11-10 23:24:21.052 W/Looper  (  673): Slow dispatch took 105ms android.fg h=android.os.Handler c=<recycled PooledLambda@ae5f41c> m=0
+11-10 23:24:22.175 W/Looper  (  673): Slow dispatch took 313ms android.fg h=android.os.Handler c=<recycled PooledLambda@36aff59> m=0
+11-10 23:24:23.257 W/Looper  (  673): Slow dispatch took 265ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=null m=32
+11-10 23:24:23.271 W/Looper  (  673): Slow delivery took 264ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@59f02e1 m=0
+11-10 23:24:23.344 W/Looper  (  673): Slow dispatch took 1168ms android.fg h=android.os.Handler c=<recycled PooledLambda@af1a590> m=0
+11-10 23:24:23.645 W/Looper  (  673): Slow dispatch took 126ms android.fg h=android.os.Handler c=<recycled PooledLambda@dc404aa> m=0
+11-10 23:24:24.049 W/Looper  (  673): Slow dispatch took 111ms android.fg h=android.os.Handler c=<recycled PooledLambda@f09afe3> m=0
+11-10 23:24:25.713 W/Looper  (  673): Slow dispatch took 305ms android.fg h=android.os.Handler c=com.android.server.location.gnss.GnssLocationProvider$$ExternalSyntheticLambda8@39694e8 m=0
+11-10 23:24:25.727 W/Looper  (  673): Slow delivery took 298ms android.fg h=android.os.Handler c=com.android.server.location.gnss.GnssVisibilityControl$$ExternalSyntheticLambda3@6136d8a m=0
+11-10 23:24:32.789 W/Looper  (  673): Slow dispatch took 118ms android.fg h=android.os.Handler c=<recycled PooledLambda@486bdbf> m=0
+11-10 23:24:33.204 W/Looper  (  673): Slow dispatch took 148ms android.fg h=android.os.Handler c=<recycled PooledLambda@3e393ea> m=0
+11-10 23:24:33.205 W/Looper  (  673): Slow delivery took 272ms android.fg h=android.os.Handler c=<recycled PooledLambda@ff376db> m=0
+11-10 23:24:33.374 W/Looper  (  673): Slow dispatch took 168ms android.fg h=android.os.Handler c=<recycled PooledLambda@3e393ea> m=0
+11-10 23:24:33.698 W/Looper  (  673): Slow dispatch took 323ms android.fg h=android.os.Handler c=<recycled PooledLambda@cd9451> m=0
+11-10 23:24:33.699 W/Looper  (  673): Slow delivery took 327ms android.fg h=com.android.server.pm.permission.PermissionManagerServiceImpl$OnPermissionChangeListeners c=null m=1
+11-10 23:24:34.163 W/Looper  (  673): Slow dispatch took 280ms android.fg h=android.os.Handler c=<recycled PooledLambda@3e393ea> m=0
+11-10 23:24:34.213 W/Looper  (  673): Slow delivery took 264ms android.fg h=com.android.server.pm.permission.PermissionManagerServiceImpl$OnPermissionChangeListeners c=null m=1
+11-10 23:24:43.541 W/Looper  (  673): Slow delivery took 349755ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:24:43.670 W/Looper  (  673): Slow dispatch took 128ms main h=com.android.server.pm.UserManagerService$MainHandler c=null m=2
+11-10 23:24:43.983 W/Looper  (  673): Slow dispatch took 312ms main h=android.app.ActivityThread$H c=null m=156
+11-10 23:24:44.380 W/Looper  (  673): Slow dispatch took 222ms main h=android.os.Handler c=com.android.server.BatteryService$$ExternalSyntheticLambda1@27399a7 m=0
+11-10 23:24:45.473 W/Looper  (  673): Slow dispatch took 1062ms main h=com.android.providers.settings.SettingsProvider$SettingsRegistry$MyHandler c=null m=2
+11-10 23:24:45.652 W/Looper  (  673): Slow dispatch took 178ms main h=android.app.ActivityThread$H c=<recycled PooledLambda@e0621b0> m=0
+11-10 23:24:45.761 W/Looper  (  673): Slow dispatch took 107ms main h=com.android.server.alarm.AlarmManagerService$AlarmHandler c=com.android.server.alarm.AlarmManagerService$3$$ExternalSyntheticLambda0@82b0347 m=0
+11-10 23:24:45.876 W/Looper  (  673): Slow dispatch took 113ms main h=com.android.server.alarm.AlarmManagerService$AlarmHandler c=com.android.server.alarm.AlarmManagerService$3$$ExternalSyntheticLambda0@fd74a55 m=0
+11-10 23:24:46.052 W/Looper  (  673): Slow dispatch took 169ms main h=android.content.res.ResourceTimer$1 c=null m=0
+11-10 23:24:46.266 W/Looper  (  673): Slow dispatch took 208ms main h=android.database.sqlite.SQLiteConnectionPool$IdleConnectionHandler c=null m=2
+11-10 23:24:47.502 W/Looper  ( 1266): Slow dispatch took 2648ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:47.503 W/Looper  ( 1266): Slow delivery took 1780ms BroadcastRunning h=android.os.Handler c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@a583c1e m=0
+11-10 23:24:47.709 W/Looper  (  673): Slow dispatch took 430ms android.fg h=android.os.Handler c=com.android.server.wm.ActivityMetricsLogger$$ExternalSyntheticLambda0@aa49d2e m=0
+11-10 23:24:47.710 W/Looper  (  673): Slow delivery took 364ms android.fg h=android.os.Handler c=com.android.server.location.injector.SystemAppForegroundHelper$$ExternalSyntheticLambda1@f8f20cf m=0
+11-10 23:24:48.885 W/Looper  (  673): Slow dispatch took 2373ms main h=android.os.Handler c=com.android.server.biometrics.sensors.face.aidl.FaceProvider$$ExternalSyntheticLambda1@d408a98 m=0
+11-10 23:24:51.200 W/Looper  (  673): Slow dispatch took 2315ms main h=android.os.Handler c=com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintProvider$$ExternalSyntheticLambda2@a3008b1 m=0
+11-10 23:24:51.418 W/Looper  (  673): Slow dispatch took 104ms main h=com.android.server.notification.ZenModeHelper$H c=null m=5
+11-10 23:24:51.640 W/Looper  (  673): Slow dispatch took 222ms main h=android.service.notification.ConditionProviderService$H c=null m=3
+11-10 23:24:52.107 W/Looper  ( 1266): Slow dispatch took 1352ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@3250252 m=0
+11-10 23:24:52.166 W/Looper  ( 1266): Slow dispatch took 1767ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:52.325 W/Looper  (  673): Slow delivery took 221ms android.fg h=android.os.Handler c=com.android.server.location.injector.SystemLocationPermissionsHelper$$ExternalSyntheticLambda1@b34e7d0 m=0
+11-10 23:24:52.325 W/Looper  (  673): Slow dispatch took 221ms main h=android.os.Handler c=null m=1
+11-10 23:24:52.944 W/Looper  ( 1266): Slow delivery took 1917ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@d73477 m=0
+11-10 23:24:53.181 W/Looper  ( 1266): Slow delivery took 1144ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:53.181 W/Looper  ( 1266): Slow dispatch took 1014ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:24:53.741 W/Looper  (  673): Slow dispatch took 159ms main h=android.os.Handler c=null m=1
+11-10 23:24:53.952 W/Looper  (  673): Slow dispatch took 109ms main h=android.os.Handler c=null m=1
+11-10 23:24:54.359 W/Looper  (  673): Slow dispatch took 129ms main h=android.os.Handler c=null m=1
+11-10 23:24:55.123 W/Looper  (  673): Slow dispatch took 128ms main h=com.android.server.pm.UserManagerService$MainHandler c=null m=1
+11-10 23:24:55.359 W/Looper  ( 1266): Slow dispatch took 2178ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+ÄÄ (:E/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.ranchuB a12c39834aee142811cc01066a27284cäÄÄ≈°§ÄÄ™©§äÄÄ™©§Ä¿™©§ (äÄ¿™©§ÄÄ≈©§äÄÄ≈©§Ä†≈©§ä-Ä†≈©§Ä†Ñ™§ (:[anon:stack_and_tls:1688]äÄ†Ñ™§Ä¿Ñ™§äÄ¿Ñ™§ÄÄõ±§äÄÄõ±§Ä¿õ±§ (äÄ¿õ±§Ä¿Ñ≤§äÄ¿Ñ≤§Ä‡Ñ≤§ä-Ä‡Ñ≤§Ä‡√≤§ 11-10 23:24:55.498 W/Looper  (  673): Slow dispatch took 169ms main h=android.os.Handler c=null m=1
+11-10 23:24:56.625 W/Looper  (  673): Slow dispatch took 25999ms android.bg h=android.os.Handler c=com.android.server.stats.pull.StatsPullAtomService$$ExternalSyntheticLambda1@db7d951 m=0
+11-10 23:24:59.029 W/Looper  (  673): Slow dispatch took 113ms main h=android.app.ActivityThread$H c=null m=114
+11-10 23:24:59.483 W/Looper  (  673): Slow dispatch took 237ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@de2b5a8 m=0
+11-10 23:24:59.714 W/Looper  (  673): Slow dispatch took 131ms main h=com.android.server.alarm.AlarmManagerService$AlarmHandler c=com.android.server.alarm.AlarmManagerService$3$$ExternalSyntheticLambda0@49909ec m=0
+11-10 23:25:00.513 W/Looper  (  673): Slow dispatch took 502ms main h=android.os.Handler c=null m=1
+11-10 23:25:01.716 W/Looper  (  673): Slow dispatch took 259ms main h=android.os.Handler c=null m=1
+11-10 23:25:02.131 W/Looper  (  673): Slow dispatch took 347ms main h=android.os.Handler c=null m=1
+11-10 23:25:02.585 W/Looper  (  673): Slow dispatch took 317ms main h=android.os.Handler c=null m=1
+11-10 23:25:05.324 W/Looper  (  673): Slow dispatch took 1286ms main h=android.app.ActivityThread$H c=null m=114
+11-10 23:25:05.481 W/Looper  (  673): Slow dispatch took 157ms main h=android.app.ActivityThread$H c=null m=121
+11-10 23:25:06.293 W/Looper  (  673): Slow dispatch took 811ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ServiceDispatcher$RunConnection@1c7ebe5 m=0
+11-10 23:25:06.953 W/Looper  (  673): Slow dispatch took 150ms main h=android.os.Handler c=null m=1
+11-10 23:25:07.324 W/Looper  (  673): Slow dispatch took 176ms main h=android.os.Handler c=null m=1
+11-10 23:25:07.759 W/Looper  (  673): Slow dispatch took 176ms main h=android.os.Handler c=null m=1
+11-10 23:25:08.184 W/Looper  (  673): Slow dispatch took 164ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@29f6de6 m=0
+11-10 23:25:08.606 W/Looper  (  673): Slow dispatch took 347ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=com.android.server.notification.NotificationManagerService$PostNotificationRunnable@6bb286e m=0
+11-10 23:25:09.239 W/Looper  (  673): Slow dispatch took 401ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=com.android.server.notification.NotificationManagerService$12$1@28a7a01 m=0
+11-10 23:25:09.454 W/Looper  (  673): Slow dispatch took 214ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=com.android.server.notification.NotificationManagerService$12$1@3414ef5 m=0
+  half_watchdog <
+    subject: "Blocked in handler on  on main thread (main) for 30s"
+11-10 23:25:11.548 W/Looper  (  673): Slow dispatch took 2063ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ServiceDispatcher$RunConnection@974684b m=0
+11-10 23:25:12.649 W/Looper  (  673): Slow dispatch took 1014ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=null m=8
+11-10 23:25:13.232 W/Looper  (  673): Slow dispatch took 526ms main h=com.android.server.alarm.AlarmManagerService$AlarmHandler c=com.android.server.alarm.AlarmManagerService$3$$ExternalSyntheticLambda0@6290c35 m=0
+11-10 23:25:13.364 W/Looper  (  673): Slow dispatch took 119ms android.perm h=android.os.Handler c=com.android.internal.infra.ServiceConnector$Impl$$ExternalSyntheticLambda1@5366796 m=0
+11-10 23:25:14.127 W/Looper  (  673): Slow dispatch took 443ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@ce3321b m=0
+11-10 23:25:14.246 W/Looper  (  673): Slow dispatch took 118ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@1e2bfb8 m=0
+11-10 23:25:18.240 W/Looper  (  673): Slow dispatch took 3905ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@63ec153 m=0
+11-10 23:25:18.362 W/Looper  (  673): Slow dispatch took 119ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@140be66 m=0
+11-10 23:25:18.817 W/Looper  (  673): Slow dispatch took 455ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@fca2cf9 m=0
+11-10 23:25:18.996 W/Looper  (  673): Slow dispatch took 171ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@5c43084 m=0
+11-10 23:25:20.525 W/Looper  ( 1266): Slow dispatch took 2392ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:25:21.104 W/Looper  (  673): Slow dispatch took 138ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@59f02e1 m=0
+11-10 23:25:29.440 W/Looper  (  673): Slow dispatch took 18638ms android.fg h=android.os.Handler c=com.android.server.am.UserController$$ExternalSyntheticLambda2@97fc8b4 m=0
+11-10 23:25:29.441 W/Looper  (  673): Slow delivery took 18663ms android.fg h=android.os.Handler c=com.android.server.am.UserController$$ExternalSyntheticLambda9@1e9b052 m=0
+11-10 23:25:29.557 W/Looper  (  673): Slow dispatch took 1667ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@84c1b11 m=0
+11-10 23:25:29.557 W/Looper  (  673): Slow delivery took 1523ms android.ui h=com.android.server.wm.DisplayPolicy$PolicyHandler c=com.android.server.wm.DisplayPolicy$2$$ExternalSyntheticLambda0@8cce476 m=0
+11-10 23:25:30.016 W/Looper  (  673): Slow dispatch took 574ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:25:30.178 W/Looper  (  673): Slow dispatch took 313ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@59f02e1 m=0
+11-10 23:25:30.231 W/Looper  (  673): Slow delivery took 202ms android.ui h=com.android.server.wm.DisplayPolicy$PolicyHandler c=com.android.server.wm.DisplayPolicy$$ExternalSyntheticLambda8@793c9ae m=0
+11-10 23:25:31.018 W/Looper  (  673): Slow delivery took 1095ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=com.android.server.notification.NotificationManagerService$CancelNotificationRunnable@9f9bd61 m=0
+11-10 23:25:31.029 W/Looper  (  673): Slow dispatch took 1013ms android.fg h=android.os.Handler c=com.android.server.am.SameProcessApplicationThread$$ExternalSyntheticLambda1@10f6086 m=0
+11-10 23:25:31.071 W/Looper  (  673): Slow delivery took 1054ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@333ce9d m=0
+11-10 23:25:31.864 W/Looper  (  673): Slow delivery took 252ms main h=android.os.Handler c=<recycled PooledLambda@b15270f> m=0
+11-10 23:25:33.246 W/Looper  (  673): Slow dispatch took 1341ms android.fg h=android.os.Handler c=com.android.server.am.UserController$$ExternalSyntheticLambda7@fe72691 m=0
+11-10 23:25:37.492 W/Looper  ( 1266): Slow dispatch took 6080ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:25:37.492 W/Looper  ( 1266): Slow delivery took 5167ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:27:28.889 W/Looper  ( 2181): Slow dispatch took 190ms android.fg h=android.os.Handler c=com.android.server.om.OverlayManagerService$$ExternalSyntheticLambda0@5291292 m=0
+11-10 23:27:36.551 W/Looper  ( 2181): Slow dispatch took 379ms android.ui h=android.os.Handler c=android.os.Handler$BlockingRunnable@5236851 m=0
+11-10 23:27:37.457 W/Looper  ( 2181): Slow dispatch took 112ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@40bdac m=0
+11-10 23:28:10.243 W/Looper  ( 2181): Slow dispatch took 104ms android.fg h=android.os.Handler c=<recycled PooledLambda@8289fb> m=0
+11-10 23:28:10.509 W/Looper  ( 2181): Slow delivery took 225ms android.fg h=android.os.Handler c=<recycled PooledLambda@c16a18> m=0
+11-10 23:28:10.629 W/Looper  ( 2181): Slow dispatch took 120ms android.fg h=android.os.Handler c=<recycled PooledLambda@73dac71> m=0
+11-10 23:28:10.829 W/Looper  ( 2181): Slow dispatch took 199ms android.fg h=android.os.Handler c=<recycled PooledLambda@f8193e1> m=0
+11-10 23:28:11.275 W/Looper  ( 2181): Slow dispatch took 118ms android.fg h=android.os.Handler c=<recycled PooledLambda@d95c024> m=0
+11-10 23:28:11.413 W/Looper  ( 2181): Slow dispatch took 138ms android.fg h=android.os.Handler c=<recycled PooledLambda@1d25cf9> m=0
+11-10 23:28:11.672 W/Looper  ( 2181): Slow dispatch took 258ms android.fg h=android.os.Handler c=<recycled PooledLambda@d52cfb5> m=0
+11-10 23:28:11.879 W/Looper  ( 2181): Slow dispatch took 206ms android.fg h=android.os.Handler c=<recycled PooledLambda@97cc0f0> m=0
+11-10 23:28:12.197 W/Looper  ( 2181): Slow dispatch took 106ms android.fg h=android.os.Handler c=<recycled PooledLambda@d8c5d49> m=0
+11-10 23:28:12.679 W/Looper  ( 2181): Slow dispatch took 481ms android.fg h=android.os.Handler c=<recycled PooledLambda@a32b9b2> m=0
+11-10 23:28:13.307 W/Looper  ( 2181): Slow dispatch took 615ms android.fg h=android.os.Handler c=<recycled PooledLambda@97cc0f0> m=0
+11-10 23:28:13.905 W/Looper  ( 2181): Slow dispatch took 304ms android.fg h=android.os.Handler c=<recycled PooledLambda@40ebefe> m=0
+11-10 23:28:14.067 W/Looper  ( 2181): Slow dispatch took 160ms android.fg h=android.os.Handler c=<recycled PooledLambda@a13cd0a> m=0
+11-10 23:28:14.265 W/Looper  ( 2181): Slow dispatch took 198ms android.fg h=android.os.Handler c=<recycled PooledLambda@d9ca22d> m=0
+11-10 23:28:14.728 W/Looper  ( 2181): Slow dispatch took 260ms android.fg h=android.os.Handler c=<recycled PooledLambda@a073f61> m=0
+11-10 23:28:14.902 W/Looper  ( 2181): Slow dispatch took 174ms android.fg h=android.os.Handler c=<recycled PooledLambda@360f410> m=0
+11-10 23:28:15.254 W/Looper  ( 2181): Slow dispatch took 215ms android.fg h=android.os.Handler c=<recycled PooledLambda@f8193e1> m=0
+11-10 23:28:15.405 W/Looper  ( 2181): Slow dispatch took 150ms android.fg h=android.os.Handler c=<recycled PooledLambda@d8c5d49> m=0
+11-10 23:28:15.801 W/Looper  ( 2181): Slow dispatch took 235ms android.fg h=android.os.Handler c=<recycled PooledLambda@6db885> m=0
+11-10 23:28:15.922 W/Looper  ( 2181): Slow dispatch took 121ms android.fg h=android.os.Handler c=<recycled PooledLambda@6c70b> m=0
+11-10 23:28:18.725 W/Looper  ( 2181): Slow dispatch took 642ms android.fg h=android.os.Handler c=com.android.server.location.gnss.GnssLocationProvider$$ExternalSyntheticLambda8@c8ab444 m=0
+11-10 23:28:18.743 W/Looper  ( 2181): Slow delivery took 628ms android.fg h=android.os.Handler c=com.android.server.location.gnss.GnssVisibilityControl$$ExternalSyntheticLambda3@ebb8eae m=0
+11-10 23:28:18.851 W/Looper  ( 2181): Slow dispatch took 105ms android.fg h=android.os.Handler c=com.android.server.timezonedetector.location.LocationTimeZoneManagerService$$ExternalSyntheticLambda4@d959c36 m=0
+11-10 23:28:20.661 W/Looper  ( 2438): Slow dispatch took 1062ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:21.815 W/Looper  ( 2438): Slow delivery took 1063ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:21.815 W/Looper  ( 2438): Slow dispatch took 1153ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:24.349 W/Looper  ( 2438): Slow dispatch took 2534ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:34.886 W/Looper  ( 2181): Slow delivery took 612ms android.ui h=com.android.server.wm.ActivityTaskManagerService$UiHandler c=com.android.server.wm.ActivityTaskManagerService$LocalService$$ExternalSyntheticLambda3@6c382c7 m=0
+11-10 23:28:35.980 W/Looper  ( 2181): Slow delivery took 91634ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:28:36.316 W/Looper  ( 2181): Slow dispatch took 335ms main h=android.app.ActivityThread$H c=null m=156
+11-10 23:28:36.685 W/Looper  ( 2181): Slow dispatch took 106ms main h=android.service.notification.ConditionProviderService$H c=null m=3
+11-10 23:28:36.792 W/Looper  ( 2181): Slow dispatch took 105ms main h=com.android.providers.settings.SettingsProvider$SettingsRegistry$MyHandler c=null m=1
+11-10 23:28:37.161 W/Looper  ( 2181): Slow dispatch took 283ms main h=android.os.Handler c=<recycled PooledLambda@370da62> m=1
+11-10 23:28:37.481 W/Looper  ( 2181): Slow dispatch took 319ms main h=android.os.Handler c=com.android.server.biometrics.sensors.face.aidl.FaceProvider$$ExternalSyntheticLambda1@3d8022f m=0
+11-10 23:28:39.081 W/Looper  ( 2438): Slow dispatch took 2382ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:41.773 W/Looper  ( 2438): Slow dispatch took 1121ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:43.075 W/Looper  ( 2181): Slow dispatch took 591ms android.fg h=android.os.Handler c=com.android.server.wm.ActivityMetricsLogger$$ExternalSyntheticLambda0@5e39de1 m=0
+11-10 23:28:44.115 W/Looper  ( 2438): Slow dispatch took 1206ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:45.666 W/Looper  ( 2181): Slow dispatch took 286ms main h=android.app.ActivityThread$H c=null m=114
+11-10 23:28:45.894 W/Looper  ( 2181): Slow dispatch took 125ms main h=com.android.server.notification.NotificationManagerService$WorkerHandler c=com.android.server.notification.NotificationManagerService$9$$ExternalSyntheticLambda0@65672f0 m=0
+11-10 23:28:46.763 W/Looper  ( 2438): Slow delivery took 1511ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:46.763 W/Looper  ( 2438): Slow dispatch took 2648ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:47.247 W/Looper  ( 2438): Slow dispatch took 1440ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@ae71fc3 m=0
+11-10 23:28:47.251 W/Looper  ( 2438): Slow delivery took 1853ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@8dc3aca m=0
+  half_watchdog <
+    subject: "Blocked in handler on  on main thread (main) for 30s"
+  half_watchdog <
+    subject: "Blocked in handler on  on main thread (main) for 30s"
+11-10 23:28:48.935 W/Looper  ( 2438): Slow dispatch took 2173ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:50.906 W/Looper  ( 2438): Slow dispatch took 1970ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:52.101 W/Looper  ( 2438): Slow dispatch took 4850ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@9174164 m=0
+11-10 23:28:56.016 W/Looper  ( 2438): Slow dispatch took 5109ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:59.678 W/Looper  ( 2438): Slow dispatch took 3662ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:28:59.985 W/Looper  ( 2181): Slow dispatch took 991ms android.fg h=android.os.Handler c=com.android.server.wm.AnrController$$ExternalSyntheticLambda2@3f2a38c m=0
+11-10 23:29:00.632 W/Looper  ( 2181): Slow dispatch took 3370ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@4fa2f8d m=0
+11-10 23:29:00.821 W/Looper  ( 2181): Slow dispatch took 186ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@ad39254 m=0
+11-10 23:29:01.131 W/Looper  ( 2181): Slow dispatch took 101ms main h=android.os.Handler c=com.android.server.PackageWatchdog$$ExternalSyntheticLambda2@15171ab m=0
+11-10 23:29:01.395 W/Looper  ( 2181): Slow dispatch took 154ms main h=com.android.server.pm.UserManagerService$MainHandler c=null m=1
+11-10 23:29:01.525 W/Looper  ( 2181): Slow dispatch took 178ms android.perm h=android.os.Handler c=com.android.internal.infra.ServiceConnector$Impl$$ExternalSyntheticLambda2@ddfe2b9 m=0
+11-10 23:29:01.700 W/Looper  ( 2438): Slow dispatch took 2021ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:29:04.622 W/Looper  ( 2181): Slow dispatch took 136ms main h=android.app.ActivityThread$H c=null m=122
+11-10 23:29:24.478 W/Looper  ( 2438): Slow dispatch took 1545ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:29:30.560 W/Looper  ( 2181): Slow dispatch took 1102ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@8ce21d0 m=0
+11-10 23:29:30.885 W/Looper  ( 2181): Slow dispatch took 325ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@fba7c0b m=0
+11-10 23:29:33.196 W/Looper  ( 2438): Slow dispatch took 3570ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+  half_watchdog <
+    subject: "Blocked in handler on  on main thread (main) for 30s"
+11-10 23:29:35.437 W/Looper  ( 2438): Slow delivery took 2271ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:29:35.438 W/Looper  ( 2438): Slow dispatch took 2240ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:29:35.815 W/Looper  ( 2181): Slow dispatch took 128ms main h=android.os.Handler c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@5e71d9e m=0
+11-10 23:29:35.816 W/Looper  ( 2181): Slow delivery took 724ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@51f7077 m=0
+11-10 23:29:36.142 W/Looper  ( 2181): Slow dispatch took 227ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@f288bf1 m=0
+11-10 23:29:36.660 W/Looper  ( 2181): Slow dispatch took 748ms android.perm h=android.os.Handler c=com.android.internal.infra.ServiceConnector$Impl$$ExternalSyntheticLambda2@163a347 m=0
+11-10 23:29:37.655 W/Looper  ( 2438): Slow dispatch took 2217ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:29:38.473 W/Looper  ( 2181): Slow delivery took 977ms android.fg h=android.os.Handler c=com.android.server.utils.quota.QuotaTracker$$ExternalSyntheticLambda1@3152c72 m=0
+11-10 23:29:39.345 W/Looper  ( 2181): Slow dispatch took 1993ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@7f91c58 m=0
+11-10 23:29:39.345 W/Looper  ( 2181): Slow delivery took 1410ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=null m=80
+11-10 23:29:39.380 W/Looper  ( 2181): Slow dispatch took 145ms main h=android.app.ActivityThread$H c=<recycled PooledLambda@1edd217> m=0
+11-10 23:29:44.325 W/Looper  ( 2181): Slow dispatch took 167ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:29:45.247 W/Looper  ( 2181): Slow dispatch took 867ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:30:06.645 W/Looper  ( 2181): Slow delivery took 644ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:30:06.645 W/Looper  ( 2181): Slow dispatch took 217ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:30:22.763 W/Looper  ( 3211): Slow dispatch took 2198ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+      #05 pc 000000000055db90  /system/framework/11-10 23:30:26.214 W/Looper  ( 3211): Slow delivery took 2199ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:30:26.214 W/Looper  ( 3211): Slow dispatch took 3450ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:30:33.080 W/Looper  ( 2181): Slow dispatch took 64975ms android.bg h=com.android.server.usage.UsageStatsService$H c=null m=5
+11-10 23:30:33.080 W/Looper  ( 2181): Slow delivery took 66904ms android.bg h=com.android.server.PinnerService$PinnerHandler c=<recycled PooledLambda@8c5337a> m=0
+11-10 23:30:34.333 W/Looper  ( 3211): Slow dispatch took 8118ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:30:35.952 W/Looper  ( 3211): Slow dispatch took 1619ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+pstÄ†ÄÄ"uÿå.ÿÃ…ıÆ–ã‚÷˘"__epoll_pwait(2./apex/com.android.runtime/lib64/bionic/libc.soB a87908b48b368e6282bcc9f34bcfc28c"ÜÃÅÃ·÷ï≠–ã‚÷˘"2android::Looper::pollOnce(int, int*, int*, void**)(Ã2/system/lib64/libutils.soB e2a33c2ad887f7eb750737dbe7e7089e"¨¸Ó`¸éÙ˙´∞è‚÷˘"Oandroid::android_os_MessageQueue_nativePollOnce(_JNIEnv*, _jobject*, long, int)(,2#/system/lib64/libandroid_runtime.soB eec8216c8b9281e6a4ecdc649e3c55e8"}î°zî·∏í–è‚÷˘"art_jni_trampoline(t2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"â®Üÿ®∆ñîÄë‚÷˘"android.os.MessageQueue.next(ò2*/system/framework/arm64/boot-framework.oatB(d05f11-10 23:30:42.131 W/Looper  ( 2181): Slow dispatch took 149ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:30:45.654 W/Looper  ( 2181): Slow dispatch took 230ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:30:45.892 W/Looper  ( 3211): Slow dispatch took 3452ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:30:45.944 W/Looper  ( 2181): Slow delivery took 7651ms main h=com.android.server.media.MediaRouter2ServiceImpl$UserHandler c=<recycled PooledLambda@b782a3e> m=0
+11-10 23:30:46.149 W/Looper  ( 2181): Slow dispatch took 186ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ServiceDispatcher$RunConnection@2c17bb m=0
+11-10 23:30:46.408 W/Looper  ( 2181): Slow dispatch took 258ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ServiceDispatcher$RunConnection@df27aa2 m=0
+11-10 23:30:47.933 W/Looper  ( 3211): Slow dispatch took 1541ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:30:50.660 W/Looper  ( 2181): Slow delivery took 333ms main h=android.os.Handler c=<recycled PooledLambda@b782a3e> m=0
+11-10 23:30:50.660 W/Looper  ( 2181): Slow dispatch took 229ms main h=android.os.Handler c=<recycled PooledLambda@b782a3e> m=0
+11-10 23:30:50.664 W/Looper  ( 2181): Slow dispatch took 12847ms android.bg h=android.os.Handler c=com.android.server.print.PrintManagerService$PrintManagerImpl$3@f23c54b m=0
+11-10 23:30:51.728 W/Looper  ( 3211): Slow dispatch took 1061ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@273af6 m=0
+    00000072e61356e0 000000030000000d 00000011-10 23:30:53.874 W/Looper  ( 3211): Slow dispatch took 2732ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:08.031 W/Looper  ( 2181): Slow dispatch took 11102ms android.bg h=android.os.Handler c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@ee0c32c m=0
+11-10 23:31:19.165 W/Looper  ( 2181): Slow delivery took 455ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:31:20.574 W/Looper  ( 3689): Slow dispatch took 1812ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+      #04 pc 0000000000010d11-10 23:31:21.744 W/Looper  ( 3689): Slow dispatch took 1057ms SysUiBg h=android.os.Handler c=com.android.keyguard.KeyguardUpdateMonitor$$ExternalSyntheticLambda1@dbd2670 m=0
+11-10 23:31:22.721 W/Looper  ( 3689): Slow delivery took 1812ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:22.721 W/Looper  ( 3689): Slow dispatch took 2147ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:29.373 W/Looper  ( 3689): Slow dispatch took 6651ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:31.359 W/Looper  ( 3689): Slow dispatch took 1985ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:41.858 W/Looper  ( 3689): Slow dispatch took 1802ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:45.520 W/Looper  ( 3689): Slow dispatch took 1146ms SysUiBg h=com.android.systemui.appops.AppOpsControllerImpl$H c=com.android.systemui.appops.AppOpsControllerImpl$$ExternalSyntheticLambda1@1b76917 m=0
+11-10 23:31:45.683 W/Looper  ( 3689): Slow delivery took 1151ms SysUiBg h=com.android.systemui.appops.AppOpsControllerImpl$H c=com.android.systemui.appops.AppOpsControllerImpl$$ExternalSyntheticLambda0@be6f104 m=0
+11-10 23:31:45.780 W/Looper  ( 3689): Slow delivery took 1085ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:49.494 W/Looper  ( 3689): Slow dispatch took 2362ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@c2b7fcd m=0[ 1026.518236] init: Control message: Could not find 'android.hardware.media.c2@1.0::IComponentStore/software' for ctl.interface_start from pid: 286 (/system/bin/hwservicemanager)
+11-10 23:31:50.302 W/Looper  ( 3689): Slow dispatch took 1258ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:51.042 W/Looper  ( 3689): Slow delivery took 1231ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:31:52.768 W/Looper  ( 3689): Slow dispatch took 1725ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:00.292 W/Looper  ( 2181): Slow dispatch took 289ms main h=com.android.server.alarm.AlarmManagerService$AlarmHandler c=com.android.server.alarm.AlarmManagerService$3$$ExternalSyntheticLambda0@4d5dc88 m=0
+11-10 23:32:02.549 W/Looper  ( 2181): Slow delivery took 654ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:32:14.182 W/Looper  ( 2181): Slow dispatch took 102ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+·yÜ¡_<Ê:ÅÊ∏q$W†$πª„tÏzfTÓõD}˛olFÕ„ =û:©ÆßcJ‚Ï&ú•øíã8HhúT◊”1—¶t„ØêìKs@p]j¡Oçƒ•*°‚î∞˛]V‹Áæi∂ÈñØ∑YA»€|+“€\CÛ\√AËπ^ E∆Äü^¥U‰û r≥Ωh[‚”<H!Ã¸DÊ•òÔô.Ë¿€Õ/Q˘CìçòÒ–™öe√8™¡ãÌN»tC”,Gã§òûÚ=D ØN∆±è^•å£ìçõYq·§Í(¬_ül‘:h@8§—(·ﬁ$‘ dj;-g\8ØP´Ø‘h{A‰YÆ.Ï6√g¢Õí÷M3t˘èpù»êc¢ÍÈ∂'…ïà\ππFõ2Ù"W…É¥ "WûTªàòÇÛìv±îîmtRy|ó)£B‡"ß2ﬁä…ÕË"˜›ïÑ[ìL˝t°k¬";dì∂áiñ„∫òÂÄÏ*dËDˇ√…x3Cx|2µÎî;,íó∞ìjÍ«DØúL∂õrE‚Ù≥D÷œÙÅ~πÅ©?+,t†sT£ÁrÍ@DÆú9∑@td•úã[‰N¸Ê_˛ﬂDØøÕttÔã}Öæ,ûè7¶‡dÂLÊgËÉ∂©ê€3‡ÜÑ X,≤≈ﬁ^åî« *„⁄L˛º@%·^~0á€≈`ê¨ PEc˙”Xªíf/£pDN‰Ò¿°·GN»y‡á‹v,€˜ÌP∂)Kœ’“î∞ZÉ¯ô·˝ã9ÅUàvi=Ç¡;\ÎI¶ıV˚˝ã∆°.íPHåSm©ñà+;.\ kΩSÙÅ!Ùœ*#π∫ãä^TßØ‚ˆzØ&s74GÆ»<À‘Ór7¥xdx∫„Æö⁄øã8πÖÜôù2ä˜¶k8oT§.QÔETPIÂÕ’™Œi11-10 23:32:25.806 W/Looper  ( 4043): Slow dispatch took 1571ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:28.450 W/Looper  ( 4043): Slow delivery took 1573ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:28.451 W/Looper  ( 4043): Slow dispatch took 2643ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:32.951 W/Looper  ( 4043): Slow dispatch took 4041ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:35.545 W/Looper  ( 4043): Slow dispatch took 2593ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:55.548 W/Looper  ( 4043): Slow dispatch took 1024ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:32:57.626 W/Looper  ( 4043): Slow dispatch took 1115ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:33:03.760 W/Looper  ( 4043): Slow dispatch took 6134ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:33:04.577 W/Looper  ( 4043): Slow dispatch took 1353ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@4659e32 m=0
+11-10 23:33:33.384 W/Looper  ( 2181): Slow dispatch took 373ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:33:33.619 W/Looper  ( 2181): Slow delivery took 353ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:33:49.231 W/Looper  ( 4531): Slow dispatch took 2195ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:33:52.253 W/Looper  ( 4531): Slow dispatch took 2486ms SysUiBg h=android.os.Handler c=com.android.keyguard.KeyguardUpdateMonitor$$ExternalSyntheticLambda1@5e0dfff m=0
+pstÄ†ÄÄ"oîÌ-î≠…ıÆ†ÛﬂÛÄ"__ioctl(2./apex/com.android.runtime/lib64/bionic/libc.soB a87908b48b368e6282bcc9f34bcfc28c"nËåËÃ∑ıÆ†ÛﬂÛÄ"ioctl(ú2./apex/com.android.runtime/lib64/bionic/libc.soB a87908b48b368e6282bcc9f34bcfc28c"Ç‘◊$‘˜ƒñØ†ıﬂÛÄ"-android::IPCThreadState::joinThreadPool(bool)(Ë2/system/lib64/libbinder.soB f57edf47cd4b4e5f79d556cf5fe0c71b"uÿ‘$ÿÙƒñØ‡ˆﬂÛÄ"!android::PoolThread::thread11-10 23:33:55.379 W/Looper  ( 4531): Slow delivery took 2864ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:33:55.379 W/Looper  ( 4531): Slow dispatch took 5480ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:34:03.171 W/Looper  ( 2181): Slow dispatch took 384ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:34:05.018 W/Looper  ( 4531): Slow dispatch took 8823ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:34:13.164 W/Looper  ( 2181): Slow delivery took 680ms main h=android.service.notification.NotificationListenerService$MyHandler c=null m=7
+11-10 23:34:13.164 W/Looper  ( 2181): Slow dispatch took 673ms main h=android.service.notification.NotificationListenerService$MyHandler c=null m=7
+11-10 23:34:13.531 W/Looper  ( 2181): Slow delivery took 214ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:34:19.360 W/Looper  ( 2181): Slow dispatch took 100ms main h=android.app.ActivityThread$H c=android.app.LoadedApk$ServiceDispatcher$RunConnection@530bbcf m=0
+11-10 23:34:22.851 W/Looper  ( 2181): Slow dispatch took 578ms android.fg h=android.os.Handler c=<recycled PooledLambda@3100684> m=0
+11-10 23:34:30.670 W/Looper  ( 4531): Slow dispatch took 1316ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@4ef3ef7 m=0
+11-10 23:34:31.302 W/Looper  ( 4531): Slow delivery took 1076ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@9174164 m=0
+11-10 23:34:34.114 W/Looper  ( 4531): Slow dispatch took 2810ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@2580d00 m=0
+11-10 23:34:34.472 W/Looper  ( 4531): Slow dispatch took 4479ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:34:35.929 W/Looper  ( 4531): Slow delivery took 2838ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:34:35.930 W/Looper  ( 4531): Slow dispatch took 1456ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:34:41.536 W/Looper  ( 2181): Slow delivery took 491ms main h=android.service.notification.NotificationListenerService$MyHandler c=null m=7
+11-10 23:34:50.759 W/Looper  ( 2181): Slow delivery took 235ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:34:55.118 W/Looper  ( 2181): Slow dispatch took 156ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:34:55.557 W/Looper  ( 2181): Slow dispatch took 313ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:35:28.280 W/Looper  ( 5084): Slow dispatch took 6968ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:31.553 W/Looper  ( 5084): Slow dispatch took 3273ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:35.542 W/Looper  ( 5084): Slow dispatch took 1930ms SysUiBg h=android.os.Handler c=com.android.systemui.media.controls.pipeline.MediaSessionBasedFilter$1@de6ae45 m=0
+11-10 23:35:47.176 W/Looper  ( 5084): Slow dispatch took 1047ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:48.009 W/Looper  ( 5084): Slow dispatch took 2173ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@273af6 m=0
+11-10 23:35:48.449 W/Looper  ( 5084): Slow delivery took 1966ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@9174164 m=0
+11-10 23:35:50.692 W/Looper  ( 5084): Slow delivery took 1134ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:50.692 W/Looper  ( 5084): Slow dispatch took 3515ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:52.632 W/Looper  ( 5084): Slow dispatch took 1940ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:52.642 W/Looper  ( 5084): Slow dispatch took 4193ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@f0784d7 m=0
+11-10 23:35:54.248 W/Looper  ( 5084): Slow dispatch took 1616ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:35:58.595 W/Looper  ( 2181): Slow dispatch took 6564ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@a7daebd m=0
+11-10 23:35:58.596 W/Looper  ( 2181): Slow delivery took 6485ms android.ui h=com.android.server.wm.DisplayPolicy$PolicyHandler c=com.android.server.wm.DisplayPolicy$2$$ExternalSyntheticLambda0@f5a1c98 m=0
+11-10 23:35:59.233 W/Looper  ( 2181): Slow delivery took 449ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:36:06.685 W/Looper  ( 2181): Slow delivery took 218ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:36:08.563 W/Looper  ( 2181): Slow dispatch took 12212ms android.bg h=android.os.Handler c=com.android.server.pm.ShortcutService$$ExternalSyntheticLambda13@f33fad2 m=0
+11-10 23:36:17.379 W/Looper  ( 2181): Slow delivery took 233ms main h=android.app.PropertyInvalidatedCache$AutoCorker$1 c=null m=0
+11-10 23:36:20.203 W/Looper  ( 5547): Slow dispatch took 2145ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:22.283 W/Looper  ( 5547): Slow delivery took 2670ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:22.283 W/Looper  ( 5547): Slow dispatch took 1555ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:27.617 W/Looper  ( 5547): Slow dispatch took 5333ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:30.129 W/Looper  ( 5547): Slow dispatch took 2512ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:31.577 W/Looper  ( 5547): Slow dispatch took 1113ms SysUiBg h=android.os.Handler c=com.android.systemui.media.controls.pipeline.MediaSessionBasedFilter$1@50bebc m=0
+11-10 23:36:39.096 W/Looper  ( 5547): Slow dispatch took 2305ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:43.474 W/Looper  ( 5547): Slow dispatch took 1326ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+    x0  00000072e6d00430  x1  0000000000000089  x2  0000000000000000  x11-10 23:36:44.610 W/Looper  ( 5547): Slow delivery took 1019ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:44.610 W/Looper  ( 5547): Slow dispatch took 1135ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:47.628 W/Looper  ( 5547): Slow dispatch took 2515ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@9174164 m=0
+11-10 23:36:49.439 W/Looper  ( 5547): Slow delivery took 3175ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@a7b220b m=0
+11-10 23:36:50.073 W/Looper  ( 5547): Slow dispatch took 1811ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@a7b220b m=0
+11-10 23:36:50.079 W/Looper  ( 5547): Slow dispatch took 3843ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:36:53.869 W/Looper  ( 5547): Slow dispatch took 2997ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:21.659 W/Looper  ( 5829): Slow dispatch took 1244ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:24.326 W/Looper  ( 5829): Slow delivery took 1246ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:24.326 W/Looper  ( 5829): Slow dispatch took 2666ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:29.061 W/Looper  ( 5829): Slow dispatch took 4735ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:31.684 W/Looper  ( 2181): Slow dispatch took 195ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+pstÄ†ÄÄ"uÿå.ÿÃ…ıÆ–Î»èÅ"__epoll_pwait(2./apex/com.android.runtime/lib64/bionic/libc.soB a87908b48b368e6282bcc9f34bcfc28c"ÜÃÅÃ·÷ï≠–Î»èÅ"2android::Looper::pollOnce(int, int*, int*, void**)(Ã2/system/lib64/libutils.soB e2a33c2ad887f7eb750737dbe7e7089e"¨¸Ó`¸éÙ˙´∞Ô»èÅ"Oandroid::android_os_MessageQueue_nativePollOnce(_JNIEnv*, _jobject*, long, int)(,2#/system/lib64/libandroid_runtime.soB eec8216c8b9281e6a4ecdc649e3c55e8"}î°zî·∏í–Ô»èÅ"art_jni_trampoline(t2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"â®Üÿ®∆ñîÄÒ»èÅ"android.os.MessageQueue.next(ò2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"Üê∑◊ê˜ïî∞Ú»èÅ"android.os.Looper.loopOnce(`2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"Éàµ◊àıïîÄÙ»èÅ"android.os.Looper.loop(®2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"âåõ◊å€ïî–Ù»èÅ"android.os.HandlerThread.run(º2*/system/framework/arm64/boot-framework.oatB(d05fdad8d567ed4536bd7fabb2d62759e87ae026"v§ÉÃ§„†´Ç11-10 23:37:31.926 W/Looper  ( 5829): Slow dispatch took 2865ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:33.030 W/Looper  ( 5829): Slow dispatch took 1102ms BroadcastRunning h=android.os.Handler c=com.android.systemui.broadcast.ActionReceiver$onReceive$1@6decbb7 m=0
+11-10 23:37:33.030 W/Looper  ( 5829): Slow delivery took 1102ms BroadcastRunning h=android.os.Handler c=com.android.systemui.broadcast.ActionReceiver$onReceive$1@578af24 m=0
+11-10 23:37:34.365 W/Looper  ( 5829): Slow dispatch took 1334ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:45.636 W/Looper  ( 2181): Slow dispatch took 58871ms android.bg h=com.android.server.am.AppProfiler$BgHandler c=null m=1
+11-10 23:37:46.873 W/Looper  ( 5829): Slow dispatch took 1405ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:47.917 W/Looper  ( 5829): Slow dispatch took 1277ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@a28bea0 m=0
+11-10 23:37:48.189 W/Looper  ( 5829): Slow dispatch took 1316ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:48.510 W/Looper  ( 5829): Slow delivery took 1025ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@19d0315 m=0
+11-10 23:37:51.084 W/Looper  ( 5829): Slow dispatch took 2089ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@a05db85 m=0
+11-10 23:37:53.592 W/Looper  ( 5829): Slow delivery took 1296ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:53.593 W/Looper  ( 5829): Slow dispatch took 5316ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:56.924 W/Looper  ( 5829): Slow dispatch took 2452ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:37:59.468 W/Looper  ( 2181): Slow dispatch took 2416ms android.ui h=android.os.Handler c=android.hardware.display.DisplayManagerGlobal$DisplayListenerDelegate$$ExternalSyntheticLambda0@9572564 m=0
+11-10 23:37:59.469 W/Looper  ( 2181): Slow delivery took 2378ms android.ui h=com.android.server.wm.DisplayPolicy$PolicyHandler c=com.android.server.wm.DisplayPolicy$2$$ExternalSyntheticLambda0@f5a1c98 m=0
+11-10 23:38:19.039 W/Looper  ( 2181): Slow delivery took 270ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:38:26.237 W/Looper  ( 6151): Slow dispatch took 2146ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:28.612 W/Looper  ( 6151): Slow delivery took 2148ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:28.613 W/Looper  ( 6151): Slow dispatch took 2374ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:32.168 W/Looper  ( 6151): Slow dispatch took 3554ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:33.440 W/Looper  ( 6151): Slow dispatch took 1271ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:37.207 W/Looper  ( 6151): Slow dispatch took 1643ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:43.530 W/Looper  ( 6151): Slow dispatch took 1431ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:48.919 W/Looper  ( 6151): Slow dispatch took 1121ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:52.618 W/Looper  ( 6151): Slow dispatch took 3169ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:53.722 W/Looper  ( 6151): Slow delivery took 2917ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@67b055c m=0
+11-10 23:38:53.723 W/Looper  ( 6151): Slow dispatch took 1832ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@67b055c m=0
+11-10 23:38:54.569 W/Looper  ( 6151): Slow delivery took 2423ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:38:54.570 W/Looper  ( 6151): Slow dispatch took 1411ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+    0000007211-10 23:38:56.845 W/Looper  ( 6151): Slow dispatch took 2274ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:07.428 W/Looper  ( 6151): Slow dispatch took 1016ms SysUiBg h=android.os.Handler c=com.android.systemui.qs.HeaderPrivacyIconsController$1@f427a3f m=0
+11-10 23:39:18.296 W/Looper  ( 2181): Slow delivery took 369ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:39:25.262 W/Looper  ( 2181): Slow dispatch took 517ms android.ui h=com.android.server.am.ActivityManagerService$UiHandler c=com.android.server.am.UidObserverController$$ExternalSyntheticLambda0@a32c59f m=0
+11-10 23:39:37.782 W/Looper  ( 6501): Slow dispatch took 1294ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:38.304 W/Looper  ( 2181): Slow delivery took 765ms android.fg h=com.android.server.DropBoxManagerService$DropBoxManagerBroadcastHandler c=null m=1
+11-10 23:39:40.169 W/Looper  ( 6501): Slow delivery took 1295ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:40.169 W/Looper  ( 6501): Slow dispatch took 2387ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:44.257 W/Looper  ( 6501): Slow dispatch took 4086ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:47.127 W/Looper  ( 6501): Slow dispatch took 2870ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:55.919 W/Looper  ( 6501): Slow dispatch took 1151ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:39:58.829 W/Looper  ( 6501): Slow dispatch took 1849ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:40:04.694 W/Looper  ( 6501): Slow dispatch took 1941ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@ab90fd0 m=0
+11-10 23:40:06.166 W/Looper  ( 6501): Slow delivery took 1665ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@c0915ef m=0
+11-10 23:40:06.166 W/Looper  ( 6501): Slow dispatch took 1471ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda0@c0915ef m=0
+11-10 23:40:07.949 W/Looper  ( 6501): Slow dispatch took 1783ms SysUiBg h=android.os.Handler c=com.android.systemui.statusbar.connectivity.NetworkControllerImpl$$ExternalSyntheticLambda1@808b630 m=0
+11-10 23:40:08.293 W/Looper  ( 6501): Slow dispatch took 3772ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:40:09.519 W/Looper  ( 6501): Slow dispatch took 1225ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0
+11-10 23:40:13.205 W/Looper  ( 6501): Slow dispatch took 3686ms BroadcastRunning h=com.android.systemui.broadcast.BroadcastDispatcher$handler$1 c=null m=0

@@ -1,0 +1,44 @@
+T747 progress — the 731 killer hunt, round 3: WHAT happens at guest ~1090 s?
+Launch 22:10:54 AEDT 21 Nov 2026; agent 316ed621-327e-430a-b95a-4b052760dbf6; brief d82875d4; base 4979b93; wedge 01:10:54 AEDT 22 Nov.
+Worktree /Users/Shared/wt-track747-1090-window (branch t747).
+
+Step 1 — VERIFIED (7/7 inputs driver-verified on the Mac worktree at launch; QEMU verified by lane):
+  t733-system.img af40403a (2,059,816,960 B); t741-vendor.img fe0bc359 (134,217,728 B);
+  t741-fix.cpio.gz c1203336 (53,753,325 B); t741-modified.dtb 4ecab141 (2,049 B);
+  early-ramdisk-t741 6804341a (20,098 B); scripts/analyze_t746.py 15abb9ff (64,464 B);
+  scripts/supervisor_t746.py ab3119e1 (21,285 B). QEMU /opt/homebrew/bin/qemu-system-aarch64 8e5c46dc (lane-verified, matches brief).
+  Kernel t720-Image 70d3859d (T729-era guest-inputs, carried from the T729 chain).
+
+Step 2 — DONE (mining flights 22-24, box). Outputs: /tmp/t747-mine-f22.txt (60 lines), /tmp/t747-mine-f24.txt (104 lines), /tmp/t747-mine-f23.txt (307 lines). Record: t747-mining-record.md (Mac worktree, 14,949 B).
+  HEADLINE: the ~1090 s actor is NAMED — SurfaceFlinger (pid 655 f22 / 580 f23 / 582 f24) issues ctl.start for bootanim; init processes it 0.012-0.161 s before EVERY zygote-signal-9 reap (4/4). Bootanim "starting" lines 0.299-1.280 s before each reap.
+  BUT the actor is NOT the sender: SF uid 1000 cannot kill uid-0 zygote (EPERM); ctl.start sends no signal; SF logs no reason for the restart; the f24 restart at g=536.609 produced NO event (4/5 restarts). Does NOT satisfy the Step 5 PASS contract.
+  Event anatomy (all four, exact kernel [t]): reap line, then init group-kill 0.0004-0.013 s LATER (post-mortem cleanup, not the cause). API sendSignal lines naming the zygote: 0. Kill-verb grep: f22 1 line (victim 1885), f23 20 lines, f24 10 lines — all routine, none the zygote.
+  Precursor (4/4): current system_server binder failing 1-3 s before every event. Follower (4/4): a system_server death reported 1.5-55 s after every event.
+  RULED OUT: boot-phase timer (offsets 46.569/588.323/40.253/488.349 s — arithmetic refutation); wall-clock clustering (no cluster); JobScheduler/AlarmManager (0 firings in any window); display hotplug (0 lines; "Display device added" lines track system_server restarts).
+  UART relay: stage 1 complete on /srv (f22 7.8M, f23 32M, f24 27M); stage 2 first run FAILED (rsync dir source without -r — "skipping directory ."); re-run with -r fix (relay2 pid 4784, started 22:23:22 AEDT).
+
+Step 3 — IN PROGRESS: extend supervisor -> scripts/supervisor_t747.py and analyzer -> scripts/analyze_t747.py (from the T746 pair); regression FIRST on f24/f23/f22 reproducing T746/T745/T744 counts exactly; then fly service-flight-25.
+Step 3 — supervisor + analyzer extended (from the T746 pair; built 22:2x AEDT):
+  scripts/supervisor_t747.py (23,361 B; T747 names/env, service-flight-25, progress-t747.txt) + NEW dense ~1090 s window tap (i): every UART line while guest clock in [1080,1100] s, real time, per-second guest-clock marker, to 1090s-window-service-flight-25.log. /proc-status limitation documented honestly in the docstring (harness serial is output-only, no monitor, no guest-side writer without an image change — literal /proc sample NOT achievable on the identical stack).
+  scripts/analyze_t747.py (70,836 B) + NEW ~1090 s window-reconstruction section (per event: bootanim starts, SF ctl.start, binder shedding, system_server deaths in [event-20s, event+60s]; whole-flight bootanim-restart inventory with the f24-536.609 no-event control) + NEW crash-file TIMESTAMP check (whole-UART system_server_crash@ grep, DropBox ts vs each death window in wall time +/-120 s; a "no crash file" claim without this check is VOID). Padded-pid regex + generalized dying windows + zygote-SENDER summary KEPT. Both files py_compile OK on sandbox + Mac; SHAs verified on the Mac.
+  UART relay COMPLETE: flights-archive/f22 (uart 9653b78c), f23 (868ff855), f24 (8a554c38) — all match the T744/T745/T746 records. Kernel t720-Image 70d3859d verified on the Mac (Step 1 fully closed).
+  REGRESSION running on the Mac (pid 43603, launched 22:27:11 AEDT): analyze_t747.py on f24, f23, f22 -> analysis-t747-regression-flight24/23/22.txt. Must reproduce T746/T745/T744 counts exactly before flight-25 is adjudicated.
+Step 3 — REGRESSION PASS (analyze_t747.py on f24/f23/f22, Mac, 22:27 AEDT — every count reproduces exactly):
+  f24 (T746): lines 94908, T723_PROBE 27, sys.boot_completed 11, boot 502.087 s, dup 0 / 999.8 s, 0xd1008403 1, 0x8893 12, NPE 2, last-670 L17260, last-2143 L65118, last-2009 L65764, event L61549.
+  f23 (T745): lines 113348, T723_PROBE 27, sys.boot_completed 14, boot 464.019 s, dup 0 / 1036.9 s, 0xd1008403 1, 0x8893 13, NPE 0, last-667 L17305, last-2118 L58582, events L16605/L57062.
+  f22 (T744): lines 27606, T723_PROBE 27, sys.boot_completed 22, boot 1044.345 s, dup 0 / 456.2 s, 0xd1008403 0, 0x8893 0, NPE 0, last-731 L15668, kill-verb exactly 1 (L15411).
+  NEW sections verified on all three flights: 1090S WINDOW reproduces the mining (f24: bootanim starts [(16138,536.609),(61473,1089.632)], control case L16138 NO event; f22: starts [(3540,288.515),(15078,1089.634)], control L3540 NO event); CRASH-FILE TIMESTAMP CHECK mechanically confirms the T746 driver correction (f24: 670 file @1699658745442, delta 1.1 s, GATEKEEPER MODE IN window; 2143: 0 files) and the T745 667 finding (f23: file @1699658714930, delta 2.8 s, IN window; 2118: 0 files); f22: 0 files in whole UART, 731 death has none (GateKeeper RULED OUT for 731).
+  Regression files: analysis-t747-regression-flight24.txt (93,051 B), -flight23.txt (111,399 B), -flight22.txt (58,490 B) on the Mac worktree.
+Step 4 — FLIGHT-25 LAUNCHED 22:30:39 AEDT (supervisor pid 43820, QEMU pid 43824). Disk gate OPEN at launch (81%, 40,364,316 KiB free). Guest target 1500 s, ETA ~22:56 AEDT. All 9 taps live incl. 1090s-window-service-flight-25.log.
+Flight in progress (service-flight-25): host=300s guest=185.1s pid=43824. 2026-11-21T11:35:39Z
+Flight in progress (service-flight-25): host=601s guest=580.1s pid=43824. 2026-11-21T11:40:39Z
+Flight in progress (service-flight-25): host=901s guest=900.7s pid=43824. 2026-11-21T11:45:40Z
+Flight in progress (service-flight-25): host=1202s guest=1200.9s pid=43824. 2026-11-21T11:50:41Z
+Step 4 — FLIGHT-25 COMPLETE 22:55:43 AEDT: guest target reached (1502.0 s >= 1500 s). Host 1503.31 s, guest 1501.962 s, QEMU exit 0. UART 117,448 lines / 16,081,252 B, SHA 844c44a7. Boot first firing 512.663 s; presenting 989.3 s; dup-fail 0.
+Step 5 — ADJUDICATED (analysis-t747.txt, 87,096 B, 22:57 AEDT). The verdict is FAIL.
+  The event recurred a 5th time: zygote 506 @ guest 552.622 s (L16765) — NOT at ~1090 s. Exactly ONE bootanim start in the whole flight (L16740 g=552.153), SF ctl.start L16744 g=552.421 (SF pid 582); event 0.469 s after the start. 5/5 events preceded by an SF ctl.start (0.012-0.201 s ctl.processed->reap). The 1090s-window tap was quiet (2,328 lines, bootanim 0, event 0) — the ~1090 s framing is dead; the event follows the bootanim restart, not the clock.
+  Sender UNNAMED 5th time (API lines naming 506: 0; only post-reap group-kill L16766 + cgroup-kill L16767). SF is the actor, NOT the sender (uid 1000 vs uid 0, EPERM; ctl.start sends no signal; f24-536.609 counterexample). Binder precursor 5/5 (3 lines around the event).
+  System_server death 673 @ g=565.024 — GateKeeper-NPE self-kill, 6th recurrence (crash file @1699658745034, delta 5.0 s, IN window; KillApplicationHandler L16122; NPE L16126). Only system_server death in the flight. Trigger PARTIAL (0x8893 14, NPE 1, 0xd1008403 0).
+  Holds ALL MET: T720 PASS 1 / FAIL 0; T721 fence 1 (L15934); Invalid 0; REJECT 0; EPERM 0; simplefb 1; sys.boot_completed 11 (first 512.663 s); panic/Oops/BUG 0; T723_PROBE 27; [T737] 9; [T739] 7; [T740] 3; spam 0/0; dup-fail 0 / 989.3 s (below both baselines). Watchdog KILLING 0.
+  Deliverables on the Mac worktree: findings-t747.md (12,831 B, Verdict: FAIL x1), outcome-t747.txt, TIMELINE-t747.md, DEATH_NOTE-T747.md, analysis-t747.txt, regression files (f24/f23/f22), t747-mining-record.md, progress-t747.txt, heartbeat.json (CLOSED FAIL). Box sync to t747/ in progress.
+Box sync VERIFIED 23:05 AEDT: 30/30 files SHA-match Mac vs box t747/ (findings 72ab9227, outcome 4f8e9e45, UART 844c44a7, scripts d708744c/795a1984). Lane complete.

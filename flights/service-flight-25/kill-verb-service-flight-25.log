@@ -1,0 +1,87 @@
+# T747 kill-verb tap for T747 service-flight-25 — live supervisor-side tap, written as the flight runs
+[   28.459296] init: Sending signal 9 to service 'exec 7 (/system/bin/vdc keymaster earlyBootEnded)' (pid 313) process group...
+[   50.137178] init: Sending signal 9 to service 'odsign' (pid 473) process group...
+[   50.322362] init: Sending signal 9 to service 'exec 11 (/system/bin/fsverity_init --lock)' (pid 477) process group...
+[   57.887772] init: Sending signal 9 to service 'bpfloader' (pid 484) process group...
+[   79.078610] init: Sending signal 9 to service 'exec 17 (/system/bin/bootstat --set_system_boot_reason)' (pid 589) process group...
+[   79.630638] init: Sending signal 9 to service 'exec 18 (/system/bin/flags_health_check BOOT_FAILURE)' (pid 597) process group...
+[  179.810310] init: Sending signal 9 to service 'idmap2d' (pid 772) process group...
+[  427.574656] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 1224) process group...
+[  427.757778] init: Sending signal 9 to service 'artd' (pid 835) process group...
+[  456.333902] init: Sending signal 9 to service 'idmap2d' (pid 1343) process group...
+[  482.217562] init: Sending signal 9 to service 'idmap2d' (pid 1455) process group...
+[  503.075354] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 1672) process group...
+[  510.453550] init: Sending signal 9 to service 'bootanim' (pid 629) process group...
+[  517.393680] init: Sending signal 9 to service 'logd-auditctl' (pid 1796) process group...
+[  521.064924] init: Sending signal 9 to service 'exec 21 (/system/bin/bootstat --record_boot_complete --record_boot_reason --record_time_since_factory_reset -l)' (pid 1795) process group...
+[  527.649010] init: Sending signal 9 to service 'apexd' (pid 323) process group...
+11-10 23:25:19.009 I/ActivityManager(  673): Killing 1538:com.android.bluetooth/1002 (adj 0): bg anr
+11-10 23:25:21.022 I/Zygote  (  506): Process 1538 exited due to signal 9 (Killed)
+[  552.622280] init: Sending signal 9 to service 'zygote' (pid 506) process group...
+[  554.193824] init: Sending signal 9 to service 'audioserver' (pid 579) process group...
+11-10 23:25:50.052 I/Zygote  (  506): Process 673 exited due to signal 9 (Killed)
+11-10 23:25:50.053 E/Zygote  (  506): Exit zygote because system server (pid 673) has terminated
+[  632.595046] init: Sending signal 9 to service 'apexd' (pid 2212) process group...
+[  660.631952] init: Sending signal 9 to service 'exec 24 (/system/bin/extra_free_kbytes.sh 10800)' (pid 2320) process group...
+[  660.805928] init: Sending signal 9 to service 'idmap2d' (pid 2278) process group...
+[  692.582560] init: Sending signal 9 to service 'vendor.biometrics.fingerprint-service.ranchu' (pid 2388) process group...
+[  714.921576] init: Sending signal 9 to service 'idmap2d' (pid 2534) process group...
+[  734.443410] init: Sending signal 9 to service 'bootanim' (pid 2045) process group...
+[  747.095446] init: Sending signal 9 to service 'exec 25 (/bin/rm -rf /data/per_boot)' (pid 2881) process group...
+11-10 23:29:16.827 I/Zygote  ( 2054): Process 2607 exited due to signal 9 (Killed)
+11-10 23:29:42.277 I/ActivityManager( 2181): Killing 2438:com.android.systemui/u0a83 (adj -800): user request after error
+[  852.704214] init: Sending signal 9 to service 'apexd' (pid 2851) process group...
+11-10 23:29:47.658 I/ActivityManager( 2181): Killing PhantomProcessRecord {76a95f 3081:2981:crash_dump64/1002}: Stale process
+11-10 23:29:49.746 I/Zygote  ( 2054): Process 2637 exited due to signal 9 (Killed)
+11-10 23:29:55.175 I/Zygote  ( 2054): Process 2438 exited due to signal 9 (Killed)
+11-10 23:30:03.403 I/Zygote  ( 2054): Process 3161 exited due to signal 9 (Killed)
+11-10 23:30:11.879 I/Zygote  ( 2054): Process 3243 exited due to signal 9 (Killed)
+11-10 23:30:16.131 I/Zygote  ( 2054): Process 3276 exited due to signal 9 (Killed)
+11-10 23:30:18.079 I/Zygote  ( 2054): Process 2981 exited due to signal 9 (Killed)
+11-10 23:30:24.102 I/Zygote  ( 2054): Process 3176 exited due to signal 9 (Killed)
+11-10 23:30:25.417 I/Zygote  ( 2054): Process 3348 exited due to signal 9 (Killed)
+11-10 23:30:30.598 I/Zygote  ( 2054): Process 3377 exited due to signal 9 (Killed)
+11-10 23:31:02.193 I/Zygote  ( 2054): Process 3211 exited due to signal 9 (Killed)
+11-10 23:31:09.602 I/Zygote  ( 2054): Process 3460 exited due to signal 9 (Killed)
+11-10 23:32:06.929 I/Zygote  ( 2054): Process 3707 exited due to signal 9 (Killed)
+11-10 23:32:08.956 I/Zygote  ( 2054): Process 3689 exited due to signal 9 (Killed)
+11-10 23:32:12.937 I/ActivityManager( 2181): Killing 3733:com.android.phone/1001 (adj -800): bg anr
+11-10 23:32:13.706 I/Zygote  ( 2054): Process 3733 exited due to signal 9 (Killed)
+11-10 23:32:35.591 I/Zygote  ( 2054): Process 4027 exited due to signal 9 (Killed)
+11-10 23:33:10.305 I/Zygote  ( 2054): Process 4309 exited due to signal 9 (Killed)
+11-10 23:33:25.338 I/Zygote  ( 2054): Process 4043 exited due to signal 9 (Killed)
+11-10 23:33:37.963 I/Zygote  ( 2054): Process 4506 exited due to signal 9 (Killed)
+11-10 23:34:35.345 I/Zygote  ( 2054): Process 4950 exited due to signal 9 (Killed)
+11-10 23:34:46.589 I/Zygote  ( 2054): Process 4531 exited due to signal 9 (Killed)
+    00000072'd29d4000-000000711-10 23:34:46.590 I/Zygote  ( 2054): Process 5006 exited due to signal 9 (Killed)
+11-10 23:34:59.926 I/Zygote  ( 2054): Process 4594 exited due to signal 9 (Killed)
+11-10 23:35:14.407 I/Zygote  ( 2054): Process 5160 exited due to signal 9 (Killed)
+11-10 23:35:27.422 I/Zygote  ( 2054): Process 5273 exited due to signal 9 (Killed)
+11-10 23:35:47.130 I/Zygote  ( 2054): Process 5420 exited due to signal 9 (Killed)
+11-10 23:36:02.335 I/Zygote  ( 2054): Process 5084 exited due to signal 9 (Killed)
+11-10 23:36:04.182 I/ActivityManager( 2181): Killing 5160:com.android.phone/1001 (adj -10000): bg anr
+11-10 23:36:08.520 I/ActivityManager( 2181): Killing 5273:com.android.phone/1001 (adj -10000): bg anr
+11-10 23:36:10.076 I/ActivityManager( 2181): Killing 5363:com.android.phone/1001 (adj -800): bg anr
+11-10 23:36:14.260 I/Zygote  ( 2054): Process 5363 exited due to signal 9 (Killed)
+11-10 23:37:05.728 I/Zygote  ( 2054): Process 5547 exited due to signal 9 (Killed)
+11-10 23:37:11.815 I/Zygote  ( 2054): Process 5592 exited due to signal 9 (Killed)
+11-10 23:38:09.934 I/Zygote  ( 2054): Process 5829 exited due to signal 9 (Killed)
+11-10 23:38:14.542 I/Zygote  ( 2054): Process 5865 exited due to signal 9 (Killed)
+11-10 23:39:20.552 I/Zygote  ( 2054): Process 6182 exited due to signal 9 (Killed)
+11-10 23:39:21.868 I/Zygote  ( 2054): Process 6151 exited due to signal 9 (Killed)
+11-10 23:39:26.205 I/ActivityManager( 2181): Killing 3299:com.android.managedprovisioning/u0a39 (adj 999): empty #23
+11-10 23:39:26.206 I/ActivityManager( 2181): Killing 4276:com.android.traceur/u0a48 (adj 999): empty #24
+11-10 23:39:26.950 I/Zygote  ( 2054): Process 3036 exited due to signal 9 (Killed)
+11-10 23:39:26.980 I/Zygote  ( 2054): Process 3129 exited due to signal 9 (Killed)
+11-10 23:39:26.980 I/Zygote  ( 2054): Process 3336 exited due to signal 9 (Killed)
+11-10 23:39:26.981 I/Zygote  ( 2054): Process 3392 exited due to signal 9 (Killed)
+11-10 23:39:26.982 I/Zygote  ( 2054): Process 3565 exited due to signal 9 (Killed)
+11-10 23:39:26.983 I/Zygote  ( 2054): Process 3661 exited due to signal 9 (Killed)
+11-10 23:39:26.983 I/Zygote  ( 2054): Process 4214 exited due to signal 9 (Killed)
+11-10 23:39:27.317 I/Zygote  ( 2054): Process 4406 exited due to signal 9 (Killed)
+11-10 23:39:27.318 I/Zygote  ( 2054): Process 4483 exited due to signal 9 (Killed)
+11-10 23:39:28.800 I/Zygote  ( 2054): Process 4276 exited due to signal 9 (Killed)
+11-10 23:39:28.980 I/Zygote  ( 2054): Process 3299 exited due to signal 9 (Killed)
+11-10 23:39:30.002 I/Zygote  ( 2054): Process 3232 exited due to signal 9 (Killed)
+11-10 23:39:30.429 I/Zygote  ( 2054): Process 4569 exited due to signal 9 (Killed)
+11-10 23:39:48.552 I/Zygote  ( 2054): Process 6488 exited due to signal 9 (Killed)

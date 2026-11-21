@@ -1,0 +1,54 @@
+# T747 binder-death tap for T747 service-flight-25 â€” live supervisor-side tap, written as the flight runs
+11-10 23:25:29.973 W/InputManager-JNI(  673): Input channel object 'd809d12 com.android.settings/com.android.settings.FallbackHome (client)' was disposed without first being removed with the input manager!
+11-10 23:29:03.666 I/ActivityManager( 2181): Process com.android.settings (pid 2648) has died: fg  TOP 
+11-10 23:29:54.605 W/InputManager-JNI( 2181): Input channel object 'recents_animation_input_consumer (client)' was disposed without first being removed with the input manager!
+11-10 23:29:54.636 W/InputManager-JNI( 2181): Input channel object '[Gesture Monitor] swipe-up (client)' was disposed without first being removed with the input manager!
+11-10 23:29:54.672 W/InputManager-JNI( 2181): Input channel object '4fb76e0 Taskbar (client)' was disposed without first being removed with the input manager!
+ :;/apex/com.android.appsearch/javalib/framework-appsearch.jarŠS€à‹œ¯€€Œœ¯€€ :=/apex/com.android.adservices/javalib/framework-sdksandbox.jarŠ9€€Œœ¯€€Žœ¯ (:%[anon:dalvik-thread local mark stack]Š:€€Žœ¯€€§œ¯ :(/apex/com.android.art/javalib/okhttp.jarŠ511-10 23:30:51.595 I/WindowManager( 2181): WIN DEATH: Window{c27bfbd u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:30:51.597 W/InputManager-JNI( 2181): Input channel object 'c27bfbd com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:30:51.605 I/ActivityManager( 2181): Process com.android.launcher3 (pid 3410) has died: fg  TOP 
+11-10 23:31:42.757 I/WindowManager( 2181): WIN DEATH: Window{ef002b5 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:31:42.758 W/InputManager-JNI( 2181): Input channel object 'ef002b5 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:31:42.766 I/ActivityManager( 2181): Process com.android.launcher3 (pid 3799) has died: fg  TOP 
+11-10 23:32:04.375 W/InputManager-JNI( 2181): Input channel object 'recents_animation_input_consumer (client)' was disposed without first being removed with the input manager!
+11-10 23:32:04.405 I/WindowManager( 2181): WIN DEATH: Window{771cdf9 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:32:04.406 W/InputManager-JNI( 2181): Input channel object '771cdf9 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:32:04.408 W/InputManager-JNI( 2181): Input channel object '[Gesture Monitor] swipe-up (client)' was disposed without first being removed with the input manager!
+11-10 23:32:04.415 I/WindowManager( 2181): WIN DEATH: Window{14f35e4 u0 Taskbar}
+11-10 23:32:04.416 W/InputManager-JNI( 2181): Input channel object '14f35e4 Taskbar (client)' was disposed without first being removed with the input manager!
+11-10 23:32:04.441 I/ActivityManager( 2181): Process com.android.launcher3 (pid 3914) has died: fg  TOP 
+11-10 23:32:06.679 E/ActivityTaskManager( 2181): 	at com.android.server.wm.WindowState$DeathRecipient.binderDied(WindowState.java:2945)
+11-10 23:32:06.679 E/ActivityTaskManager( 2181): 	at android.os.IBinder$DeathRecipient.binderDied(IBinder.java:319)
+11-10 23:33:59.527 I/WindowManager( 2181): WIN DEATH: Window{f5a6cc8 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:33:59.528 W/InputManager-JNI( 2181): Input channel object 'f5a6cc8 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+p11-10 23:33:59.536 I/ActivityManager( 2181): Process com.android.launcher3 (pid 4547) has died: fg  TOP 
+11-10 23:36:02.202 I/WindowManager( 2181): WIN DEATH: Window{85f2ab4 u0 ScreenDecorOverlayBottom}
+11-10 23:36:23.631 W/BinderNative( 2181): Uncaught exception from death notification
+11-10 23:36:23.631 W/BinderNative( 2181): java.lang.NullPointerException: connectionToken must not be null
+11-10 23:36:23.631 W/BinderNative( 2181): 	at com.android.server.input.InputManagerService.removeSpyWindowGestureMonitor(InputManagerService.java:739)
+11-10 23:36:23.631 W/BinderNative( 2181): 	at com.android.server.input.InputManagerService$$ExternalSyntheticLambda7.binderDied(R8$$SyntheticClass:0)
+11-10 23:36:23.631 W/BinderNative( 2181): 	at android.os.IBinder$DeathRecipient.binderDied(IBinder.java:319)
+    00000072'bbae8000-00000072'bbae8fff r--     20000      1000  /system/lib64/libz.so (BuildId: 51d55e214377c528611-10 23:36:23.649 I/ActivityManager( 2181): Process com.android.launcher3 (pid 5470) has died: fg  TOP 
+11-10 23:36:23.658 I/WindowManager( 2181): WIN DEATH: Window{9e0e460 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:36:23.659 W/InputManager-JNI( 2181): Input channel object '9e0e460 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:37:27.782 I/ActivityManager( 2181): Process com.android.launcher3 (pid 5851) has died: fg  TOP 
+11-10 23:37:27.786 I/WindowManager( 2181): WIN DEATH: Window{f802338 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:37:27.787 W/InputManager-JNI( 2181): Input channel object 'f802338 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:37:51.478 I/ActivityManager( 2181): Process com.android.launcher3 (pid 5957) has died: fg  TOP 
+11-10 23:37:51.481 I/WindowManager( 2181): WIN DEATH: Window{5b24b1f u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:37:51.483 W/InputManager-JNI( 2181): Input channel object '5b24b1f com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:38:12.780 W/InputManager-JNI( 2181): Input channel object 'recents_animation_input_consumer (client)' was disposed without first being removed with the input manager!
+11-10 23:39:01.253 W/InputManager-JNI( 2181): Input channel object 'recents_animation_input_consumer (client)' was disposed without first being removed with the input manager!
+11-10 23:39:01.286 I/WindowManager( 2181): WIN DEATH: Window{4bbce57 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+11-10 23:39:01.290 W/InputManager-JNI( 2181): Input channel object '[Gesture Monitor] swipe-up (client)' was disposed without first being removed with the input manager!
+11-10 23:39:01.291 I/ActivityManager( 2181): Process com.android.launcher3 (pid 6288) has died: fg  TOP 
+11-10 23:39:01.297 W/InputManager-JNI( 2181): Input channel object '4bbce57 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher (client)' was disposed without first being removed with the input manager!
+11-10 23:39:01.308 I/WindowManager( 2181): WIN DEATH: Window{469df3d u0 Taskbar}
+11-10 23:39:01.309 W/InputManager-JNI( 2181): Input channel object '469df3d Taskbar (client)' was disposed without first being removed with the input manager!
+11-10 23:39:04.603 E/ActivityTaskManager( 2181): 	at com.android.server.wm.WindowState$DeathRecipient.binderDied(WindowState.java:2945)
+11-10 23:39:04.603 E/ActivityTaskManager( 2181): 	at android.os.IBinder$DeathRecipient.binderDied(IBinder.java:319)
+11-10 23:39:25.843 W/InputManager-JNI( 2181): Input channel object 'recents_animation_input_consumer (client)' was disposed without first being removed with the input manager!
+    00000070'1c4f5000-00000070'1c4f5fff rw-     20000      1000  /system/lib11-10 23:39:25.862 I/ActivityManager( 2181): Process com.android.launcher3 (pid 6421) has died: fg  TOP 
+11-10 23:39:25.865 I/WindowManager( 2181): WIN DEATH: Window{ebf14ef u0 Taskbar}
+11-10 23:39:25.866 W/InputManager-JNI( 2181): Input channel object 'ebf14ef Taskbar (client)' was disposed without first being removed with the input manager!
+11-10 23:39:25.875 W/InputManager-JNI( 2181): Input channel object '[Gesture Monitor] swipe-up (client)' was disposed without first being removed with the input manager!
