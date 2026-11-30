@@ -4900,6 +4900,311 @@ fn t768_classify(word: u32) -> usize {
             }
         }
 
+        // 24. T781b: AdvSIMD DUP (general, 128-bit) + STR/STUR Q.
+        // The engine has no SIMD execution (U2: R_FP_UNSUPPORTED); the
+        // first NEON word glibc-static /init executes is `dup v0.16b, w1`
+        // (__memset_generic+4, called from _dl_aux_init, len 416 — the
+        // large path, which then needs only Q stores + DC ZVA, §15).
+        // DUP encoding (assembler-verified): (word & 0xFF00FC00) ==
+        // 0x4E000C00 pins Q=1, bits[29:21]=001110000, bits[15:11]=00001,
+        // bit10=1; imm5 (bits[20:16]) is one-hot: 1=.16b, 2=.8h, 4=.4s,
+        // 8=.2d. The element form (dup v0.16b, v1.b[0] = 0x4E010420)
+        // has bits[15:10]=000001 and is NOT matched; 64-bit (Q=0) DUP
+        // is not claimed. STR Q unsigned offset: (word & 0xFFC00000) ==
+        // 0x3D800000, va = base + imm12*16. STUR Q: (word & 0xFFC00000)
+        // == 0x3C800000, va = base + sign-extended imm9. Both store
+        // qregs[rt] (low half first) via two translated 8-byte halves,
+        // mirroring the STP arm (translate both halves before writing
+        // either). STP Q already works via the U2 pair lift (t631) +
+        // interpreter StoreQ, so no arm is needed for it. STR/STUR S
+        // (the memset small path) are NOT covered yet — a later fault
+        // there is the next iteration, not this one.
+        if (word & 0xFF00_FC00) == 0x4E00_0C00 {
+            let imm5 = (word >> 16) & 0x1F;
+            let elem_bits: u32 = match imm5 {
+                0b00001 => 8,
+                0b00010 => 16,
+                0b00100 => 32,
+                0b01000 => 64,
+                _ => return None,
+            };
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rd = (word & 0x1F) as usize;
+            let src = if rn == 31 {
+                if elem_bits == 64 {
+                    self.machine.cpu[0].sp
+                } else {
+                    0 // Wn == 31 is WZR
+                }
+            } else if elem_bits == 64 {
+                self.machine.cpu[0].regs[rn]
+            } else {
+                (self.machine.cpu[0].regs[rn] as u32) as u64
+            };
+            let elem_mask: u64 = if elem_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << elem_bits) - 1
+            };
+            let elem = src & elem_mask;
+            let mut v: u128 = 0;
+            let mut i = 0;
+            while i < 128 / elem_bits {
+                v = (v << elem_bits) | (elem as u128);
+                i += 1;
+            }
+            self.machine.cpu[0].qregs[rd][0] = v as u64;
+            self.machine.cpu[0].qregs[rd][1] = (v >> 64) as u64;
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFFC0_0000) == 0x3D80_0000 || (word & 0xFFC0_0000) == 0x3C80_0000 {
+            // STR Q (unsigned offset, scale 16) or STUR Q (simm9).
+            let is_stur = (word & 0xFFC0_0000) == 0x3C80_0000;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rt = (word & 0x1F) as usize;
+            let base = if rn == 31 {
+                self.machine.cpu[0].sp
+            } else {
+                self.machine.cpu[0].regs[rn]
+            };
+            let va = if is_stur {
+                let imm9 = ((word >> 12) & 0x1FF) as i64;
+                let imm9 = (imm9 << 55) >> 55; // sign-extend 9 bits
+                base.wrapping_add(imm9 as u64)
+            } else {
+                let imm12 = ((word >> 10) & 0xFFF) as u64;
+                base.wrapping_add(imm12 * 16)
+            };
+            let lo = self.machine.cpu[0].qregs[rt][0];
+            let hi = self.machine.cpu[0].qregs[rt][1];
+            let pa = match self.translate_data_orch(va, Access::Write) {
+                Ok(pa) => pa,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let va2 = va.wrapping_add(8);
+            let pa2 = match self.translate_data_orch(va2, Access::Write) {
+                Ok(pa) => pa,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let off = match self.ram_offset(pa, 8) {
+                Ok(off) => off,
+                Err(_) => return None, // MMIO/device: WASM path knows it.
+            };
+            let off2 = match self.ram_offset(pa2, 8) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+            if is_kernel_text_va(va) {
+                self.invalidate_code_cache();
+            }
+            self.machine.ram[off..off + 8].copy_from_slice(&lo.to_le_bytes());
+            self.machine.ram[off2..off2 + 8].copy_from_slice(&hi.to_le_bytes());
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        // 24c. T781b: MOVI (vector, modified immediate) — the second NEON
+        // word glibc-static /init executes (`movi v31.4s, #0` in
+        // __tunables_init). Encoding (assembler-verified): (word &
+        // 0xFF000C00) == 0x4F000400 pins bits[31:24]=0x4F, bits[11:10]=01;
+        // imm8 = (bits[18:16] << 5) | bits[9:5]; cmode = bits[15:12].
+        // ORR/BIC immediate are excluded by construction: ORR uses odd
+        // cmode (0x1/0x3/0x5/0x7 for .4s, 0x9 for .8h) and BIC lives in
+        // the 0x6F top byte, so only even cmode is claimed here — cmode
+        // 0x9 (.8h lsl#8, ambiguous with ORR .8h) is NOT claimed.
+        // cmode 0xE=.16b (byte replicated), 0x8=.8h (halfword), 0x0/2/4/6
+        // =.4s lsl #0/8/16/24, 0xC/D=.4s MSL #8/#16. The .2d form
+        // (0x6F, cmode 0xE) only encodes #0 (assembler rejects nonzero),
+        // so it is claimed only with imm==0.
+        if (word & 0xFF00_0C00) == 0x4F00_0400 {
+            let cmode = (word >> 12) & 0xF;
+            let imm = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
+            let rd = (word & 0x1F) as usize;
+            let v: u128 = match cmode {
+                0xE => {
+                    // .16b: byte replicated 16x.
+                    let b = imm as u128;
+                    let mut v: u128 = 0;
+                    for _ in 0..16 {
+                        v = (v << 8) | b;
+                    }
+                    v
+                }
+                0x8 => {
+                    // .8h: halfword replicated 8x.
+                    let h = imm as u128;
+                    let mut v: u128 = 0;
+                    for _ in 0..8 {
+                        v = (v << 16) | h;
+                    }
+                    v
+                }
+                0x0 | 0x2 | 0x4 | 0x6 => {
+                    // .4s lsl #0/8/16/24.
+                    let shift = (cmode >> 1) * 8;
+                    let lane = (imm as u128) << shift;
+                    let mut v: u128 = 0;
+                    for _ in 0..4 {
+                        v = (v << 32) | lane;
+                    }
+                    v
+                }
+                0xC => {
+                    // .4s MSL #8: (imm << 8) | 0xFF per lane.
+                    let lane = (((imm as u128) << 8) | 0xFF) as u128;
+                    let mut v: u128 = 0;
+                    for _ in 0..4 {
+                        v = (v << 32) | lane;
+                    }
+                    v
+                }
+                0xD => {
+                    // .4s MSL #16: (imm << 16) | 0xFFFF per lane.
+                    let lane = (((imm as u128) << 16) | 0xFFFF) as u128;
+                    let mut v: u128 = 0;
+                    for _ in 0..4 {
+                        v = (v << 32) | lane;
+                    }
+                    v
+                }
+                _ => return None,
+            };
+            self.machine.cpu[0].qregs[rd][0] = v as u64;
+            self.machine.cpu[0].qregs[rd][1] = (v >> 64) as u64;
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFF00_FC00) == 0x6F00_E400 {
+            // MOVI .2d, #0 only (nonzero imm is assembler-invalid).
+            let imm = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
+            if imm != 0 {
+                return None;
+            }
+            let rd = (word & 0x1F) as usize;
+            self.machine.cpu[0].qregs[rd] = [0, 0];
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        // 24d. T781b: LDR/LDUR/STR/STUR Q/D/S — __libc_setup_tls's
+        // `ldr q31, [x0, #32]` and the memset small path's S stores.
+        // Masks (assembler-verified, (word & 0xFFC00000)): Q LDR
+        // 0x3DC00000 / LDUR 0x3CC00000 (STR/STUR Q are §24b); D LDR
+        // 0xFD400000 / LDUR 0xFC400000 / STR 0xFD000000 / STUR
+        // 0xFC000000; S LDR 0xBD400000 / LDUR 0xBC400000 / STR
+        // 0xBD000000 / STUR 0xBC000000. Unsigned-offset scale: Q 16,
+        // D 8, S 4; unscaled uses sign-extended imm9. Loads zero the
+        // upper bits (LDR D zeroes the top 64, LDR S the top 96);
+        // stores write only the low 4/8/16 bytes.
+        let masked_qds = word & 0xFFC0_0000;
+        let (is_load_qds, is_unscaled_qds, nbytes_qds): (bool, bool, u64) =
+            match masked_qds {
+                0x3DC0_0000 => (true, false, 16),  // LDR Q
+                0x3CC0_0000 => (true, true, 16),   // LDUR Q
+                0xFD40_0000 => (true, false, 8),   // LDR D
+                0xFC40_0000 => (true, true, 8),    // LDUR D
+                0xBD40_0000 => (true, false, 4),   // LDR S
+                0xBC40_0000 => (true, true, 4),    // LDUR S
+                0xFD00_0000 => (false, false, 8),  // STR D
+                0xFC00_0000 => (false, true, 8),   // STUR D
+                0xBD00_0000 => (false, false, 4),  // STR S
+                0xBC00_0000 => (false, true, 4),   // STUR S
+                _ => return None,
+            };
+        {
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rt = (word & 0x1F) as usize;
+            let base = if rn == 31 {
+                self.machine.cpu[0].sp
+            } else {
+                self.machine.cpu[0].regs[rn]
+            };
+            let va = if is_unscaled_qds {
+                let imm9 = ((word >> 12) & 0x1FF) as i64;
+                let imm9 = (imm9 << 55) >> 55; // sign-extend 9 bits
+                base.wrapping_add(imm9 as u64)
+            } else {
+                let imm12 = ((word >> 10) & 0xFFF) as u64;
+                base.wrapping_add(imm12 * nbytes_qds)
+            };
+            let access = if is_load_qds {
+                Access::Read
+            } else {
+                Access::Write
+            };
+            let pa = match self.translate_data_orch(va, access) {
+                Ok(pa) => pa,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let first_len = if nbytes_qds == 16 { 8 } else { nbytes_qds };
+            let off = match self.ram_offset(pa, first_len) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+            let mut off2: usize = 0;
+            if nbytes_qds == 16 {
+                let va2 = va.wrapping_add(8);
+                let pa2 = match self.translate_data_orch(va2, access) {
+                    Ok(pa) => pa,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                off2 = match self.ram_offset(pa2, 8) {
+                    Ok(off) => off,
+                    Err(_) => return None,
+                };
+            }
+            if is_load_qds {
+                match nbytes_qds {
+                    16 => {
+                        let lo = u64::from_le_bytes(
+                            self.machine.ram[off..off + 8].try_into().unwrap(),
+                        );
+                        let hi = u64::from_le_bytes(
+                            self.machine.ram[off2..off2 + 8].try_into().unwrap(),
+                        );
+                        self.machine.cpu[0].qregs[rt] = [lo, hi];
+                    }
+                    8 => {
+                        let v = u64::from_le_bytes(
+                            self.machine.ram[off..off + 8].try_into().unwrap(),
+                        );
+                        self.machine.cpu[0].qregs[rt] = [v, 0];
+                    }
+                    _ => {
+                        let v = u32::from_le_bytes(
+                            self.machine.ram[off..off + 4].try_into().unwrap(),
+                        ) as u64;
+                        self.machine.cpu[0].qregs[rt] = [v, 0];
+                    }
+                }
+            } else {
+                if is_kernel_text_va(va) {
+                    self.invalidate_code_cache();
+                }
+                match nbytes_qds {
+                    16 => {
+                        let lo = self.machine.cpu[0].qregs[rt][0];
+                        let hi = self.machine.cpu[0].qregs[rt][1];
+                        self.machine.ram[off..off + 8]
+                            .copy_from_slice(&lo.to_le_bytes());
+                        self.machine.ram[off2..off2 + 8]
+                            .copy_from_slice(&hi.to_le_bytes());
+                    }
+                    8 => {
+                        let v = self.machine.cpu[0].qregs[rt][0];
+                        self.machine.ram[off..off + 8]
+                            .copy_from_slice(&v.to_le_bytes());
+                    }
+                    _ => {
+                        let v = self.machine.cpu[0].qregs[rt][0] as u32;
+                        self.machine.ram[off..off + 4]
+                            .copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
         None
     }
 
@@ -8957,6 +9262,112 @@ mod tests {
         let cpu = &o.machine().cpu[0];
         assert_eq!(cpu.pc, start + 8);
         assert_eq!(cpu.sp, T781B_USP - 0x30);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v9_dup_str_q_memset_path() {
+        // V9: DUP (general, 128-bit) + STR Q + STUR Q — the
+        // __memset_generic large path (__memset_generic+4..+0x38).
+        // dup v0.16b, w1 (0x4E010C20); str q0, [x0] (0x3D800000);
+        // stur q0, [x5, #-16] (0x3C9F00A0). Also a .4s DUP variant.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E01_0C20);
+        o.machine_mut().cpu[0].regs[1] = 0x5A;
+        o.machine_mut().cpu[0].regs[0] = dst;
+        o.machine_mut().cpu[0].regs[5] = dst + 0x20;
+        t781b_step(&mut o); // dup v0.16b, w1
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x5A5A_5A5A_5A5A_5A5A; 2]);
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x3D80_0000]); // str q0, [x0]
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(&o.machine().ram[s..s + 16], &[0x5A; 16]);
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x3C9F_00A0]); // stur q0, [x5, #-16]
+        t781b_step(&mut o);
+        let s2 = (dst + 0x10 - RAM_BASE) as usize;
+        assert_eq!(&o.machine().ram[s2..s2 + 16], &[0x5A; 16]);
+        // DUP .4s variant: dup v1.4s, w2 (0x4E040C41).
+        o.machine_mut().cpu[0].regs[2] = 0x1122_3344;
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x4E04_0C41]);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x1122_3344_1122_3344; 2]
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v10_movi_variants() {
+        // V10: MOVI (vector modified immediate) — __tunables_init's
+        // `movi v31.4s, #0` plus .16b/.8h/.4s-shift variants.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4F00_041F);
+        t781b_step(&mut o); // movi v31.4s, #0
+        assert_eq!(o.machine().cpu[0].qregs[31], [0, 0]);
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x4F07_E7E0]); // movi v0.16b, #0xff
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [u64::MAX; 2]);
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x4F00_8641]); // movi v1.8h, #0x12
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0012_0012_0012_0012; 2]);
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x4F00_2644]); // movi v4.4s, #0x12, lsl #8
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[4],
+            [0x0000_1200_0000_1200; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0x6F00_E403]); // movi v3.2d, #0
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0, 0]);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v11_ldr_q_s_d() {
+        // V11: LDR/LDUR/STR/STUR Q/D/S — __libc_setup_tls's
+        // `ldr q31, [x0, #32]` and the memset small path's S stores.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3DC0_081F);
+        let pat: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+        ];
+        o.machine_mut().cpu[0].regs[0] = dst;
+        {
+            let s = (dst + 32 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&pat);
+        }
+        t781b_step(&mut o); // ldr q31, [x0, #32]
+        assert_eq!(
+            o.machine().cpu[0].qregs[31],
+            [
+                u64::from_le_bytes(pat[0..8].try_into().unwrap()),
+                u64::from_le_bytes(pat[8..16].try_into().unwrap())
+            ]
+        );
+        // ldur q0, [x0, #-16] with x0 = dst+16 reads dst.
+        o.machine_mut().cpu[0].regs[0] = dst + 16;
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x3CDF_0000]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0][0], 0);
+        // STR S / LDR S round trip (upper bits zeroed by the load).
+        o.machine_mut().cpu[0].qregs[5] = [0xAABB_CCDD, 0x1122_3344_5566_7788];
+        o.machine_mut().cpu[0].regs[2] = dst + 0x40;
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0xBD00_0845]); // str s5, [x2, #8]
+        t781b_step(&mut o);
+        let s = (dst + 0x48 - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            0xAABB_CCDD
+        );
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0xBD40_0845]); // ldr s5, [x2, #8]
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0xAABB_CCDD, 0]);
+        // LDR D zeroes the top half.
+        o.machine_mut().cpu[0].regs[3] = dst + 0x50;
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0xFD40_0867]); // ldr d7, [x3, #16]
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[7][1], 0);
         assert_eq!(o.halted(), None);
     }
 
