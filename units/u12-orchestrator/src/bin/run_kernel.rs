@@ -916,12 +916,21 @@ fn main() {
         );
         // T776: direct IrOp miss-interpreter counts per decoded class.
         println!(
-            "[interp] long_mul={} mrs_tpidr={} msr_daif={} sys_nop={} total={}",
+            "[interp] long_mul={} mrs_tpidr={} msr_daif={} sys_nop={} total={} alu={} shift={} mem={} sys={} branch={} q={} hvc_wfi={} t777_total={} wasm_invocations={}",
             orch.t776_interp_long_mul,
             orch.t776_interp_mrs_tpidr,
             orch.t776_interp_msr_daif,
             orch.t776_interp_sys_nop,
-            orch.t776_interp_total
+            orch.t776_interp_total,
+            orch.t777_interp_alu,
+            orch.t777_interp_shift,
+            orch.t777_interp_mem,
+            orch.t777_interp_sys,
+            orch.t777_interp_branch,
+            orch.t777_interp_q,
+            orch.t777_interp_hvc_wfi,
+            orch.t777_interp_total,
+            orch.t777_wasm_invocations
         );
     }
 }

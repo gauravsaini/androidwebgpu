@@ -643,7 +643,87 @@ impl SoftTlb {
     }
 }
 
+/// T777: TLB lookup shared by the orchestrator and the WASM host
+/// (extracted from `Orchestrator::tlb_lookup` unchanged — same key:
+/// VA page + access + EL + TTBR0/TTBR1/TCR/SCTLR; MMU off never hits).
+fn tlb_lookup_in(
+    tlb: &std::cell::RefCell<SoftTlb>,
+    sysregs: &SysRegs,
+    va: u64,
+    access: Access,
+    el: El,
+) -> Option<u64> {
+    if sysregs.sctlr_el1 & 1 == 0 {
+        return None;
+    }
+    let mut tlb = tlb.borrow_mut();
+    tlb.lookups += 1;
+    let va_page = va & !0xFFF;
+    let e = tlb.entries[SoftTlb::index(va_page)];
+    let acc = match access {
+        Access::Read => 0,
+        Access::Write => 1,
+        Access::Execute => 2,
+    };
+    let el_n = match el {
+        El::El0 => 0,
+        El::El1 => 1,
+    };
+    if e.valid
+        && e.va_page == va_page
+        && e.ttbr0 == sysregs.ttbr0_el1
+        && e.ttbr1 == sysregs.ttbr1_el1
+        && e.tcr == sysregs.tcr_el1
+        && e.sctlr == sysregs.sctlr_el1
+        && e.el == el_n
+        && e.access == acc
+    {
+        tlb.hits += 1;
+        Some(e.pa_page | (va & 0xFFF))
+    } else {
+        None
+    }
+}
+
+/// T777: TLB insert shared by the orchestrator and the WASM host
+/// (extracted from `Orchestrator::tlb_insert` unchanged).
+fn tlb_insert_in(
+    tlb: &std::cell::RefCell<SoftTlb>,
+    sysregs: &SysRegs,
+    va: u64,
+    pa: u64,
+    access: Access,
+    el: El,
+) {
+    if sysregs.sctlr_el1 & 1 == 0 {
+        return;
+    }
+    let mut tlb = tlb.borrow_mut();
+    let va_page = va & !0xFFF;
+    let acc = match access {
+        Access::Read => 0,
+        Access::Write => 1,
+        Access::Execute => 2,
+    };
+    let el_n = match el {
+        El::El0 => 0,
+        El::El1 => 1,
+    };
+    tlb.entries[SoftTlb::index(va_page)] = TlbEntry {
+        valid: true,
+        va_page,
+        pa_page: pa & !0xFFF,
+        ttbr0: sysregs.ttbr0_el1,
+        ttbr1: sysregs.ttbr1_el1,
+        tcr: sysregs.tcr_el1,
+        sctlr: sysregs.sctlr_el1,
+        el: el_n,
+        access: acc,
+    };
+}
+
 pub struct Orchestrator {
+
     pub machine: MachineState,
     pub transport: TransportState,
     pub gpu: GpuDevState,
@@ -713,6 +793,22 @@ pub struct Orchestrator {
     pub t776_interp_msr_daif: u64,
     pub t776_interp_sys_nop: u64,
     pub t776_interp_total: u64,
+    /// T777: direct IrOp interpreter counts for the remaining variants,
+    /// per class + total steps handled. `t777_interp_total` counts every
+    /// step the interpreter handles (including T776-class steps);
+    /// `t776_interp_total` keeps counting steps whose ops are all
+    /// T776-class, so T776's semantics are preserved exactly.
+    /// `t777_wasm_invocations` counts u3_wasm_jit::compile calls (one
+    /// per WASM-path entry) — the zero-WASM proof on the benchmarks.
+    pub t777_interp_alu: u64,
+    pub t777_interp_shift: u64,
+    pub t777_interp_mem: u64,
+    pub t777_interp_sys: u64,
+    pub t777_interp_branch: u64,
+    pub t777_interp_q: u64,
+    pub t777_interp_hvc_wfi: u64,
+    pub t777_interp_total: u64,
+    pub t777_wasm_invocations: u64,
     /// T774 software TLB (see SoftTlb). Interior mutability: the
     /// fetch path translates through &self.
     tlb: std::cell::RefCell<SoftTlb>,
@@ -730,6 +826,138 @@ fn default_executor() -> Box<dyn BlockExecutor> {
         // T759-C1: wasmi interpreter on native (candidate executor).
         Box::new(WasmiExecutor::new())
     }
+}
+
+/// T777: outcome of the direct IrOp interpreter.
+#[derive(Debug)]
+enum InterpOutcome {
+    /// All ops executed natively; `wfi` records a WFI in the block.
+    Handled { wfi: bool },
+    /// An op is outside the interpreter; the WASM path handles it.
+    NotHandled,
+    /// A data access faulted (MMU fault recorded in `last_mmu_fault`).
+    Fault {
+        va: u64,
+        access: Access,
+        df: DetailedFault,
+    },
+    /// A host call failed without an MMU fault (mirrors the WASM trap).
+    Trap { message: String },
+    /// Control reached the ExitVm sentinel (next PC == u64::MAX).
+    ExitVm,
+    /// Next PC == current PC without a WFI yield (mirrors the WASM
+    /// livelock guard).
+    Livelock,
+}
+
+/// T777: U3 `emit_shifted_b` in Rust (see u3-wasm-jit `emit_shifted_b`).
+/// `shift`: 0=LSL, 1=LSR, 2=ASR, 3=ROR. Returns None for a
+/// contract-violating shift code (U3 emits `unreachable` there).
+fn shifted_b_interp(bval: u64, shift: u8, amount: u8, is_32: bool) -> Option<u64> {
+    if shift > 3 {
+        return None;
+    }
+    let mut v = if is_32 { bval & 0xFFFF_FFFF } else { bval };
+    if amount > 0 {
+        if is_32 && shift == 3 {
+            // 32-bit ROR: ((b32 >> amount) | (b32 << (32 - amount))) & mask.
+            // Wrapping shifts mask the count mod 64, exactly like WASM.
+            v = (v.wrapping_shr(amount as u32)
+                | v.wrapping_shl((32i64.wrapping_sub(amount as i64)) as u32))
+                & 0xFFFF_FFFF;
+        } else if is_32 && shift == 2 {
+            // 32-bit ASR: sign-extend bit 31 to bit 63, then arithmetic
+            // shift by 32+amount.
+            v = (((v as i64).wrapping_shl(32)).wrapping_shr(32 + amount as u32)) as u64;
+        } else {
+            v = match shift {
+                0 => v.wrapping_shl(amount as u32),
+                1 => v.wrapping_shr(amount as u32),
+                2 => ((v as i64).wrapping_shr(amount as u32)) as u64,
+                3 => v.rotate_right(amount as u32),
+                _ => unreachable!(),
+            };
+        }
+    }
+    Some(v)
+}
+
+/// T777: U3 Bitfield lowering in Rust (see u3-wasm-jit Bitfield arm).
+/// Returns None for opc > 2 (U3 emits `unreachable` there).
+/// `dst_val` is the current destination value (BFM keeps its bits).
+fn bitfield_interp(
+    dst_val: u64,
+    src_val: u64,
+    opc: u8,
+    immr: u8,
+    imms: u8,
+    is_32: bool,
+) -> Option<u64> {
+    if opc > 2 {
+        return None;
+    }
+    let datasize: u64 = if is_32 { 32 } else { 64 };
+    let r = (immr as u64) & (datasize - 1);
+    let s = (imms as u64) & (datasize - 1);
+    let d = s.wrapping_sub(r) & (datasize - 1);
+    let mask = if datasize == 64 { !0u64 } else { 0xFFFF_FFFF };
+    let welem = if s == datasize - 1 {
+        mask
+    } else {
+        (1u64 << (s + 1)) - 1
+    };
+    let wmask = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (datasize - r))) & mask
+    };
+    let tmask = if d == datasize - 1 {
+        mask
+    } else {
+        (1u64 << (d + 1)) - 1
+    };
+    // Rotate src right by r (32-bit rotate when is_32, unmasked — the
+    // caller's mask folds it back, exactly like U3).
+    let rotsrc = {
+        let mut x = if is_32 { src_val & 0xFFFF_FFFF } else { src_val };
+        if r > 0 {
+            if is_32 {
+                x = (x >> r) | (x << (32 - r));
+            } else {
+                x = x.rotate_right(r as u32);
+            }
+        }
+        x
+    };
+    Some(match opc {
+        2 => {
+            // UBFM
+            let eff_mask = wmask & tmask;
+            rotsrc & eff_mask
+        }
+        1 => {
+            // BFM: dst bits outside tmask kept; inside tmask, dst bits
+            // outside wmask kept, src bits inside wmask inserted.
+            let dst_top = (dst_val & (!tmask)) & mask;
+            let dst_bottom = (dst_val & (!wmask)) & mask;
+            dst_top | (((dst_bottom | (rotsrc & wmask)) & tmask))
+        }
+        0 => {
+            // SBFM: extract bits [d:0] and sign-extend from bit d.
+            let eff_mask = wmask & tmask;
+            let mut v = rotsrc & eff_mask;
+            let shift_amount = 63 - d;
+            if shift_amount > 0 {
+                v = ((v as i64).wrapping_shl(shift_amount as u32).wrapping_shr(shift_amount as u32)) as u64;
+            }
+            if is_32 {
+                v & 0xFFFF_FFFF
+            } else {
+                v
+            }
+        }
+        _ => unreachable!(),
+    })
 }
 
 impl Orchestrator {
@@ -807,6 +1035,15 @@ impl Orchestrator {
             t776_interp_msr_daif: 0,
             t776_interp_sys_nop: 0,
             t776_interp_total: 0,
+            t777_interp_alu: 0,
+            t777_interp_shift: 0,
+            t777_interp_mem: 0,
+            t777_interp_sys: 0,
+            t777_interp_branch: 0,
+            t777_interp_q: 0,
+            t777_interp_hvc_wfi: 0,
+            t777_interp_total: 0,
+            t777_wasm_invocations: 0,
             tlb: std::cell::RefCell::new(SoftTlb::default()),
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1237,68 +1474,13 @@ impl Orchestrator {
 
     /// T774: look up the software TLB. Returns the full PA on a hit.
     fn tlb_lookup(&self, va: u64, access: Access, el: El) -> Option<u64> {
-        let sysregs = &self.machine.cpu[0].sysregs;
-        if sysregs.sctlr_el1 & 1 == 0 {
-            return None;
-        }
-        let mut tlb = self.tlb.borrow_mut();
-        tlb.lookups += 1;
-        let va_page = va & !0xFFF;
-        let e = tlb.entries[SoftTlb::index(va_page)];
-        let acc = match access {
-            Access::Read => 0,
-            Access::Write => 1,
-            Access::Execute => 2,
-        };
-        let el_n = match el {
-            El::El0 => 0,
-            El::El1 => 1,
-        };
-        if e.valid
-            && e.va_page == va_page
-            && e.ttbr0 == sysregs.ttbr0_el1
-            && e.ttbr1 == sysregs.ttbr1_el1
-            && e.tcr == sysregs.tcr_el1
-            && e.sctlr == sysregs.sctlr_el1
-            && e.el == el_n
-            && e.access == acc
-        {
-            tlb.hits += 1;
-            Some(e.pa_page | (va & 0xFFF))
-        } else {
-            None
-        }
+        tlb_lookup_in(&self.tlb, &self.machine.cpu[0].sysregs, va, access, el)
     }
 
     /// T774: insert a walked translation. Only Ok results are inserted
     /// (callers guarantee this).
     fn tlb_insert(&self, va: u64, pa: u64, access: Access, el: El) {
-        let sysregs = &self.machine.cpu[0].sysregs;
-        if sysregs.sctlr_el1 & 1 == 0 {
-            return;
-        }
-        let mut tlb = self.tlb.borrow_mut();
-        let va_page = va & !0xFFF;
-        let acc = match access {
-            Access::Read => 0,
-            Access::Write => 1,
-            Access::Execute => 2,
-        };
-        let el_n = match el {
-            El::El0 => 0,
-            El::El1 => 1,
-        };
-        tlb.entries[SoftTlb::index(va_page)] = TlbEntry {
-            valid: true,
-            va_page,
-            pa_page: pa & !0xFFF,
-            ttbr0: sysregs.ttbr0_el1,
-            ttbr1: sysregs.ttbr1_el1,
-            tcr: sysregs.tcr_el1,
-            sctlr: sysregs.sctlr_el1,
-            el: el_n,
-            access: acc,
-        };
+        tlb_insert_in(&self.tlb, &self.machine.cpu[0].sysregs, va, pa, access, el)
     }
 
     /// T774: drop every cached translation (vmemmap installer path).
@@ -4985,160 +5167,599 @@ fn t768_classify(word: u32) -> usize {
     /// on these ops. XZR (31) reads as 0 and writes are dropped, matching
     /// U3 reg_get/reg_set. None of the 4 classes touches RAM, the console,
     /// or WFI, so no fault/host-call handling is needed here.
-    fn interpret_miss_ops(&mut self, pc: u64, ops: &[IrOp]) -> bool {
-        // Register read with XZR-as-0 (U3 reg_get).
-        fn r(regs: &[u64; 31], i: u8) -> u64 {
-            if i == 31 {
-                0
-            } else {
-                regs[i as usize]
+    /// T777: direct IrOp interpreter for ALL variants (T776's 4 classes
+    /// plus every remaining variant). Loops `for op in &ops` with one
+    /// `scratch` local (U2/U3 SCRATCH=32) and mirrors the U3 lowering
+    /// op-for-op: pure-register ops are the same wrapping arithmetic
+    /// U3 emits, and memory / sysreg / Q-reg / HVC ops go through the
+    /// SAME host calls the WASM path uses (`WasmHost::mem_load` /
+    /// `mem_store` / `sysreg_load` / `sysreg_store` / `q_get_*` /
+    /// `q_set_*` / `hvc`), so the interpreter cannot drift from WASM.
+    /// Branch ops set the next PC and stop the loop (U3 `break`s after
+    /// a branch); anything else falls through to pc+4. Returns
+    /// NotHandled for the two ops step_vcpu pre-handles (Brk/Trap) and
+    /// for contract-violating shift/bitfield encodings U3 lowers to
+    /// `unreachable` (the WASM path then traps honestly). A faulting
+    /// memory op returns Fault with the MMU detail so step_vcpu can
+    /// deliver the Data Abort exactly like the fast-path fault path;
+    /// side effects of earlier ops in the block persist, as in WASM.
+    fn interpret_miss_ops(&mut self, pc: u64, ops: &[IrOp]) -> InterpOutcome {
+        // Register read with XZR-as-0 (U3 reg_get) + SCRATCH local.
+        fn r(regs: &[u64; 31], scratch: u64, i: u8) -> u64 {
+            match i {
+                31 => 0,
+                32 => scratch,
+                _ => regs[i as usize],
             }
         }
-        match ops {
-            [] => {
-                // System NOPs: HINTs, barriers, DC CVAC, MSR PAN/UAO/DIT/
-                // SSBS/TCO #imm, MSR TPIDR_EL0/RO writes — U2 lifts them to
-                // the empty op list, and the WASM path exits at pc+4.
-                self.t776_interp_sys_nop += 1;
-                self.t776_interp_total += 1;
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
+        // Register write with XZR-drop (U3 reg_set) + SCRATCH local.
+        fn w(regs: &mut [u64; 31], scratch: &mut u64, dst: u8, val: u64) {
+            match dst {
+                31 => {}
+                32 => *scratch = val,
+                _ => regs[dst as usize] = val,
             }
-            [IrOp::Umaddl { dst, n, m, a }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let prod =
-                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
-                let val = r(regs, *a).wrapping_add(prod);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Umsubl { dst, n, m, a }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let prod =
-                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
-                let val = r(regs, *a).wrapping_sub(prod);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Smaddl { dst, n, m, a }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let prod = ((r(regs, *n) as u32 as i32) as i64)
-                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
-                let val = r(regs, *a).wrapping_add(prod);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Smsubl { dst, n, m, a }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let prod = ((r(regs, *n) as u32 as i32) as i64)
-                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
-                let val = r(regs, *a).wrapping_sub(prod);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Umull { dst, n, m }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let val =
-                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Smull { dst, n, m }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let val = ((r(regs, *n) as u32 as i32) as i64)
-                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Umulh { dst, n, m }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let val = ((r(regs, *n) as u128).wrapping_mul(r(regs, *m) as u128) >> 64) as u64;
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::Smulh { dst, n, m }] => {
-                self.t776_interp_long_mul += 1;
-                self.t776_interp_total += 1;
-                let regs = &self.machine.cpu[0].regs;
-                let val = (((r(regs, *n) as i64 as i128)
-                    .wrapping_mul(r(regs, *m) as i64 as i128))
-                    >> 64) as u64;
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::ReadSys {
-                dst,
-                reg: SysReg::TpidrEl1,
-            }] => {
-                self.t776_interp_mrs_tpidr += 1;
-                self.t776_interp_total += 1;
-                let val = self.machine.cpu[0].sysregs.load(SysReg::TpidrEl1);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::WriteSys {
-                src,
-                reg: SysReg::Daif,
-            }] => {
-                self.t776_interp_msr_daif += 1;
-                self.t776_interp_total += 1;
-                let val = r(&self.machine.cpu[0].regs, *src);
-                self.machine.cpu[0].sysregs.store(SysReg::Daif, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::ReadSys {
-                dst,
-                reg: SysReg::Daif,
-            }] => {
-                self.t776_interp_msr_daif += 1;
-                self.t776_interp_total += 1;
-                let val = self.machine.cpu[0].sysregs.load(SysReg::Daif);
-                self.write_interp_reg(*dst, val);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            [IrOp::DaifRmw { set, clr }] => {
-                self.t776_interp_msr_daif += 1;
-                self.t776_interp_total += 1;
-                let sys = &mut self.machine.cpu[0].sysregs;
-                let old = sys.load(SysReg::Daif);
-                sys.store(SysReg::Daif, (old | *set) & !*clr);
-                self.machine.cpu[0].pc = pc.wrapping_add(4);
-                true
-            }
-            _ => false,
         }
-    }
+        // Host memory/sysreg error -> interpreter outcome: an MMU fault
+        // becomes Fault (data-abort delivery), anything else a Trap
+        // (mirrors the WASM path, which halts with WasmTrap).
+        fn mem_err(
+            fault: Option<(u64, Access, DetailedFault)>,
+            message: String,
+        ) -> InterpOutcome {
+            match fault {
+                Some((va, access, df)) => InterpOutcome::Fault { va, access, df },
+                None => InterpOutcome::Trap { message },
+            }
+        }
 
-    /// Interpreter register write with XZR-drop (U3 reg_set).
-    fn write_interp_reg(&mut self, dst: u8, val: u64) {
-        if dst != 31 {
-            self.machine.cpu[0].regs[dst as usize] = val;
+        // Disjoint borrows, mirroring the WASM path in step_vcpu: the
+        // host borrows RAM / devices / sysregs / Q-regs, the loop owns
+        // the GPRs (+ scratch) and the PC.
+        let cpu = &mut self.machine.cpu[0];
+        let regs = &mut cpu.regs;
+        let sysregs = &mut cpu.sysregs;
+        let qregs = &mut cpu.qregs;
+        let el = match cpu.pstate & 0x1F {
+            0x00 => El::El0,
+            _ => El::El1,
+        };
+        let mut host = WasmHost {
+            ram: &mut self.machine.ram,
+            console: &mut self.console,
+            gpu_port: &mut self.gpu_port,
+            gic: &mut self.gic,
+            irq: &mut self.machine.irq,
+            sysregs,
+            qregs,
+            guest_quirks_enabled: self.guest_quirks_enabled,
+            code_write: false,
+            last_mmu_fault: None,
+            tlb: Some(&self.tlb),
+            el,
+        };
+
+        // The empty op list is T776's system-NOP class (HINTs, barriers,
+        // DC CVAC, MSR PAN/UAO/DIT/SSBS/TCO #imm, MSR TPIDR_EL0/RO
+        // writes — U2 lifts them to vec![]; the WASM path exits at pc+4).
+        if ops.is_empty() {
+            self.t776_interp_sys_nop += 1;
         }
+        let mut scratch: u64 = 0;
+        let mut next_pc = pc.wrapping_add(4);
+        let mut wfi_seen = false;
+        // True while every op so far is a T776-class op (drives the
+        // t776_interp_total counter, preserving T776's semantics).
+        let mut t776_only = true;
+        let mut ret: Option<InterpOutcome> = None;
+
+        'ops: for op in ops {
+            match op {
+                // ---- T776 classes (counters preserved exactly) ----
+                IrOp::Umaddl { dst, n, m, a } => {
+                    self.t776_interp_long_mul += 1;
+                    let prod =
+                        (r(regs, scratch, *n) as u32 as u64).wrapping_mul(r(regs, scratch, *m) as u32 as u64);
+                    let val = r(regs, scratch, *a).wrapping_add(prod);
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Umsubl { dst, n, m, a } => {
+                    self.t776_interp_long_mul += 1;
+                    let prod =
+                        (r(regs, scratch, *n) as u32 as u64).wrapping_mul(r(regs, scratch, *m) as u32 as u64);
+                    let val = r(regs, scratch, *a).wrapping_sub(prod);
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Smaddl { dst, n, m, a } => {
+                    self.t776_interp_long_mul += 1;
+                    let prod = ((r(regs, scratch, *n) as u32 as i32) as i64)
+                        .wrapping_mul((r(regs, scratch, *m) as u32 as i32) as i64)
+                        as u64;
+                    let val = r(regs, scratch, *a).wrapping_add(prod);
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Smsubl { dst, n, m, a } => {
+                    self.t776_interp_long_mul += 1;
+                    let prod = ((r(regs, scratch, *n) as u32 as i32) as i64)
+                        .wrapping_mul((r(regs, scratch, *m) as u32 as i32) as i64)
+                        as u64;
+                    let val = r(regs, scratch, *a).wrapping_sub(prod);
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Umull { dst, n, m } => {
+                    self.t776_interp_long_mul += 1;
+                    let val = (r(regs, scratch, *n) as u32 as u64)
+                        .wrapping_mul(r(regs, scratch, *m) as u32 as u64);
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Smull { dst, n, m } => {
+                    self.t776_interp_long_mul += 1;
+                    let val = ((r(regs, scratch, *n) as u32 as i32) as i64)
+                        .wrapping_mul((r(regs, scratch, *m) as u32 as i32) as i64)
+                        as u64;
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Umulh { dst, n, m } => {
+                    self.t776_interp_long_mul += 1;
+                    let val = ((r(regs, scratch, *n) as u128)
+                        .wrapping_mul(r(regs, scratch, *m) as u128)
+                        >> 64) as u64;
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Smulh { dst, n, m } => {
+                    self.t776_interp_long_mul += 1;
+                    let val = (((r(regs, scratch, *n) as i64 as i128)
+                        .wrapping_mul(r(regs, scratch, *m) as i64 as i128))
+                        >> 64) as u64;
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::DaifRmw { set, clr } => {
+                    self.t776_interp_msr_daif += 1;
+                    let old = match host.sysreg_load(0) {
+                        Ok(v) => v as u64,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    let new = (old | *set) & !*clr;
+                    if let Err(m) = host.sysreg_store(0, new as i64) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                // ---- Pure-register ALU (U3 emit order preserved) ----
+                IrOp::Add { dst, a, b } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let val = r(regs, scratch, *a).wrapping_add(r(regs, scratch, *b));
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Sub { dst, a, b } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let val = r(regs, scratch, *a).wrapping_sub(r(regs, scratch, *b));
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Mov { dst, imm } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    w(regs, &mut scratch, *dst, *imm);
+                }
+                IrOp::Movk {
+                    dst,
+                    imm,
+                    hw,
+                    is_32,
+                } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let shift = (*hw as u64) * 16;
+                    let mask = 0xFFFF_u64 << shift;
+                    let insert_val = (*imm as u64) << shift;
+                    let mut val = (r(regs, scratch, *dst) & !mask) | insert_val;
+                    if *is_32 {
+                        val &= 0xFFFF_FFFF;
+                    }
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Clz { dst, src } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let val = r(regs, scratch, *src).leading_zeros() as u64;
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Madd { dst, n, m, a } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let val = r(regs, scratch, *a)
+                        .wrapping_add(r(regs, scratch, *n).wrapping_mul(r(regs, scratch, *m)));
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Bitfield {
+                    dst,
+                    src,
+                    opc,
+                    immr,
+                    imms,
+                    is_32,
+                } => {
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    match bitfield_interp(
+                        r(regs, scratch, *dst),
+                        r(regs, scratch, *src),
+                        *opc,
+                        *immr,
+                        *imms,
+                        *is_32,
+                    ) {
+                        Some(val) => w(regs, &mut scratch, *dst, val),
+                        None => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    }
+                }
+                // ---- Shifted-register / variable-shift ----
+                IrOp::OrrShift {
+                    dst,
+                    a,
+                    b,
+                    shift,
+                    amount,
+                } => {
+                    self.t777_interp_shift += 1;
+                    t776_only = false;
+                    let shifted = match shift {
+                        0 => r(regs, scratch, *b).wrapping_shl(*amount as u32),
+                        1 => r(regs, scratch, *b).wrapping_shr(*amount as u32),
+                        2 => ((r(regs, scratch, *b) as i64).wrapping_shr(*amount as u32)) as u64,
+                        _ => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    };
+                    let val = r(regs, scratch, *a) | shifted;
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::AndShift {
+                    dst,
+                    a,
+                    b,
+                    shift,
+                    amount,
+                    invert,
+                    is_32,
+                } => {
+                    self.t777_interp_shift += 1;
+                    t776_only = false;
+                    match shifted_b_interp(r(regs, scratch, *b), *shift, *amount, *is_32) {
+                        Some(mut v) => {
+                            if *invert {
+                                v ^= u64::MAX;
+                            }
+                            let mut val = r(regs, scratch, *a) & v;
+                            if *is_32 {
+                                val &= 0xFFFF_FFFF;
+                            }
+                            w(regs, &mut scratch, *dst, val);
+                        }
+                        None => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::OrShift {
+                    dst,
+                    a,
+                    b,
+                    shift,
+                    amount,
+                    invert,
+                    is_32,
+                } => {
+                    self.t777_interp_shift += 1;
+                    t776_only = false;
+                    match shifted_b_interp(r(regs, scratch, *b), *shift, *amount, *is_32) {
+                        Some(mut v) => {
+                            if *invert {
+                                v ^= u64::MAX;
+                            }
+                            let mut val = r(regs, scratch, *a) | v;
+                            if *is_32 {
+                                val &= 0xFFFF_FFFF;
+                            }
+                            w(regs, &mut scratch, *dst, val);
+                        }
+                        None => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::EorShift {
+                    dst,
+                    a,
+                    b,
+                    shift,
+                    amount,
+                    invert,
+                    is_32,
+                } => {
+                    self.t777_interp_shift += 1;
+                    t776_only = false;
+                    match shifted_b_interp(r(regs, scratch, *b), *shift, *amount, *is_32) {
+                        Some(mut v) => {
+                            if *invert {
+                                v ^= u64::MAX;
+                            }
+                            let mut val = r(regs, scratch, *a) ^ v;
+                            if *is_32 {
+                                val &= 0xFFFF_FFFF;
+                            }
+                            w(regs, &mut scratch, *dst, val);
+                        }
+                        None => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::ShiftVar {
+                    dst,
+                    a,
+                    b,
+                    shift,
+                    is_32,
+                } => {
+                    self.t777_interp_shift += 1;
+                    t776_only = false;
+                    let mut v = r(regs, scratch, *a);
+                    if *is_32 {
+                        v &= 0xFFFF_FFFF;
+                    }
+                    let amt = r(regs, scratch, *b) & if *is_32 { 31 } else { 63 };
+                    let res = match shift {
+                        0 => v.wrapping_shl(amt as u32),
+                        1 => v.wrapping_shr(amt as u32),
+                        2 => ((v as i64).wrapping_shr(amt as u32)) as u64,
+                        3 => v.rotate_right(amt as u32),
+                        _ => {
+                            ret = Some(InterpOutcome::NotHandled);
+                            break 'ops;
+                        }
+                    };
+                    let res = if *is_32 { res & 0xFFFF_FFFF } else { res };
+                    w(regs, &mut scratch, *dst, res);
+                }
+                // ---- Memory (same host calls as the WASM path) ----
+                IrOp::Load { dst, addr, size } => {
+                    self.t777_interp_mem += 1;
+                    t776_only = false;
+                    match host.mem_load(*addr as i64, *size as i64) {
+                        Ok(v) => w(regs, &mut scratch, *dst, v as u64),
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::Store { src, addr, size } => {
+                    self.t777_interp_mem += 1;
+                    t776_only = false;
+                    let val = r(regs, scratch, *src);
+                    if let Err(m) = host.mem_store(*addr as i64, *size as i64, val as i64) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                IrOp::LoadDyn {
+                    dst,
+                    base,
+                    off,
+                    size,
+                } => {
+                    self.t777_interp_mem += 1;
+                    t776_only = false;
+                    let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    match host.mem_load(addr as i64, *size as i64) {
+                        Ok(v) => w(regs, &mut scratch, *dst, v as u64),
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::StoreDyn {
+                    src,
+                    base,
+                    off,
+                    size,
+                } => {
+                    self.t777_interp_mem += 1;
+                    t776_only = false;
+                    let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    let val = r(regs, scratch, *src);
+                    if let Err(m) = host.mem_store(addr as i64, *size as i64, val as i64) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                IrOp::LoadQ { dst, base, off } => {
+                    self.t777_interp_q += 1;
+                    t776_only = false;
+                    let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    let lo = match host.mem_load(addr as i64, 8) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    if let Err(m) = host.q_set_lo(*dst, lo) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                    let hi = match host.mem_load(addr.wrapping_add(8) as i64, 8) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    if let Err(m) = host.q_set_hi(*dst, hi) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                IrOp::StoreQ { src, base, off } => {
+                    self.t777_interp_q += 1;
+                    t776_only = false;
+                    let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    let lo = match host.q_get_lo(*src) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    if let Err(m) = host.mem_store(addr as i64, 8, lo) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                    let hi = match host.q_get_hi(*src) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    if let Err(m) = host.mem_store(addr.wrapping_add(8) as i64, 8, hi) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                // ---- System registers (T776 classes keep their counters) ----
+                IrOp::ReadSys { dst, reg } => {
+                    match reg {
+                        SysReg::TpidrEl1 => self.t776_interp_mrs_tpidr += 1,
+                        SysReg::Daif => self.t776_interp_msr_daif += 1,
+                        _ => {
+                            self.t777_interp_sys += 1;
+                            t776_only = false;
+                        }
+                    }
+                    match host.sysreg_load(*reg as u8) {
+                        Ok(v) => w(regs, &mut scratch, *dst, v as u64),
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    }
+                }
+                IrOp::WriteSys { src, reg } => {
+                    match reg {
+                        SysReg::Daif => self.t776_interp_msr_daif += 1,
+                        _ => {
+                            self.t777_interp_sys += 1;
+                            t776_only = false;
+                        }
+                    }
+                    let val = r(regs, scratch, *src);
+                    if let Err(m) = host.sysreg_store(*reg as u8, val as i64) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                }
+                // ---- Control flow (U3 breaks after a branch op) ----
+                IrOp::Branch { target } => {
+                    self.t777_interp_branch += 1;
+                    t776_only = false;
+                    next_pc = *target;
+                    break 'ops;
+                }
+                IrOp::BranchDyn { reg } => {
+                    self.t777_interp_branch += 1;
+                    t776_only = false;
+                    next_pc = r(regs, scratch, *reg);
+                    break 'ops;
+                }
+                IrOp::CondBranch {
+                    reg,
+                    target,
+                    when_zero,
+                } => {
+                    self.t777_interp_branch += 1;
+                    t776_only = false;
+                    let taken = (r(regs, scratch, *reg) == 0) == *when_zero;
+                    next_pc = if taken {
+                        *target
+                    } else {
+                        pc.wrapping_add(4)
+                    };
+                    break 'ops;
+                }
+                // ---- WFI / HVC ----
+                IrOp::Wfi => {
+                    self.t777_interp_hvc_wfi += 1;
+                    t776_only = false;
+                    host.wfi();
+                    wfi_seen = true;
+                }
+                IrOp::Hvc => {
+                    self.t777_interp_hvc_wfi += 1;
+                    t776_only = false;
+                    match host.hvc(r(regs, scratch, 0) as i64, r(regs, scratch, 1) as i64) {
+                        Ok(v) => w(regs, &mut scratch, 0, v as u64),
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    }
+                }
+                // Brk/Trap never reach here (step_vcpu pre-handles them);
+                // fall back to the WASM path, which traps honestly.
+                IrOp::Trap { .. } | IrOp::Brk { .. } => {
+                    ret = Some(InterpOutcome::NotHandled);
+                    break 'ops;
+                }
+            }
+        }
+
+        // Epilogue: a fault recorded by the host is surfaced on the
+        // orchestrator (the data-abort path reads it), and a guest store
+        // to kernel text invalidates the JIT cache (icache-fix, same as
+        // the WASM path — here on every exit, fault included).
+        let code_write = host.code_write;
+        let fault = host.last_mmu_fault;
+        drop(host);
+        if let Some((va, access, df)) = fault {
+            self.last_mmu_fault = Some((va, access, df));
+        }
+        if code_write {
+            self.executor.invalidate();
+        }
+        if let Some(o) = ret {
+            if matches!(o, InterpOutcome::Fault { .. } | InterpOutcome::Trap { .. }) {
+                self.t777_interp_total += 1;
+            }
+            return o;
+        }
+        // Handled: PC advance + the WASM path's exit guards.
+        if next_pc == u64::MAX {
+            return InterpOutcome::ExitVm;
+        }
+        if next_pc == pc && !wfi_seen {
+            return InterpOutcome::Livelock;
+        }
+        self.machine.cpu[0].pc = next_pc;
+        self.t777_interp_total += 1;
+        if t776_only {
+            self.t776_interp_total += 1;
+        }
+        InterpOutcome::Handled { wfi: wfi_seen }
     }
 
     pub fn step_vcpu(&mut self) -> StepOutcome {
@@ -5320,13 +5941,59 @@ fn t768_classify(word: u32) -> usize {
             return StepOutcome::Halted(halt);
         }
 
-        // T776: direct IrOp miss interpreter for the 4 decoded miss classes.
-        // Executes the lifted IrOps natively instead of compiling + running
-        // WASM; falls back to the WASM path (false) for anything else.
-        if self.interpret_miss_ops(pc, &ops) {
-            self.steps += 1;
-            self.tick_clock(TIMER_CYCLES_PER_STEP);
-            return StepOutcome::Continue;
+        // T777: direct IrOp interpreter for ALL variants (T776's 4
+        // classes + every remaining variant). Falls back to the WASM path
+        // (NotHandled) only for Brk/Trap (pre-handled above) and for
+        // contract-violating encodings U3 lowers to unreachable.
+        match self.interpret_miss_ops(pc, &ops) {
+            InterpOutcome::Handled { wfi } => {
+                self.steps += 1;
+                self.tick_clock(TIMER_CYCLES_PER_STEP);
+                // WFI waits for the next virtual-timer compare when one is
+                // armed (same tail as the WASM path below).
+                if wfi && self.machine.irq.pending == 0 {
+                    if let Some(cycles) = self.virtual_timer_cycles_until_expiry() {
+                        self.tick_clock(cycles);
+                    }
+                }
+                if wfi && self.machine.irq.pending == 0 {
+                    return StepOutcome::WfiYield { addr: pc };
+                }
+                return StepOutcome::Continue;
+            }
+            InterpOutcome::Fault { va, access, df } => {
+                // Mirror the fast-path MMU-fault handling: vmemmap retry,
+                // else a synchronous Data Abort delivered to the guest.
+                if self.guest_quirks_enabled && self.handle_vmemmap_fault(va) {
+                    return self.step_vcpu();
+                }
+                if let Err(err) = self.take_data_abort_exception(pc, va, access, df) {
+                    self.halted = Some(err.clone());
+                    return StepOutcome::Halted(err);
+                }
+                self.steps += 1;
+                self.tick_clock(TIMER_CYCLES_PER_STEP);
+                return StepOutcome::Continue;
+            }
+            InterpOutcome::Trap { message } => {
+                let halt = HaltReason::WasmTrap { addr: pc, message };
+                self.halted = Some(halt.clone());
+                return StepOutcome::Halted(halt);
+            }
+            InterpOutcome::ExitVm => {
+                let halt = HaltReason::ExitVm;
+                self.halted = Some(halt.clone());
+                return StepOutcome::Halted(halt);
+            }
+            InterpOutcome::Livelock => {
+                let halt = HaltReason::Unsupported {
+                    addr: pc,
+                    reason: "livelock: PC did not advance after block execution",
+                };
+                self.halted = Some(halt.clone());
+                return StepOutcome::Halted(halt);
+            }
+            InterpOutcome::NotHandled => {}
         }
 
         // Block exits: a conditional branch declares both arms (U3 lowers
@@ -5341,6 +6008,8 @@ fn t768_classify(word: u32) -> usize {
         // Compile (U3) and execute through the injected backend. Disjoint
         // field borrows: the backend borrows `executor`, the host borrows
         // regs / RAM / console / GPU port.
+        // T777: the WASM path is entered — count it for the zero-WASM proof.
+        self.t777_wasm_invocations += 1;
         let wasm = u3_wasm_jit::compile(&block);
         let cpu: &mut CpuState = &mut self.machine.cpu[0];
         let regs: &mut [u64; 31] = &mut cpu.regs;
@@ -5351,6 +6020,11 @@ fn t768_classify(word: u32) -> usize {
         let irq: &mut IrqState = &mut self.machine.irq;
         let sysregs: &mut SysRegs = &mut cpu.sysregs;
         let qregs: &mut [[u64; 2]; 32] = &mut cpu.qregs;
+        // T777: current EL for the host's EL-aware translation.
+        let el = match cpu.pstate & 0x1F {
+            0x00 => El::El0,
+            _ => El::El1,
+        };
         let mut host = WasmHost {
             ram,
             console,
@@ -5362,6 +6036,8 @@ fn t768_classify(word: u32) -> usize {
             guest_quirks_enabled: self.guest_quirks_enabled,
             code_write: false,
             last_mmu_fault: None,
+            tlb: Some(&self.tlb),
+            el,
         };
         let (exit_addr, wfi_seen) = match self.executor.run_block(&wasm, regs, &mut host) {
             Ok(pair) => pair,
@@ -5985,6 +6661,13 @@ struct WasmHost<'a> {
     /// snapshots. qregs[q][0] = low half, qregs[q][1] = high half.
     qregs: &'a mut [[u64; 2]; 32],
     guest_quirks_enabled: bool,
+    /// T777: the orchestrator's shared software TLB (None in the
+    /// lib-test host helper, which keeps the old direct-walk behavior).
+    /// With Some, `translate_data` consults it before walking.
+    tlb: Option<&'a std::cell::RefCell<SoftTlb>>,
+    /// T777: the current exception level (from PSTATE at block start),
+    /// so the walk applies the EL-correct execute-never rule.
+    el: El,
     /// Set when a guest store writes to kernel text VA range (icache-fix).
     /// The orchestrator checks this after run_block and invalidates the
     /// WASM JIT code cache if set. Linux ARM64 alternatives patching
@@ -6014,13 +6697,34 @@ impl WasmHost<'_> {
     /// live registers, rebasing descriptor PAs by RAM_BASE. Faults
     /// surface as `mmu_fault: <MemFault>` strings, which the executor
     /// turns into `HaltReason::WasmTrap`.
+    /// Translate a data-access VA to a guest-physical address. MMU off
+    /// (SCTLR_EL1.M == 0): identity. MMU on: T777 — the shared EL-aware
+    /// TLB path (the same semantics the orchestrator's fetch/data paths
+    /// use via `translate_va_detailed`): a SoftTlb lookup keyed by VA
+    /// page + access + current EL + TTBR/TCR/SCTLR, and on a miss an
+    /// EL-aware stage-1 walk (`translate_detailed_el` with the current
+    /// EL from PSTATE). Previously this bypassed the TLB entirely and
+    /// hard-coded `El::El1` (`translate_detailed`), so EL0 data accesses
+    /// were checked with EL1 execute-never rules and no translation was
+    /// ever cached. Faults surface as `mmu_fault: <MemFault>` strings,
+    /// which the executor turns into `HaltReason::WasmTrap`.
     fn translate_data(&mut self, va: u64, access: Access) -> Result<u64, String> {
         let st = self.mmu_state();
         if st.sctlr & 1 == 0 {
             return Ok(va);
         }
-        match u4_mmu::translate_detailed(&st, self.ram, RAM_BASE, va, access) {
-            Ok(pa) => Ok(pa),
+        if let Some(tlb) = self.tlb {
+            if let Some(pa) = tlb_lookup_in(tlb, self.sysregs, va, access, self.el) {
+                return Ok(pa);
+            }
+        }
+        match u4_mmu::translate_detailed_el(&st, self.ram, RAM_BASE, va, access, self.el) {
+            Ok(pa) => {
+                if let Some(tlb) = self.tlb {
+                    tlb_insert_in(tlb, self.sysregs, va, pa, access, self.el);
+                }
+                Ok(pa)
+            }
             Err(df) => {
                 self.last_mmu_fault = Some((va, access, df));
                 Err(format!(
@@ -7525,6 +8229,8 @@ mod tests {
             guest_quirks_enabled: false,
             code_write: false,
             last_mmu_fault: None,
+            tlb: None,
+            el: El::El1,
         };
         f(&mut host)
     }
@@ -9839,5 +10545,595 @@ mod tests {
             0x416A_C158
         );
         assert_eq!(o.tlb_stats(), (5, 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T777: direct interpreter unit tests (call `interpret_miss_ops` with
+// hand-built op slices). These cover the control-flow / exit paths that
+// step_vcpu rarely reaches (the fast path claims plain branches), plus
+// the Livelock / ExitVm / NotHandled exits. Integration coverage for the
+// same ops lives in tests/t777_all_irop.rs.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod t777_tests {
+    use super::*;
+
+    fn fresh() -> Orchestrator {
+        let mut o = Orchestrator::new();
+        o.machine.cpu[0].pc = 0x1000;
+        o
+    }
+
+    #[test]
+    fn t777_direct_branch_and_blink() {
+        let mut o = fresh();
+        let ops = vec![IrOp::Branch { target: 0x2000 }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x2000);
+        assert_eq!(o.t777_interp_branch, 1);
+        assert_eq!(o.t777_interp_total, 1);
+    }
+
+    #[test]
+    fn t777_direct_branch_dyn_and_blr_link() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[2] = 0x3000;
+        // BLR X2: [Mov X30, PC+4; BranchDyn X2].
+        let ops = vec![
+            IrOp::Mov { dst: 30, imm: 0x1004 },
+            IrOp::BranchDyn { reg: 2 },
+        ];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x3000);
+        assert_eq!(o.machine.cpu[0].regs[30], 0x1004);
+        assert_eq!(o.t777_interp_branch, 1);
+    }
+
+    #[test]
+    fn t777_direct_eret_scratch_sequence() {
+        // ERET lifts to [ReadSys ElrEl1 -> SCRATCH, BranchDyn SCRATCH].
+        let mut o = fresh();
+        o.machine.cpu[0].sysregs.elr_el1 = 0x4000;
+        let ops = vec![
+            IrOp::ReadSys {
+                dst: 32,
+                reg: SysReg::ElrEl1,
+            },
+            IrOp::BranchDyn { reg: 32 },
+        ];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x4000);
+        assert_eq!(o.t777_interp_branch, 1);
+        assert_eq!(o.t777_interp_sys, 1);
+    }
+
+    #[test]
+    fn t777_direct_cond_branch_both_arms() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[0] = 0;
+        let ops = vec![IrOp::CondBranch {
+            reg: 0,
+            target: 0x2000,
+            when_zero: true,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x2000);
+        // Not taken: fall through to pc+4.
+        o.machine.cpu[0].regs[0] = 1;
+        o.machine.cpu[0].pc = 0x1000;
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x1004);
+        assert_eq!(o.t777_interp_branch, 2);
+    }
+
+    #[test]
+    fn t777_direct_wfi_hvc_and_add_imm_sequence() {
+        let mut o = fresh();
+        // ADD-imm sequence: [Mov SCRATCH, 16; Add X0, X1, SCRATCH].
+        o.machine.cpu[0].regs[1] = 26;
+        let ops = vec![
+            IrOp::Mov { dst: 32, imm: 16 },
+            IrOp::Add { dst: 0, a: 1, b: 32 },
+        ];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].regs[0], 42);
+        assert_eq!(o.t777_interp_alu, 2);
+        // WFI reports Handled{wfi:true}; PC advances past the WFI.
+        let ops = vec![IrOp::Wfi];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1004, &ops),
+            InterpOutcome::Handled { wfi: true }
+        ));
+        assert_eq!(o.machine.cpu[0].pc, 0x1008);
+        // HVC PSCI_VERSION with X0=0x84000000, X1=0.
+        o.machine.cpu[0].regs[0] = 0x8400_0000;
+        o.machine.cpu[0].regs[1] = 0;
+        o.machine.cpu[0].pc = 0x1008;
+        let ops = vec![IrOp::Hvc];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1008, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].regs[0], 0x0001_0001);
+        assert_eq!(o.t777_interp_hvc_wfi, 2);
+    }
+
+    #[test]
+    fn t777_direct_livelock_exitvm_nothandled() {
+        let mut o = fresh();
+        // Branch to self: the WASM path's livelock guard, mirrored.
+        let ops = vec![IrOp::Branch { target: 0x1000 }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Livelock
+        ));
+        // BranchDyn to the ExitVm sentinel.
+        o.machine.cpu[0].regs[5] = u64::MAX;
+        let ops = vec![IrOp::BranchDyn { reg: 5 }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::ExitVm
+        ));
+        // Contract-violating shift codes fall back to WASM (NotHandled).
+        let ops = vec![IrOp::OrrShift {
+            dst: 0,
+            a: 1,
+            b: 2,
+            shift: 3,
+            amount: 1,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::NotHandled
+        ));
+        let ops = vec![IrOp::Bitfield {
+            dst: 0,
+            src: 1,
+            opc: 3,
+            immr: 0,
+            imms: 0,
+            is_32: false,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::NotHandled
+        ));
+        // Trap/Brk are NotHandled (step_vcpu pre-handles them).
+        let ops = vec![IrOp::Trap { reason: "x" }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::NotHandled
+        ));
+        let ops = vec![IrOp::Brk { imm: 0 }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::NotHandled
+        ));
+        assert_eq!(o.t777_wasm_invocations, 0);
+    }
+
+    #[test]
+    fn t777_direct_load_store_static_and_q() {
+        let mut o = fresh();
+        // Static Load/Store through the host (identity map, MMU off).
+        let addr = RAM_BASE + 0x5000;
+        let off = (addr - RAM_BASE) as usize;
+        o.machine.ram[off..off + 8].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        let ops = vec![IrOp::Load {
+            dst: 0,
+            addr,
+            size: 8,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(o.machine.cpu[0].regs[0], 0x0123_4567_89AB_CDEF);
+        o.machine.cpu[0].regs[0] = 0xFEDC_BA98_7654_3210;
+        o.machine.cpu[0].pc = 0x1000;
+        let ops = vec![IrOp::Store {
+            src: 0,
+            addr,
+            size: 8,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(
+            u64::from_le_bytes(o.machine.ram[off..off + 8].try_into().unwrap()),
+            0xFEDC_BA98_7654_3210
+        );
+        // LoadQ/StoreQ round-trip through the Q file.
+        let off8 = off + 8;
+        o.machine.ram[off8..off8 + 8].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        o.machine.cpu[0].regs[1] = addr;
+        o.machine.cpu[0].pc = 0x1000;
+        let ops = vec![IrOp::LoadQ {
+            dst: 7,
+            base: 1,
+            off: 0,
+        }];
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, &ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+        assert_eq!(
+            o.machine.cpu[0].qregs[7],
+            [0xFEDC_BA98_7654_3210, 0x0123_4567_89AB_CDEF]
+        );
+        assert_eq!(o.t777_interp_q, 1);
+        assert_eq!(o.t777_interp_mem, 2);
+    }
+}
+
+#[cfg(test)]
+mod t777_tests_direct2 {
+    //! Direct `interpret_miss_ops` coverage for the variants the fast path
+    //! claims in `step_vcpu` (CLZ, MADD, Bitfield, shifted logical,
+    //! CBZ/CBNZ, unsigned-offset loads/stores, MRS/MSR SP_EL0) plus the
+    //! register-offset LoadDyn/StoreDyn and static Load/Store forms.
+    //! The integration tests assert the architectural results through the
+    //! full `step_vcpu` path; these tests prove the interpreter itself
+    //! implements the same semantics op-for-op.
+    use super::*;
+
+    fn fresh() -> Orchestrator {
+        let mut o = Orchestrator::new();
+        o.machine.cpu[0].pc = 0x1000;
+        o
+    }
+
+    fn handled(o: &mut Orchestrator, ops: &[IrOp]) {
+        assert!(matches!(
+            o.interpret_miss_ops(0x1000, ops),
+            InterpOutcome::Handled { wfi: false }
+        ));
+    }
+
+    #[test]
+    fn t777_direct_sub_and_movk() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[1] = 100;
+        o.machine.cpu[0].regs[2] = 58;
+        handled(&mut o, &[IrOp::Sub { dst: 0, a: 1, b: 2 }]);
+        assert_eq!(o.machine.cpu[0].regs[0], 42);
+        o.machine.cpu[0].regs[0] = 0xFFFF_0000;
+        handled(
+            &mut o,
+            &[IrOp::Movk {
+                dst: 0,
+                imm: 0x5678,
+                hw: 1,
+                is_32: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x5678_0000);
+        assert_eq!(o.t777_interp_alu, 2);
+        assert_eq!(o.t777_interp_total, 2);
+    }
+
+    #[test]
+    fn t777_direct_clz() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[1] = 0x8000;
+        handled(&mut o, &[IrOp::Clz { dst: 0, src: 1 }]);
+        assert_eq!(o.machine.cpu[0].regs[0], 48);
+        o.machine.cpu[0].regs[1] = 0;
+        handled(&mut o, &[IrOp::Clz { dst: 0, src: 1 }]);
+        assert_eq!(o.machine.cpu[0].regs[0], 64);
+        assert_eq!(o.t777_interp_alu, 2);
+    }
+
+    #[test]
+    fn t777_direct_madd() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[1] = 6;
+        o.machine.cpu[0].regs[2] = 7;
+        o.machine.cpu[0].regs[3] = 100;
+        handled(
+            &mut o,
+            &[IrOp::Madd {
+                dst: 0,
+                n: 1,
+                m: 2,
+                a: 3,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 142);
+        assert_eq!(o.t777_interp_alu, 1);
+    }
+
+    #[test]
+    fn t777_direct_bitfield() {
+        let mut o = fresh();
+        // UBFM X0,X1,#4,#7: bits[7:4] of 0xB6 = 0xB.
+        o.machine.cpu[0].regs[1] = 0xB6;
+        handled(
+            &mut o,
+            &[IrOp::Bitfield {
+                dst: 0,
+                src: 1,
+                opc: 2,
+                immr: 4,
+                imms: 7,
+                is_32: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xB);
+        // SBFM X0,X1,#4,#7: 0xB sign-extended from bit 3 = -5.
+        handled(
+            &mut o,
+            &[IrOp::Bitfield {
+                dst: 0,
+                src: 1,
+                opc: 0,
+                immr: 4,
+                imms: 7,
+                is_32: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFB);
+        // BFM X0,X1,#4,#7: dst keeps all but low nibble <- 0xB.
+        o.machine.cpu[0].regs[0] = 0xFFFF_0000;
+        handled(
+            &mut o,
+            &[IrOp::Bitfield {
+                dst: 0,
+                src: 1,
+                opc: 1,
+                immr: 4,
+                imms: 7,
+                is_32: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xFFFF_000B);
+        // UBFM W0,W1,#4,#7 (32-bit).
+        o.machine.cpu[0].regs[1] = 0xFFFF_FFB6;
+        handled(
+            &mut o,
+            &[IrOp::Bitfield {
+                dst: 0,
+                src: 1,
+                opc: 2,
+                immr: 4,
+                imms: 7,
+                is_32: true,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xB);
+        // SBFM W0,W1,#4,#7 (32-bit sign-extend).
+        handled(
+            &mut o,
+            &[IrOp::Bitfield {
+                dst: 0,
+                src: 1,
+                opc: 0,
+                immr: 4,
+                imms: 7,
+                is_32: true,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xFFFF_FFFB);
+        assert_eq!(o.t777_interp_alu, 5);
+    }
+
+    #[test]
+    fn t777_direct_shifted_logical() {
+        let mut o = fresh();
+        // OrrShift X0,X1,X2,LSL#3: 0x10 | 0x18 = 0x18.
+        o.machine.cpu[0].regs[1] = 0x10;
+        o.machine.cpu[0].regs[2] = 0x3;
+        handled(
+            &mut o,
+            &[IrOp::OrrShift {
+                dst: 0,
+                a: 1,
+                b: 2,
+                shift: 0,
+                amount: 3,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x18);
+        // AndShift X0,X1,X2,LSL#3 (32-bit): 0xFFFFFFFF & 0x1E0 = 0x1E0.
+        o.machine.cpu[0].regs[1] = 0x0000_0001_FFFF_FFFF;
+        o.machine.cpu[0].regs[2] = 0x3C;
+        handled(
+            &mut o,
+            &[IrOp::AndShift {
+                dst: 0,
+                a: 1,
+                b: 2,
+                shift: 0,
+                amount: 3,
+                invert: false,
+                is_32: true,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x1E0);
+        // OrShift invert (ORN): 0x10 | ~0x18 = 0xFFFFFFFFFFFFFFF7.
+        o.machine.cpu[0].regs[1] = 0x10;
+        o.machine.cpu[0].regs[2] = 0x3;
+        handled(
+            &mut o,
+            &[IrOp::OrShift {
+                dst: 0,
+                a: 1,
+                b: 2,
+                shift: 0,
+                amount: 3,
+                invert: true,
+                is_32: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFF7);
+        // EorShift ROR 32-bit: 0xFFFFFFFF ^ ror32(0x12345678,11) = 0x30FDB975.
+        o.machine.cpu[0].regs[1] = 0xFFFF_FFFF;
+        o.machine.cpu[0].regs[2] = 0x1234_5678;
+        handled(
+            &mut o,
+            &[IrOp::EorShift {
+                dst: 0,
+                a: 1,
+                b: 2,
+                shift: 3,
+                amount: 11,
+                invert: false,
+                is_32: true,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x30FD_B975);
+        assert_eq!(o.t777_interp_shift, 4);
+    }
+
+    #[test]
+    fn t777_direct_cond_branch() {
+        let mut o = fresh();
+        // CBZ taken (X0 == 0).
+        o.machine.cpu[0].regs[0] = 0;
+        handled(
+            &mut o,
+            &[IrOp::CondBranch {
+                reg: 0,
+                target: 0x2000,
+                when_zero: true,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].pc, 0x2000);
+        // CBNZ not taken (X0 == 0): falls through to pc+4.
+        o.machine.cpu[0].pc = 0x1000;
+        handled(
+            &mut o,
+            &[IrOp::CondBranch {
+                reg: 0,
+                target: 0x2000,
+                when_zero: false,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].pc, 0x1004);
+        assert_eq!(o.t777_interp_branch, 2);
+    }
+
+    #[test]
+    fn t777_direct_loaddyn_storedyn() {
+        let mut o = fresh();
+        // MMU off: identity translation; data at RAM_BASE+0x2000.
+        let base = RAM_BASE + 0x2000;
+        o.machine.ram[0x2008..0x2010].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        o.machine.cpu[0].regs[1] = base;
+        o.machine.cpu[0].regs[2] = 8;
+        // LDR X0,[X1,X2] lifts to [Add SCRATCH,X1,X2; LoadDyn X0,SCRATCH,0,8].
+        handled(
+            &mut o,
+            &[
+                IrOp::Add {
+                    dst: 32,
+                    a: 1,
+                    b: 2,
+                },
+                IrOp::LoadDyn {
+                    dst: 0,
+                    base: 32,
+                    off: 0,
+                    size: 8,
+                },
+            ],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x1122_3344_5566_7788);
+        // STR X0,[X1,X2] round-trip.
+        o.machine.cpu[0].regs[0] = 0xAABB_CCDD_EEFF_0011;
+        handled(
+            &mut o,
+            &[
+                IrOp::Add {
+                    dst: 32,
+                    a: 1,
+                    b: 2,
+                },
+                IrOp::StoreDyn {
+                    src: 0,
+                    base: 32,
+                    off: 0,
+                    size: 8,
+                },
+            ],
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine.ram[0x2008..0x2010].try_into().unwrap()),
+            0xAABB_CCDD_EEFF_0011
+        );
+        assert_eq!(o.t777_interp_mem, 2);
+        assert_eq!(o.t777_interp_alu, 2);
+    }
+
+    #[test]
+    fn t777_direct_load_store_static() {
+        let mut o = fresh();
+        o.machine.ram[0x3000..0x3008].copy_from_slice(&0xCAFE_BABE_DEAD_BEEFu64.to_le_bytes());
+        handled(
+            &mut o,
+            &[IrOp::Load {
+                dst: 0,
+                addr: RAM_BASE + 0x3000,
+                size: 8,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0xCAFE_BABE_DEAD_BEEF);
+        o.machine.cpu[0].regs[0] = 0x0102_0304_0506_0708;
+        handled(
+            &mut o,
+            &[IrOp::Store {
+                src: 0,
+                addr: RAM_BASE + 0x3000,
+                size: 8,
+            }],
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine.ram[0x3000..0x3008].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(o.t777_interp_mem, 2);
+    }
+
+    #[test]
+    fn t777_direct_sysregs_mair() {
+        let mut o = fresh();
+        o.machine.cpu[0].regs[0] = 0x1122_3344_5566_7788;
+        handled(
+            &mut o,
+            &[IrOp::WriteSys {
+                src: 0,
+                reg: SysReg::MairEl1,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].sysregs.mair_el1, 0x1122_3344_5566_7788);
+        handled(
+            &mut o,
+            &[IrOp::ReadSys {
+                dst: 0,
+                reg: SysReg::MairEl1,
+            }],
+        );
+        assert_eq!(o.machine.cpu[0].regs[0], 0x1122_3344_5566_7788);
+        assert_eq!(o.t777_interp_sys, 2);
     }
 }
