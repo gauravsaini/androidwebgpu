@@ -21,21 +21,202 @@ use pathn_contracts::cpu::WasmModule;
 use pathn_contracts::execution::{BlockExecutor, HostOps};
 use std::collections::HashMap;
 use wasmi::errors::HostError;
-use wasmi::{Caller, Engine, Error, Global, Linker, Module, Mutability, Store, Val};
+use wasmi::{
+    Caller, Engine, Error, Global, Instance, Linker, Module, Mutability, Store, TypedFunc,
+    Val,
+};
 
 /// Portable wasmi-backed executor (native + wasm32). Owns the engine and
 /// the bytes-keyed compile cache.
 pub struct WasmiExecutor {
     engine: Engine,
     cache: HashMap<Vec<u8>, Module>,
+    /// T774: one persistent wasmi Store + Linker + 31 checkpoint globals,
+    /// built once in new(). The per-miss Store::new + Linker::new + 10
+    /// func_wrap + 31 Global::new/define rebind is gone from run_block.
+    store: Store<TrackingHost>,
+    linker: Linker<TrackingHost>,
+    globals: [Global; 31],
+    /// T774-hotfix #19.2: instantiated (Instance, TypedFunc) per
+    /// module bytes. Instantiating on every call grew the store
+    /// without bound; now each distinct module instantiates once.
+    instances: HashMap<Vec<u8>, (Instance, TypedFunc<(), i64>)>,
 }
 
 impl WasmiExecutor {
     pub fn new() -> Self {
-        Self {
-            engine: Engine::default(),
-            cache: HashMap::new(),
+        let engine = Engine::default();
+        let mut linker =
+            Self::build_linker(&engine).expect("T774: persistent linker build failed");
+        let mut store = Store::new(
+            &engine,
+            TrackingHost {
+                ops: None,
+                wfi_seen: false,
+            },
+        );
+        let mut v = Vec::with_capacity(31);
+        for i in 0..31 {
+            let g = Global::new(&mut store, Val::I64(0), Mutability::Var);
+            linker
+                .define("env", &format!("r{i}"), g)
+                .expect("T774: define checkpoint global");
+            v.push(g);
         }
+        let globals: [Global; 31] = v.try_into().expect("T774: 31 checkpoint globals");
+        Self {
+            engine,
+            cache: HashMap::new(),
+            store,
+            linker,
+            globals,
+            instances: HashMap::new(),
+        }
+    }
+
+    /// Build the persistent linker once: all `env` imports the U3 modules
+    /// need. Called only from new(); a failure here is a programming error
+    /// (the definitions are static), so the caller unwraps.
+    fn build_linker(engine: &Engine) -> Result<Linker<TrackingHost>, String> {
+        let mut linker: Linker<TrackingHost> = Linker::new(engine);
+        linker
+            .func_wrap(
+                "env",
+                "mem_load",
+                |mut caller: Caller<'_, TrackingHost>, addr: i64, size: i64| {
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .mem_load(addr, size)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link mem_load: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "mem_store",
+                |mut caller: Caller<'_, TrackingHost>, addr: i64, size: i64, val: i64| {
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .mem_store(addr, size, val)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link mem_store: {e}"))?;
+        linker
+            .func_wrap("env", "wfi", |mut caller: Caller<'_, TrackingHost>| {
+                caller.data_mut().wfi_seen = true;
+                caller.data_mut().ops_mut().wfi();
+                Ok(())
+            })
+            .map_err(|e| format!("link wfi: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "sysreg_load",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64, _pad: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("sysreg_load: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .sysreg_load(idx)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link sysreg_load: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "sysreg_store",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("sysreg_store: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .sysreg_store(idx, val)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link sysreg_store: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "hvc",
+                |mut caller: Caller<'_, TrackingHost>, func_id: i64, arg1: i64| {
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .hvc(func_id, arg1)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link hvc: {e}"))?;
+        // Track T631: Q-register file access (same contract as wasmtime).
+        linker
+            .func_wrap(
+                "env",
+                "q_get_lo",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("q_get_lo: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .q_get_lo(idx)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link q_get_lo: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "q_get_hi",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("q_get_hi: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .q_get_hi(idx)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link q_get_hi: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "q_set_lo",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("q_set_lo: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .q_set_lo(idx, val)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link q_set_lo: {e}"))?;
+        linker
+            .func_wrap(
+                "env",
+                "q_set_hi",
+                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
+                    let idx = u8::try_from(reg)
+                        .map_err(|_| Error::host(HostMsg(format!("q_set_hi: bad index"))))?;
+                    caller
+                        .data_mut()
+                        .ops_mut()
+                        .q_set_hi(idx, val)
+                        .map_err(|e| Error::host(HostMsg(e)))
+                },
+            )
+            .map_err(|e| format!("link q_set_hi: {e}"))?;
+        Ok(linker)
     }
 
     fn compile(&mut self, wasm: &WasmModule) -> Result<Module, String> {
@@ -70,11 +251,55 @@ impl std::error::Error for HostMsg {}
 
 impl HostError for HostMsg {}
 
-/// The store data: borrows the orchestrator's [`HostOps`] for exactly one
-/// block execution and records whether the `wfi` import fired.
-struct TrackingHost<'a> {
-    ops: &'a mut dyn HostOps,
+/// The store data: the orchestrator's [`HostOps`] for the block execution
+/// in progress, plus whether the `wfi` import fired.
+///
+/// T774: `ops` is an optional NonNull pointer, not a borrow, so the
+/// Store can outlive a single run_block call (a `*mut dyn HostOps`
+/// cannot be nulled: fat pointers are not Thin). run_block sets it
+/// to the live host borrow before any import closure can run and
+/// clears it to None before returning. SAFETY: the pointer is only
+/// dereferenced (via [`TrackingHost::ops_mut`]) while run_block
+/// holds `host` borrowed; no reference escapes the call, and the
+/// pointer is None outside a call.
+struct TrackingHost {
+    ops: Option<std::ptr::NonNull<dyn HostOps>>,
     wfi_seen: bool,
+}
+
+impl TrackingHost {
+    /// The current call's host. SAFETY: run_block sets `ops` to a live
+    /// `&mut dyn HostOps` before any import closure runs, and clears it
+    /// before returning; closures only run inside `run.call`.
+    fn ops_mut(&mut self) -> &mut dyn HostOps {
+        // SAFETY: see struct docs; ops is Some during a call.
+        unsafe {
+            self.ops
+                .expect("T774: wasmi host pointer is null outside a call")
+                .as_mut()
+        }
+    }
+}
+
+/// T774-hotfix #19.2: Drop guard that clears the persistent store's host
+/// pointer. Created in run_block right after binding the host; dropped at
+/// the end of run_block on EVERY exit path (including `?` early returns),
+/// so a failed call can never leave a dangling host pointer behind.
+/// Holds a raw pointer (not a borrow) so the rest of run_block can keep
+/// using the store. SAFETY: the guard never outlives the run_block call
+/// that created it, and the store (owned by the executor) outlives the
+/// guard, so the pointer is always valid when Drop runs.
+struct ClearHostOnDrop {
+    store: *mut Store<TrackingHost>,
+}
+
+impl Drop for ClearHostOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: see struct docs.
+        unsafe {
+            (*self.store).data_mut().ops = None;
+        }
+    }
 }
 
 impl BlockExecutor for WasmiExecutor {
@@ -85,176 +310,57 @@ impl BlockExecutor for WasmiExecutor {
         host: &mut dyn HostOps,
     ) -> Result<(i64, bool), String> {
         let module = self.compile(wasm)?;
-        let mut store = Store::new(
-            &self.engine,
-            TrackingHost {
-                ops: host,
-                wfi_seen: false,
-            },
-        );
-        let mut linker: Linker<TrackingHost> = Linker::new(&self.engine);
-        linker
-            .func_wrap(
-                "env",
-                "mem_load",
-                |mut caller: Caller<'_, TrackingHost>, addr: i64, size: i64| {
-                    caller
-                        .data_mut()
-                        .ops
-                        .mem_load(addr, size)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link mem_load: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "mem_store",
-                |mut caller: Caller<'_, TrackingHost>, addr: i64, size: i64, val: i64| {
-                    caller
-                        .data_mut()
-                        .ops
-                        .mem_store(addr, size, val)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link mem_store: {e}"))?;
-        linker
-            .func_wrap("env", "wfi", |mut caller: Caller<'_, TrackingHost>| {
-                caller.data_mut().wfi_seen = true;
-                caller.data_mut().ops.wfi();
-                Ok(())
-            })
-            .map_err(|e| format!("link wfi: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "sysreg_load",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64, _pad: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("sysreg_load: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .sysreg_load(idx)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link sysreg_load: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "sysreg_store",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("sysreg_store: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .sysreg_store(idx, val)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link sysreg_store: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "hvc",
-                |mut caller: Caller<'_, TrackingHost>, func_id: i64, arg1: i64| {
-                    caller
-                        .data_mut()
-                        .ops
-                        .hvc(func_id, arg1)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link hvc: {e}"))?;
-        // Track T631: Q-register file access (same contract as wasmtime).
-        linker
-            .func_wrap(
-                "env",
-                "q_get_lo",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("q_get_lo: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .q_get_lo(idx)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link q_get_lo: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "q_get_hi",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("q_get_hi: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .q_get_hi(idx)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link q_get_hi: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "q_set_lo",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("q_set_lo: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .q_set_lo(idx, val)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link q_set_lo: {e}"))?;
-        linker
-            .func_wrap(
-                "env",
-                "q_set_hi",
-                |mut caller: Caller<'_, TrackingHost>, reg: i64, val: i64| {
-                    let idx = u8::try_from(reg)
-                        .map_err(|_| Error::host(HostMsg(format!("q_set_hi: bad index"))))?;
-                    caller
-                        .data_mut()
-                        .ops
-                        .q_set_hi(idx, val)
-                        .map_err(|e| Error::host(HostMsg(e)))
-                },
-            )
-            .map_err(|e| format!("link q_set_hi: {e}"))?;
-        // Register file: checkpointed X0-X30 in, mutated X0-X30 out.
-        let mut globals = Vec::with_capacity(31);
-        for (i, reg) in regs.iter().enumerate() {
-            let g = Global::new(&mut store, Val::I64(*reg as i64), Mutability::Var);
-            linker
-                .define("env", &format!("r{i}"), g)
-                .map_err(|e| format!("define r{i}: {e}"))?;
-            globals.push(g);
+        // T774: re-bind the persistent store to this call's host, and
+        // checkpoint the registers in through the persistent globals.
+        // SAFETY: the host borrow's lifetime is erased here on purpose:
+        // the pointer lives in the store only until run.call returns
+        // and is cleared to None before run_block returns, so no
+        // reference derived from it can outlive the call.
+        let host_ptr: *mut dyn HostOps =
+            unsafe { std::mem::transmute::<&mut dyn HostOps, *mut dyn HostOps>(host) };
+        self.store.data_mut().ops = std::ptr::NonNull::new(host_ptr);
+        self.store.data_mut().wfi_seen = false;
+        // T774-hotfix #19.2: Drop guard clears the host pointer on EVERY
+        // exit path (including `?` early returns below); the manual clear
+        // at the end of the old body could be skipped by an error return,
+        // leaving a dangling host pointer in the persistent store.
+        let _clear_host = ClearHostOnDrop {
+            store: &mut self.store as *mut Store<TrackingHost>,
+        };
+        for (i, g) in self.globals.iter().enumerate() {
+            g.set(&mut self.store, Val::I64(regs[i] as i64))
+                .map_err(|e| format!("set r{i}: {e}"))?;
         }
 
-        // wasmi 2 folds plain `instantiate` into `instantiate_and_start`;
-        // U3 modules declare no start function, so the run phase is a no-op.
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|e| format!("instantiate: {e}"))?;
-        let run = instance
-            .get_typed_func::<(), i64>(&store, "run")
-            .map_err(|e| format!("export 'run': {e}"))?;
-        let exit_addr = run.call(&mut store, ()).map_err(|e| format!("trap: {e}"))?;
-        for (i, g) in globals.iter().enumerate() {
-            if let Val::I64(v) = g.get(&store) {
+        // T774-hotfix #19.2: cache the instantiated (Instance, TypedFunc)
+        // per module. instantiate_and_start on EVERY call grew the
+        // persistent store without bound (each instantiation registers a
+        // new instance in the store); now each distinct module instantiates
+        // once. wasmi 2 folds plain `instantiate` into
+        // `instantiate_and_start`; U3 modules declare no start function.
+        if !self.instances.contains_key(&wasm.bytes) {
+            let instance = self
+                .linker
+                .instantiate_and_start(&mut self.store, &module)
+                .map_err(|e| format!("instantiate: {e}"))?;
+            let run = instance
+                .get_typed_func::<(), i64>(&self.store, "run")
+                .map_err(|e| format!("export 'run': {e}"))?;
+            self.instances.insert(wasm.bytes.clone(), (instance, run));
+        }
+        let (_, run) = self
+            .instances
+            .get(&wasm.bytes)
+            .expect("instance just cached");
+        let exit_addr = run
+            .call(&mut self.store, ())
+            .map_err(|e| format!("trap: {e}"))?;
+        for (i, g) in self.globals.iter().enumerate() {
+            if let Val::I64(v) = g.get(&self.store) {
                 regs[i] = v as u64;
             }
         }
-        let wfi_seen = store.data().wfi_seen;
+        let wfi_seen = self.store.data().wfi_seen;
         Ok((exit_addr, wfi_seen))
     }
 
@@ -264,6 +370,7 @@ impl BlockExecutor for WasmiExecutor {
 
     fn invalidate(&mut self) {
         self.cache.clear();
+        self.instances.clear();
     }
 }
 
@@ -1199,5 +1306,169 @@ mod tests {
         assert_eq!(exe.cache_len(), 1);
         exe.invalidate();
         assert_eq!(exe.cache_len(), 0);
+    }
+
+    /// T774 probe: time N run_block calls on a trivial module and print
+    /// us/call. No strict perf assert (box load varies); the number is the
+    /// measurement for the persistent-store lever (before/after). The
+    /// correctness asserts (exit + regs on every call) are strict.
+    #[test]
+    fn t774_persistent_store_probe_timing() {
+        let wasm = compile(
+            vec![
+                IrOp::Mov { dst: 0, imm: 42 },
+                IrOp::Branch { target: 0x100 },
+            ],
+            vec![BlockExit::Branch(0x100)],
+        );
+        let mut exe = WasmiExecutor::new();
+        let mut host = RamHost::new(0x1000);
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[0], 42);
+        let n = 1000u32;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            let mut regs = [0u64; 31];
+            let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host).unwrap();
+            assert_eq!(exit, 0x100);
+            assert_eq!(regs[0], 42);
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "[t774-probe] run_block x{n}: {:?} total, {:.2} us/call",
+            elapsed,
+            elapsed.as_micros() as f64 / n as f64
+        );
+    }
+
+    /// T774: the persistent store must re-bind the host on EVERY call.
+    /// Two hosts with different RAM: the second call must read the SECOND
+    /// host's bytes (a stuck pointer would read the first host's).
+    #[test]
+    fn t774_persistent_store_rebinds_host_per_call() {
+        let wasm = compile(
+            vec![
+                IrOp::Load {
+                    dst: 1,
+                    addr: 0x100,
+                    size: 8,
+                },
+                IrOp::Branch { target: 0x100 },
+            ],
+            vec![BlockExit::Branch(0x100)],
+        );
+        let mut exe = WasmiExecutor::new();
+        let mut host_a = RamHost::new(0x1000);
+        host_a.ram[0x100..0x108].copy_from_slice(&0xAAAA_AAAA_AAAA_AAAAu64.to_le_bytes());
+        let mut host_b = RamHost::new(0x1000);
+        host_b.ram[0x100..0x108].copy_from_slice(&0xBBBB_BBBB_BBBB_BBBBu64.to_le_bytes());
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host_a).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[1], 0xAAAA_AAAA_AAAA_AAAA);
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host_b).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[1], 0xBBBB_BBBB_BBBB_BBBB);
+        // And back to host A: the pointer follows the argument, never sticks.
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host_a).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[1], 0xAAAA_AAAA_AAAA_AAAA);
+    }
+
+    /// T774-hotfix #19.2: the (Instance, TypedFunc) cache persists across
+    /// run_block calls: the same module instantiates once, a second module
+    /// adds one more entry, and invalidate() drops both caches.
+    #[test]
+    fn t774_instance_cache_persists_across_calls() {
+        let wasm = compile(
+            vec![
+                IrOp::Mov { dst: 0, imm: 42 },
+                IrOp::Branch { target: 0x100 },
+            ],
+            vec![BlockExit::Branch(0x100)],
+        );
+        let wasm2 = compile(
+            vec![
+                IrOp::Mov { dst: 0, imm: 7 },
+                IrOp::Branch { target: 0x200 },
+            ],
+            vec![BlockExit::Branch(0x200)],
+        );
+        let mut exe = WasmiExecutor::new();
+        let mut host = RamHost::new(0x1000);
+        let mut regs = [0u64; 31];
+        assert_eq!(exe.instances.len(), 0);
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[0], 42);
+        assert_eq!(exe.instances.len(), 1);
+        // Second call, same module: no second instantiation.
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[0], 42);
+        assert_eq!(exe.instances.len(), 1);
+        // A different module adds exactly one instance.
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm2, &mut regs, &mut host).unwrap();
+        assert_eq!(exit, 0x200);
+        assert_eq!(regs[0], 7);
+        assert_eq!(exe.instances.len(), 2);
+        // Invalidate drops modules and instances together.
+        exe.invalidate();
+        assert_eq!(exe.instances.len(), 0);
+        assert_eq!(exe.cache_len(), 0);
+        // And the executor still works after invalidation (re-instantiate).
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&wasm, &mut regs, &mut host).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[0], 42);
+        assert_eq!(exe.instances.len(), 1);
+    }
+
+    /// T774-hotfix #19.2: a trapping call must still release the host
+    /// pointer (the old manual clear was skipped by `?` early returns).
+    /// After a trap with host A, a call with host B must read B's RAM.
+    #[test]
+    fn t774_failed_call_releases_host_pointer() {
+        let bad = compile(
+            vec![
+                IrOp::Mov { dst: 0, imm: 0x100 },
+                IrOp::LoadQ {
+                    dst: 32,
+                    base: 0,
+                    off: 0,
+                },
+                IrOp::Branch { target: 0x100 },
+            ],
+            vec![BlockExit::Branch(0x100)],
+        );
+        let good = compile(
+            vec![
+                IrOp::Load {
+                    dst: 1,
+                    addr: 0x100,
+                    size: 8,
+                },
+                IrOp::Branch { target: 0x100 },
+            ],
+            vec![BlockExit::Branch(0x100)],
+        );
+        let mut exe = WasmiExecutor::new();
+        let mut host_a = RamHost::new(0x1000);
+        let mut host_b = RamHost::new(0x1000);
+        host_b.ram[0x100..0x108].copy_from_slice(&0xCCCC_CCCC_CCCC_CCCCu64.to_le_bytes());
+        let mut regs = [0u64; 31];
+        let err = exe.run_block(&bad, &mut regs, &mut host_a).unwrap_err();
+        assert!(err.contains("bad Q register"), "unexpected trap: {err}");
+        // The guard must have cleared host A: this call must see host B.
+        let mut regs = [0u64; 31];
+        let (exit, _) = exe.run_block(&good, &mut regs, &mut host_b).unwrap();
+        assert_eq!(exit, 0x100);
+        assert_eq!(regs[1], 0xCCCC_CCCC_CCCC_CCCC);
     }
 }

@@ -580,6 +580,69 @@ pub fn is_guest_trap_word(word: u32) -> bool {
 /// The single quarantined coordinator. Owns the machine state and threads it
 /// through every unit. `engine` and `block_cache` are runtime machinery —
 /// explicitly NOT part of the hashed state.
+/// T774 software I/D-TLB: 64-entry direct-mapped cache of stage-1
+/// translations (VA page -> PA page), consulted by translate_va_detailed
+/// (the single choke point for fetch + fast-path data translations).
+/// An entry is valid only for the exact translation regime that produced
+/// it: TTBR0/TTBR1/TCR/SCTLR + EL + access are all part of the key, so a
+/// context switch or register rewrite makes old entries miss instead of
+/// returning stale mappings. The cache never holds faulting translations
+/// (only Ok results are inserted). Known limitation (pre-existing, not
+/// introduced here): the lifter lowers TLBI to an honest NOP (u2-ir-lift),
+/// so a PTE rewrite under an UNCHANGED TTBR is invisible to this cache;
+/// the guest's break-before-make + TLBI is the only invalidation for that
+/// case, and the benchmark windows validate the trajectory against the
+/// known-good T773 run (UART SHA + IRQ flow) to catch any divergence.
+/// The vmemmap installer clears the cache explicitly (see
+/// handle_vmemmap_fault), and a snapshot restore replaces the whole
+/// Orchestrator (restore_full_in_place), so its TLB starts empty.
+#[derive(Clone, Copy, Default)]
+struct TlbEntry {
+    valid: bool,
+    va_page: u64,
+    pa_page: u64,
+    ttbr0: u64,
+    ttbr1: u64,
+    tcr: u64,
+    sctlr: u64,
+    el: u8,
+    access: u8,
+}
+
+/// T774 software TLB state: 64 direct-mapped entries + hit counters.
+/// Kept behind a RefCell because translate_va_detailed takes &self (the
+/// fetch path is &self); the orchestrator is single-threaded, so a RefCell
+/// is sound here (no re-entrant TLB access: the walk never calls back into
+/// translation).
+struct SoftTlb {
+    entries: [TlbEntry; 64],
+    lookups: u64,
+    hits: u64,
+}
+
+impl Default for SoftTlb {
+    fn default() -> Self {
+        Self {
+            entries: [TlbEntry::default(); 64],
+            lookups: 0,
+            hits: 0,
+        }
+    }
+}
+
+impl SoftTlb {
+    fn index(va_page: u64) -> usize {
+        // T774-hotfix #19.1: va_page is page-ALIGNED, so its low 12
+        // bits are always 0 and `(va_page as usize) & 63` was always
+        // 0: the whole TLB collapsed to a single slot. Index by the
+        // page NUMBER's low bits instead: consecutive pages land in
+        // consecutive slots (a fold like n^(n>>6) was tried first and
+        // collides across a 64-page boundary: 63/64 slots for 64
+        // consecutive pages, measured by the index test).
+        ((va_page >> 12) & 63) as usize
+    }
+}
+
 pub struct Orchestrator {
     pub machine: MachineState,
     pub transport: TransportState,
@@ -635,6 +698,17 @@ pub struct Orchestrator {
     pub svc_count: u64,
     /// Last MMU translation or permission fault recorded on data access.
     pub last_mmu_fault: Option<(u64, Access, DetailedFault)>,
+    /// T768 profiling: fast-path hit/miss counts + fall-through class buckets.
+    /// Only populated when T768_PROFILE is set in the environment.
+    pub t768_profile: bool,
+    pub t768_fast_hit: u64,
+    pub t768_miss: u64,
+    pub t768_miss_buckets: [u64; 16],
+    /// T768 profiling: every fall-through word (for top-20 mix analysis).
+    pub t768_miss_words: Vec<u32>,
+    /// T774 software TLB (see SoftTlb). Interior mutability: the
+    /// fetch path translates through &self.
+    tlb: std::cell::RefCell<SoftTlb>,
 }
 
 /// Default backend for this target: wasmtime where a JIT is available,
@@ -716,6 +790,12 @@ impl Orchestrator {
             prefetch_abort_count: 0,
             svc_count: 0,
             last_mmu_fault: None,
+            t768_profile: std::env::var_os("T768_PROFILE").is_some(),
+            t768_fast_hit: 0,
+            t768_miss: 0,
+            t768_miss_buckets: [0; 16],
+            t768_miss_words: Vec::new(),
+            tlb: std::cell::RefCell::new(SoftTlb::default()),
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1143,6 +1223,97 @@ impl Orchestrator {
         );
     }
 
+    /// T774: look up the software TLB. Returns the full PA on a hit.
+    fn tlb_lookup(&self, va: u64, access: Access, el: El) -> Option<u64> {
+        let sysregs = &self.machine.cpu[0].sysregs;
+        if sysregs.sctlr_el1 & 1 == 0 {
+            return None;
+        }
+        let mut tlb = self.tlb.borrow_mut();
+        tlb.lookups += 1;
+        let va_page = va & !0xFFF;
+        let e = tlb.entries[SoftTlb::index(va_page)];
+        let acc = match access {
+            Access::Read => 0,
+            Access::Write => 1,
+            Access::Execute => 2,
+        };
+        let el_n = match el {
+            El::El0 => 0,
+            El::El1 => 1,
+        };
+        if e.valid
+            && e.va_page == va_page
+            && e.ttbr0 == sysregs.ttbr0_el1
+            && e.ttbr1 == sysregs.ttbr1_el1
+            && e.tcr == sysregs.tcr_el1
+            && e.sctlr == sysregs.sctlr_el1
+            && e.el == el_n
+            && e.access == acc
+        {
+            tlb.hits += 1;
+            Some(e.pa_page | (va & 0xFFF))
+        } else {
+            None
+        }
+    }
+
+    /// T774: insert a walked translation. Only Ok results are inserted
+    /// (callers guarantee this).
+    fn tlb_insert(&self, va: u64, pa: u64, access: Access, el: El) {
+        let sysregs = &self.machine.cpu[0].sysregs;
+        if sysregs.sctlr_el1 & 1 == 0 {
+            return;
+        }
+        let mut tlb = self.tlb.borrow_mut();
+        let va_page = va & !0xFFF;
+        let acc = match access {
+            Access::Read => 0,
+            Access::Write => 1,
+            Access::Execute => 2,
+        };
+        let el_n = match el {
+            El::El0 => 0,
+            El::El1 => 1,
+        };
+        tlb.entries[SoftTlb::index(va_page)] = TlbEntry {
+            valid: true,
+            va_page,
+            pa_page: pa & !0xFFF,
+            ttbr0: sysregs.ttbr0_el1,
+            ttbr1: sysregs.ttbr1_el1,
+            tcr: sysregs.tcr_el1,
+            sctlr: sysregs.sctlr_el1,
+            el: el_n,
+            access: acc,
+        };
+    }
+
+    /// T774: drop every cached translation (vmemmap installer path).
+    pub fn invalidate_tlb(&self) {
+        let mut tlb = self.tlb.borrow_mut();
+        tlb.entries = [TlbEntry::default(); 64];
+    }
+
+    /// T774-hotfix #19.3: drop every cached entry for one VA page
+    /// (TLBI VAE1/VAAE1/VALE1/VAALE1). Over-invalidation across
+    /// access/EL/TTBR is safe: the next translation just re-walks.
+    pub fn tlb_invalidate_va(&self, va_page: u64) {
+        let mut tlb = self.tlb.borrow_mut();
+        for e in tlb.entries.iter_mut() {
+            if e.valid && e.va_page == va_page {
+                *e = TlbEntry::default();
+            }
+        }
+    }
+
+    /// T774: (lookups, hits) since construction (or the last restore,
+    /// which replaces the whole Orchestrator).
+    pub fn tlb_stats(&self) -> (u64, u64) {
+        let tlb = self.tlb.borrow();
+        (tlb.lookups, tlb.hits)
+    }
+
     /// Translate a data-access VA to a guest-physical address with detailed fault tracking.
     fn translate_va_detailed(&self, va: u64, access: Access) -> Result<u64, DetailedFault> {
         let sysregs = &self.machine.cpu[0].sysregs;
@@ -1162,8 +1333,16 @@ impl Orchestrator {
             0x00 => El::El0,
             _ => El::El1,
         };
+        // T774 software TLB: a hit skips the 4-level page-table walk.
+        if let Some(pa) = self.tlb_lookup(va, access, el) {
+            return Ok(pa);
+        }
         let res =
             u4_mmu::translate_detailed_el(&st, &self.machine.ram, RAM_BASE, va, access, el);
+        // T774: cache only successful walks; faults are never cached.
+        if let Ok(pa) = &res {
+            self.tlb_insert(va, *pa, access, el);
+        }
         // T632 diagnostic (env-gated): fetch faults halt the machine and
         // the halt reason discards the DetailedFault; dump it plus the
         // raw descriptor chain so one boot discriminates permission vs
@@ -1351,6 +1530,9 @@ impl Orchestrator {
         if !write_u64(&mut self.machine.ram, l3_pa, desc) {
             return false;
         }
+        // T774: the installer just rewrote a live PTE; drop any cached
+        // translation for this VA (a stale entry would survive the install).
+        self.invalidate_tlb();
         true
     }
 
@@ -1479,6 +1661,68 @@ impl Orchestrator {
     /// Returns `Some(Ok(()))` when the instruction was handled,
     /// `Some(Err(reason))` when execution produced a fault,
     /// or `None` if the instruction should fall through to the WASM lifter.
+/// T768 profiling: coarse fall-through class of a word NOT handled by
+/// `execute_arm64`. Buckets (checked in order):
+/// 0 B/BL, 1 CBZ/CBNZ, 2 MOV-wide-imm, 3 ADR/ADRP, 4 LDP/STP, 5 bitfield
+/// (SBFM/UBFM/BFM), 6 LDR/STR unsigned-imm, 7 LDUR/STUR, 8 LD/ST reg-offset,
+/// 9 data-proc reg, 10 data-proc imm (other), 11 branch-reg (BR/BLR/RET),
+/// 12 exception-gen/system (SVC/HVC/SMC/BRK/HLT/MRS/MSR/SYS/HINT),
+/// 13 SIMD&FP, 14 load/store other, 15 other/unknown.
+fn t768_classify(word: u32) -> usize {
+    if (word >> 26) & 0x1F == 0b00101 {
+        0
+    } else if (word >> 25) & 0x3F == 0b011010 {
+        1
+    } else if (word >> 23) & 0x3F == 0b100101 {
+        2
+    } else if (word & 0x9F00_0000) == 0x1000_0000 || (word & 0x9F00_0000) == 0x9000_0000 {
+        3
+    } else if (word >> 25) & 0x78 == 0b101_0000 {
+        4
+    } else if (word >> 23) & 0x3F == 0b100110 {
+        5
+    } else if (word >> 24) & 0x3F == 0b111001 {
+        6
+    } else if (word >> 24) & 0x3F == 0b111000 {
+        7
+    } else if (word >> 24) & 0x3F == 0b111010 {
+        8
+    } else if (word >> 25) & 0xF == 0b0101 {
+        9
+    } else if (word >> 25) & 0xF == 0b1000 || (word >> 25) & 0xF == 0b1001 {
+        10
+    } else if (word >> 25) & 0x7F == 0b1101011 {
+        11
+    } else if (word >> 25) & 0x7F == 0b1101010 {
+        12
+    } else if (word >> 25) & 0xF == 0b0111 || (word >> 25) & 0xF == 0b1111 {
+        13
+    } else if (word >> 25) & 0xF == 0b0110 || (word >> 25) & 0xF == 0b1110 {
+        14
+    } else {
+        15
+    }
+}
+
+/// T768 profiling: top fall-through words by count (descending), max 20.
+    pub fn t768_top_words(&self) -> Vec<(u32, u64)> {
+        let mut words = self.t768_miss_words.clone();
+        words.sort_unstable();
+        let mut out: Vec<(u32, u64)> = Vec::new();
+        for w in words {
+            if let Some(last) = out.last_mut() {
+                if last.0 == w {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            out.push((w, 1));
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.truncate(20);
+        out
+    }
+
     pub fn execute_arm64(&mut self, insn: &Instruction) -> Option<Result<(), HaltReason>> {
         let word = insn.word;
         let pc = insn.addr;
@@ -3809,6 +4053,573 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // 14. T768: Logical (immediate) AND / ORR / EOR (non-flag-setting,
+        // opc 00/01/10). Profile2: 9,881 fall-throughs (1.6%) — AND X8, X8,
+        // #imm 4,113, AND X26, X25, #imm 3,768. ANDS (opc 11) is §6 and
+        // AND+SP (opc 00, Rd=31) is §6b, both earlier in program order, so
+        // this arm only fires for the remaining cases. Uses the shared
+        // decode_logical_immediate helper; an undecodable mask falls through.
+        if ((word >> 23) & 0x3F == 0b100100) && ((word >> 29) & 0x3) != 0b11 {
+            let opc = (word >> 29) & 0x3;
+            let rd = (word & 0x1F) as usize;
+            if opc != 0b00 || rd != 31 {
+                let sf = ((word >> 31) & 1) as u8;
+                let n = ((word >> 22) & 1) as u8;
+                let immr = ((word >> 16) & 0x3F) as u8;
+                let imms = ((word >> 10) & 0x3F) as u8;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                if let Some(mask) = decode_logical_immediate(sf, n, immr, imms) {
+                    let rn_val = if rn == 31 {
+                        0
+                    } else {
+                        self.machine.cpu[0].regs[rn]
+                    };
+                    let res = match opc {
+                        0b00 => rn_val & mask,
+                        0b01 => rn_val | mask,
+                        _ => rn_val ^ mask,
+                    };
+                    let res = if sf == 1 {
+                        res
+                    } else {
+                        (res as u32) as u64
+                    };
+                    if rd != 31 {
+                        self.machine.cpu[0].regs[rd] = res;
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
+        }
+
+        // 15. T768: DC ZVA, Xt — zero the 64-byte block aligned to 64 bytes.
+        // Profile2: 7,409 fall-throughs (1.2%) — DC ZVA, X8 (0xD50B7428).
+        // Mirrors the U2 lift (u2-ir-lift/src/lib.rs): align the address
+        // down to 64 bytes, store eight zero u64s. Any translation or RAM
+        // failure returns None so the WASM path performs the architecturally
+        // exact fault/IO behaviour. Other system ops in this family are
+        // honest NOPs in U2 and are left to the WASM path.
+        if (word >> 22) & 0x3FF == 0x354 && ((word >> 21) & 1) == 0 && ((word >> 19) & 0x3) == 1
+        {
+            let op1 = (word >> 16) & 0x7;
+            let crn = (word >> 12) & 0xF;
+            let crm = (word >> 8) & 0xF;
+            let op2 = (word >> 5) & 0x7;
+            if op1 == 3 && crn == 7 && crm == 4 && op2 == 1 {
+                let rt = (word & 0x1F) as usize;
+                let base = if rt == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rt]
+                };
+                let va = base & !0x3F;
+                // Translate + check the whole 64-byte block is in RAM first;
+                // the store itself cannot fault once both hold (single page
+                // spans are handled by ram_offset's length check).
+                let pa = match self.translate_data_orch(va, Access::Write) {
+                    Ok(pa) => pa,
+                    Err(_) => return None,
+                };
+                let off = match self.ram_offset(pa, 64) {
+                    Ok(off) => off,
+                    Err(_) => return None,
+                };
+                self.machine.ram[off..off + 64].fill(0);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+
+        // 16. T768: Move (wide immediate) MOVZ / MOVN / MOVK.
+        // Profile2: 4,500 fall-throughs (0.7%) — MOV w8, #0x9 2,645.
+        // Encoding: bits[28:23] == 0b100101, opc = bits[30:29]
+        // (00=MOVN, 10=MOVZ, 11=MOVK; 01 unallocated), hw = bits[22:21],
+        // imm16 = bits[20:5]. 32-bit forms accept hw 0/1 only.
+        if (word >> 23) & 0x3F == 0b100101 {
+            let sf = (word >> 31) & 1;
+            let opc = (word >> 29) & 0x3;
+            if opc != 0b01 {
+                let hw = ((word >> 21) & 0x3) as u64;
+                if sf == 1 || hw < 2 {
+                    let imm16 = ((word >> 5) & 0xFFFF) as u64;
+                    let rd = (word & 0x1F) as usize;
+                    let shift = hw * 16;
+                    let shifted = imm16 << shift;
+                    let result = match opc {
+                        0b00 => !shifted, // MOVN
+                        0b10 => shifted,  // MOVZ
+                        _ => {
+                            // MOVK: insert into Rd (XZR reads 0).
+                            let cur = if rd == 31 {
+                                0
+                            } else {
+                                self.machine.cpu[0].regs[rd]
+                            };
+                            (cur & !(0xFFFFu64 << shift)) | shifted
+                        }
+                    };
+                    let result = if sf == 1 {
+                        result
+                    } else {
+                        (result as u32) as u64
+                    };
+                    if rd != 31 {
+                        self.machine.cpu[0].regs[rd] = result;
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
+        }
+
+        // 17. T768: Compare-and-branch CBZ / CBNZ.
+        // Profile2: 2,938 fall-throughs (0.5%). Encoding: sf = bit31,
+        // op = bit24 (0=CBZ, 1=CBNZ), imm19 = bits[23:5] scaled by 4,
+        // Rt = bits[4:0] (31 reads XZR = 0).
+        if (word >> 25) & 0x3F == 0b011010 {
+            let sf = (word >> 31) & 1;
+            let op = (word >> 24) & 1;
+            let imm19 = ((word >> 5) & 0x7FFFF) as i32;
+            let offset = (((imm19 << 13) >> 13) as i64) * 4;
+            let rt = (word & 0x1F) as usize;
+            let val = if rt == 31 {
+                0
+            } else if sf == 1 {
+                self.machine.cpu[0].regs[rt]
+            } else {
+                (self.machine.cpu[0].regs[rt] as u32) as u64
+            };
+            let taken = if op == 0 { val == 0 } else { val != 0 };
+            self.machine.cpu[0].pc = if taken {
+                (pc as i64).wrapping_add(offset) as u64
+            } else {
+                pc.wrapping_add(4)
+            };
+            return Some(Ok(()));
+        }
+
+        // 18. T768: Load/store pair LDP / STP (signed offset, pre/post
+        // index), non-SP base. Profile2: 2,536 fall-throughs (0.4%).
+        // §7 handles SP-relative pairs; this arm mirrors its logic with
+        // base = Xn (Rn != 31). opc = bits[31:30] (00=32-bit pair,
+        // 01=LDPSW load-only, 10=64-bit pair); bit26 V=0 (integer regs);
+        // idx = bits[24:23] (00/10 signed offset, 01 post-index,
+        // 11 pre-index); L = bit22. ram_offset failure returns None
+        // (MMIO pairs belong to the WASM path).
+        if (word >> 25) & 0x1F == 0b10100 && (word >> 26) & 1 == 0 {
+            let opc = (word >> 30) & 0x3;
+            let is_load = (word >> 22) & 1 == 1;
+            if opc == 0b00 || opc == 0b10 || (opc == 0b01 && is_load) {
+                let rn = ((word >> 5) & 0x1F) as usize;
+                if rn != 31 {
+                    let is_ldpsw = opc == 0b01;
+                    let is64 = opc == 0b10;
+                    let scale: i64 = if is64 { 8 } else { 4 };
+                    let idx_mode = (word >> 23) & 0x3;
+                    let imm7 = ((word >> 15) & 0x7F) as i64;
+                    let imm7 = ((imm7 << 57) >> 57) * scale;
+                    let rt2 = ((word >> 10) & 0x1F) as usize;
+                    let rt1 = (word & 0x1F) as usize;
+                    let base = self.machine.cpu[0].regs[rn] as i64;
+                    let va = match idx_mode {
+                        0b01 => base as u64,
+                        _ => base.wrapping_add(imm7) as u64,
+                    };
+                    let is_store = !is_load;
+                    let access = if is_store {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    };
+                    let pa = match self.translate_data_orch(va, access) {
+                        Ok(pa) => pa,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    let va2 = va.wrapping_add(scale as u64);
+                    let pa2 = match self.translate_data_orch(va2, access) {
+                        Ok(pa) => pa,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    let off = match self.ram_offset(pa, scale as u64) {
+                        Ok(off) => off,
+                        Err(_) => return None,
+                    };
+                    let off2 = match self.ram_offset(pa2, scale as u64) {
+                        Ok(off) => off,
+                        Err(_) => return None,
+                    };
+                    if is_store {
+                        let v1 = if rt1 == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt1]
+                        };
+                        let v2 = if rt2 == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt2]
+                        };
+                        if is_kernel_text_va(va) || is_kernel_text_va(va2) {
+                            self.invalidate_code_cache();
+                        }
+                        if is64 {
+                            self.machine.ram[off..off + 8]
+                                .copy_from_slice(&v1.to_le_bytes());
+                            self.machine.ram[off2..off2 + 8]
+                                .copy_from_slice(&v2.to_le_bytes());
+                        } else {
+                            self.machine.ram[off..off + 4]
+                                .copy_from_slice(&(v1 as u32).to_le_bytes());
+                            self.machine.ram[off2..off2 + 4]
+                                .copy_from_slice(&(v2 as u32).to_le_bytes());
+                        }
+                    } else if is_ldpsw {
+                        let w = i32::from_le_bytes(
+                            self.machine.ram[off..off + 4].try_into().unwrap(),
+                        ) as i64 as u64;
+                        let w2 = i32::from_le_bytes(
+                            self.machine.ram[off2..off2 + 4].try_into().unwrap(),
+                        ) as i64 as u64;
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = w;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = w2;
+                        }
+                    } else if is64 {
+                        let v1 = u64::from_le_bytes(
+                            self.machine.ram[off..off + 8].try_into().unwrap(),
+                        );
+                        let v2 = u64::from_le_bytes(
+                            self.machine.ram[off2..off2 + 8].try_into().unwrap(),
+                        );
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = v1;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = v2;
+                        }
+                    } else {
+                        let v1 = u32::from_le_bytes(
+                            self.machine.ram[off..off + 4].try_into().unwrap(),
+                        ) as u64;
+                        let v2 = u32::from_le_bytes(
+                            self.machine.ram[off2..off2 + 4].try_into().unwrap(),
+                        ) as u64;
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = v1;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = v2;
+                        }
+                    }
+                    // Writeback for pre-index and post-index.
+                    if idx_mode == 0b11 {
+                        self.machine.cpu[0].regs[rn] = va;
+                    } else if idx_mode == 0b01 {
+                        self.machine.cpu[0].regs[rn] =
+                            base.wrapping_add(imm7) as u64;
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
+        }
+
+        // 19. T768: ADR / ADRP (form PC-relative address).
+        // Profile2: 1,328 fall-throughs (0.2%). op = bit31 (0=ADR,
+        // 1=ADRP); imm = sign-extended 21-bit (immhi:immlo).
+        if (word & 0x9F00_0000) == 0x1000_0000 || (word & 0x9F00_0000) == 0x9000_0000 {
+            let op = (word >> 31) & 1;
+            let immlo = (word >> 29) & 0x3;
+            let immhi = (word >> 5) & 0x7FFFF;
+            let imm = ((immhi << 2) | immlo) as i32;
+            let simm = ((imm << 11) >> 11) as i64;
+            let rd = (word & 0x1F) as usize;
+            let val = if op == 0 {
+                (pc as i64).wrapping_add(simm) as u64
+            } else {
+                ((pc & !0xFFF) as i64).wrapping_add(simm << 12) as u64
+            };
+            if rd != 31 {
+                self.machine.cpu[0].regs[rd] = val;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 20. T768: LDUR/STUR and pre/post-index LDR/STR, non-SP base,
+        // W/X sizes. Profile2: 655 fall-throughs (0.1%). §7 handles the
+        // SP-relative form (any size) and §9 the B/H forms; this arm claims
+        // bits[29:24] == 0b111000, bit21 == 0 (immediate class), size 2/3,
+        // Rn != 31. idx 0b10 (LDTR/STTR) is not claimed (privilege
+        // semantics differ). imm9 is a signed BYTE offset.
+        if (word >> 24) & 0x3F == 0b111000 && (word >> 21) & 1 == 0 {
+            let size = (word >> 30) & 0x3;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            if size >= 2 && rn != 31 {
+                let opc = (word >> 22) & 0x3;
+                let idx = (word >> 10) & 0x3;
+                if idx != 0b10 {
+                    let is_store = opc == 0b00;
+                    let is_load = opc == 0b01 || (size == 2 && opc == 0b10);
+                    if is_store || is_load {
+                        let imm9 = (((word >> 12) & 0x1FF) as i64) << 55 >> 55;
+                        let rt = (word & 0x1F) as usize;
+                        let nbytes: u64 = 1 << size;
+                        let base = self.machine.cpu[0].regs[rn] as i64;
+                        let va = if idx == 0b01 {
+                            base as u64
+                        } else {
+                            base.wrapping_add(imm9) as u64
+                        };
+                        let access = if is_store {
+                            Access::Write
+                        } else {
+                            Access::Read
+                        };
+                        let pa = match self.translate_data_orch(va, access) {
+                            Ok(pa) => pa,
+                            Err(reason) => return Some(Err(reason)),
+                        };
+                        let off = match self.ram_offset(pa, nbytes) {
+                            Ok(off) => off,
+                            Err(_) => return None,
+                        };
+                        if is_store {
+                            let val = if rt == 31 {
+                                0
+                            } else {
+                                self.machine.cpu[0].regs[rt]
+                            };
+                            if is_kernel_text_va(va) {
+                                self.invalidate_code_cache();
+                            }
+                            match size {
+                                2 => self.machine.ram[off..off + 4]
+                                    .copy_from_slice(&(val as u32).to_le_bytes()),
+                                _ => self.machine.ram[off..off + 8]
+                                    .copy_from_slice(&val.to_le_bytes()),
+                            }
+                        } else {
+                            let val = match (size, opc) {
+                                (2, 0b10) => {
+                                    (i32::from_le_bytes(
+                                        self.machine.ram[off..off + 4].try_into().unwrap(),
+                                    ) as i64) as u64
+                                } // LDURSW
+                                (2, _) => u32::from_le_bytes(
+                                    self.machine.ram[off..off + 4].try_into().unwrap(),
+                                ) as u64, // LDUR W
+                                _ => u64::from_le_bytes(
+                                    self.machine.ram[off..off + 8].try_into().unwrap(),
+                                ), // LDUR X
+                            };
+                            if rt != 31 {
+                                self.machine.cpu[0].regs[rt] = val;
+                            }
+                        }
+                        if idx == 0b01 || idx == 0b11 {
+                            self.machine.cpu[0].regs[rn] =
+                                base.wrapping_add(imm9) as u64;
+                        }
+                        self.machine.cpu[0].pc = pc.wrapping_add(4);
+                        return Some(Ok(()));
+                    }
+                }
+            }
+        }
+
+        // 21. T768: NOP (HINT #0, exact word only). Valley profile:
+        // 86,956 fall-throughs (4.3% of 50M-52M). U2 lifts HINTs to
+        // vec![] (honest NOPs on single-vCPU); WFI is a DIFFERENT exact
+        // word (0xD503207F) and is NOT claimed here.
+        if word == 0xD503_201F {
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 21b. T774-hotfix #19.3: TLBI (SYS, op0=1, op1=0, CRn=8). The
+        // lifter lowers TLBI to an honest NOP, so with a TLB present a
+        // PTE rewrite under an unchanged TTBR was invisible (live
+        // stale-PTE bug). Claim TLBI here, BEFORE the MRS/MSR arm: S22's
+        // guard matches TLBI words and returns None for them, so an arm
+        // after S22 would never fire. op2==0 (VMALLE1*) and op2==2
+        // (ASIDE1*) flush the whole TLB; op2 in {1,3,5,7} (VAE1/VAAE1/
+        // VALE1/VAALE1, *IS/*OS) invalidate the single entry for the VA
+        // in Xt; op1==4 ALLE1* (op2==0) also flushes. Any other C8
+        // encoding returns None so the WASM path handles it exactly as
+        // before. Over-invalidation is always safe.
+        if (word >> 22) & 0x3FF == 0x354 && (word >> 19) & 0x3 == 1 && (word >> 12) & 0xF == 8 {
+            let op1 = (word >> 16) & 0x7;
+            let crm = (word >> 8) & 0xF;
+            let op2 = (word >> 5) & 0x7;
+            let rt = (word & 0x1F) as usize;
+            let valid = (op1 == 0
+                && (crm == 1 || crm == 3 || crm == 7)
+                && matches!(op2, 0 | 1 | 2 | 3 | 5 | 7))
+                || (op1 == 4 && (crm == 1 || crm == 3 || crm == 7) && op2 == 0);
+            if valid {
+                if op2 == 0 || op2 == 2 || rt == 31 {
+                    self.invalidate_tlb();
+                } else {
+                    let va_page = self.machine.cpu[0].regs[rt] & !0xFFF;
+                    self.tlb_invalidate_va(va_page);
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+            return None;
+        }
+
+        // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
+        // The valley's five system words split 3 MRS / 2 MSR (bit21 is
+        // the direction: 1 = MRS read, 0 = MSR write). MRS: TPIDR_EL0 /
+        // TPIDRRO_EL0 read as constant 0 in U2 (constant-0 arms,
+        // u2-ir-lift ~669-671); SP_EL0 reads the persistent
+        // sysregs.sp_el0 (the same storage the WASM host sysreg_load
+        // reads). MSR: writes to TPIDR_EL0 / TPIDRRO_EL0 are no-ops in
+        // U2 (vec![]); SP_EL0 is persistent (WriteSys). Any other sysreg
+        // returns None so the WASM path handles it (unknown ones trap
+        // honestly as R_SYSTEM there).
+        if (word >> 22) & 0x3FF == 0x354 {
+            let op0 = (word >> 19) & 0x3;
+            let op1 = (word >> 16) & 0x7;
+            let crn = (word >> 12) & 0xF;
+            let crm = (word >> 8) & 0xF;
+            let op2 = (word >> 5) & 0x7;
+            let rt = (word & 0x1F) as usize;
+            if ((word >> 21) & 1) == 1 {
+                // MRS (read).
+                let val = match (op0, op1, crn, crm, op2) {
+                    (3, 3, 13, 0, 2) => 0, // TPIDR_EL0: U2 constant 0.
+                    (3, 3, 13, 0, 3) => 0, // TPIDRRO_EL0: U2 constant 0.
+                    (3, 0, 4, 1, 0) => self.machine.cpu[0].sysregs.sp_el0, // SP_EL0.
+                    _ => return None,
+                };
+                if rt != 31 {
+                    self.machine.cpu[0].regs[rt] = val;
+                }
+            } else {
+                // MSR (write).
+                match (op0, op1, crn, crm, op2) {
+                    (3, 3, 13, 0, 2) | (3, 3, 13, 0, 3) => {} // TPIDR_EL0/RO: U2 no-op.
+                    (3, 0, 4, 1, 0) => {
+                        self.machine.cpu[0].sysregs.sp_el0 = if rt == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt]
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 23. T768: LDR/STR (register offset), W/X sizes. Valley profile:
+        // 86,957 fall-throughs (4.3% of 50M-52M): LDR X8,[X19,X8] and
+        // STR X9,[X8,X10] (option 011, S=0). Semantics mirror U2's
+        // register-offset lift exactly (u2-ir-lift ~2131-2260): Rn==31
+        // traps in U2 (R_LS_SP) so it is NOT claimed here; opc 10 with
+        // size 3 is PRFM (true no-op); shift_amt = size_bits if S else 0;
+        // option 011/111 = Rm << shift, 010 = (u32)Rm << shift,
+        // 110 = sign-extended Wm << shift; opc 00=STR, 01=LDR,
+        // 10 (size<=2)=LDRS sign-extended to 64, 11 (size<=1)=LDRS to 32.
+        // (ARM/U2: opc 10 is the 64-bit sign-extend, opc 11 the 32-bit
+        // one. NOTE: pre-existing S7 has these two swapped for B/H sizes
+        // in its comment and body ("10=LDRS->W, 11=LDRS->X"); S23 follows
+        // ARM/U2, not S7. S7 itself is left untouched: out of scope.)
+        if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 {
+            let size_bits = (word >> 30) & 0x3;
+            let opc = (word >> 22) & 0x3;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            if rn != 31 {
+                if opc == 0b10 && size_bits == 3 {
+                    // PRFM (register): true no-op in U2.
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+                let option = (word >> 13) & 0x7;
+                if option == 0b011 || option == 0b010 || option == 0b110 || option == 0b111 {
+                    let rm = ((word >> 16) & 0x1F) as usize;
+                    let s = (word >> 12) & 1;
+                    let rt = (word & 0x1F) as usize;
+                    let shift_amt: u32 = if s == 1 { size_bits } else { 0 };
+                    let rm_val = if rm == 31 { 0 } else { self.machine.cpu[0].regs[rm] };
+                    let offset: u64 = match option {
+                        0b010 => ((rm_val as u32) as u64) << shift_amt,
+                        0b110 => (((rm_val as u32) as i32) as i64 as u64) << shift_amt,
+                        _ => rm_val << shift_amt,
+                    };
+                    let base = self.machine.cpu[0].regs[rn];
+                    let va = base.wrapping_add(offset);
+                    let is_store = opc == 0b00;
+                    let is_load = opc == 0b01
+                        || (opc == 0b10 && size_bits <= 2)
+                        || (opc == 0b11 && size_bits <= 1);
+                    if is_store || is_load {
+                        let nbytes: u64 = 1 << size_bits;
+                        let access = if is_store { Access::Write } else { Access::Read };
+                        let pa = match self.translate_data_orch(va, access) {
+                            Ok(pa) => pa,
+                            Err(reason) => return Some(Err(reason)),
+                        };
+                        let off = match self.ram_offset(pa, nbytes) {
+                            Ok(off) => off,
+                            Err(_) => return None,
+                        };
+                        if is_store {
+                            let val = if rt == 31 { 0 } else { self.machine.cpu[0].regs[rt] };
+                            if is_kernel_text_va(va) {
+                                self.invalidate_code_cache();
+                            }
+                            match size_bits {
+                                0 => self.machine.ram[off] = val as u8,
+                                1 => self.machine.ram[off..off + 2]
+                                    .copy_from_slice(&(val as u16).to_le_bytes()),
+                                2 => self.machine.ram[off..off + 4]
+                                    .copy_from_slice(&(val as u32).to_le_bytes()),
+                                _ => self.machine.ram[off..off + 8]
+                                    .copy_from_slice(&val.to_le_bytes()),
+                            }
+                        } else {
+                            let val = match (size_bits, opc) {
+                                (0, 0b01) => self.machine.ram[off] as u64, // LDRB
+                                (0, 0b10) => (self.machine.ram[off] as i8) as i64 as u64, // LDRSB X
+                                (0, 0b11) => ((self.machine.ram[off] as i8) as i32) as u32 as u64, // LDRSB W
+                                (1, 0b01) => u16::from_le_bytes(
+                                    self.machine.ram[off..off + 2].try_into().unwrap(),
+                                ) as u64, // LDRH
+                                (1, 0b10) => (i16::from_le_bytes(
+                                    self.machine.ram[off..off + 2].try_into().unwrap(),
+                                ) as i64) as u64, // LDRSH X
+                                (1, 0b11) => ((i16::from_le_bytes(
+                                    self.machine.ram[off..off + 2].try_into().unwrap(),
+                                ) as i32) as u32) as u64, // LDRSH W
+                                (2, 0b10) => (i32::from_le_bytes(
+                                    self.machine.ram[off..off + 4].try_into().unwrap(),
+                                ) as i64) as u64, // LDRSW
+                                (2, _) => u32::from_le_bytes(
+                                    self.machine.ram[off..off + 4].try_into().unwrap(),
+                                ) as u64, // LDR W
+                                _ => u64::from_le_bytes(
+                                    self.machine.ram[off..off + 8].try_into().unwrap(),
+                                ), // LDR X
+                            };
+                            if rt != 31 {
+                                self.machine.cpu[0].regs[rt] = val;
+                            }
+                        }
+                        self.machine.cpu[0].pc = pc.wrapping_add(4);
+                        return Some(Ok(()));
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -4205,7 +5016,19 @@ impl Orchestrator {
                 word,
                 kind: InsnKind::LoadStore,
             };
-            if let Some(res) = self.execute_arm64(&insn) {
+            let fast_res = self.execute_arm64(&insn);
+            if self.t768_profile {
+                match &fast_res {
+                    Some(_) => self.t768_fast_hit += 1,
+                    None => {
+                        self.t768_miss += 1;
+                        let b = Self::t768_classify(word);
+                        self.t768_miss_buckets[b] += 1;
+                        self.t768_miss_words.push(word);
+                    }
+                }
+            }
+            if let Some(res) = fast_res {
                 match res {
                     Ok(()) => {
                         // LIVELOCK GUARD: fast-path handlers must advance PC.
@@ -8630,5 +9453,198 @@ mod tests {
         assert_eq!(orch.machine().cpu[0].regs[2], 0); // read 0 from zeroed vmemmap page
         assert_eq!(orch.halted(), None);
         assert_eq!(orch.vmemmap_pages_used, 3);
+    }
+
+    // ---- T774: software TLB ----
+
+    fn t774_tlb_orchestrator() -> Orchestrator {
+        // EL1 orchestrator with the real V01 page tables installed
+        // (same helpers as the GB-20 vmemmap tests).
+        let mut o = Orchestrator::new();
+        o.machine_mut().cpu[0].sysregs = v01_sysregs();
+        o.machine_mut().cpu[0].pstate = 0x5; // EL1h
+        let v01 = v01_ram();
+        o.machine_mut().ram[..v01.len()].copy_from_slice(&v01);
+        o
+    }
+
+    #[test]
+    fn t774_tlb_caches_repeated_translation() {
+        let o = t774_tlb_orchestrator();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        assert_eq!(o.tlb_stats(), (0, 0));
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (1, 0));
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (2, 1));
+        // A neighbouring page in the same 2M block: miss, then hit.
+        let va2 = va + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (3, 1));
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (4, 2));
+    }
+
+    #[test]
+    fn t774_tlb_keyed_by_access_and_ttbr() {
+        let mut o = t774_tlb_orchestrator();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        // Execute is a different key from Read: first Execute misses.
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Execute).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (1, 0));
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Execute).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (2, 1));
+        // Changing TTBR1 invalidates: the walk no longer finds the table,
+        // so the translation faults instead of returning the stale PA.
+        o.machine_mut().cpu[0].sysregs.ttbr1_el1 = 0x4166_9000;
+        let res = o.translate_va_detailed(va, Access::Read);
+        assert!(res.is_err(), "TTBR change must miss, not hit stale");
+        assert_eq!(o.tlb_stats().1, 1, "no stale hit after TTBR change");
+        // Explicit invalidation drops the entry too.
+        let o = t774_tlb_orchestrator();
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (2, 1));
+        o.invalidate_tlb();
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (3, 1));
+    }
+
+    #[test]
+    fn t774_tlb_mmu_off_does_not_cache() {
+        let o = Orchestrator::new();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        assert_eq!(o.translate_va_detailed(va, Access::Read).unwrap(), va);
+        assert_eq!(o.tlb_stats(), (0, 0));
+    }
+
+    #[test]
+    fn t774_tlb_index_spreads_pages() {
+        // Hotfix #19.1: the old index (va_page & 63) was always 0 because
+        // va_page is page-aligned. Distinct pages must land in distinct
+        // slots, and all 64 slots must be reachable.
+        let a = SoftTlb::index(0xFFFF_FF80_096A_B000);
+        let b = SoftTlb::index(0xFFFF_FF80_096A_C000);
+        assert_ne!(a, b, "adjacent pages must not collide");
+        assert_ne!(a, 0, "a kernel page must not always map to slot 0");
+        let mut slots = std::collections::HashSet::new();
+        for i in 0..64u64 {
+            slots.insert(SoftTlb::index(0xFFFF_FF80_096A_B000 + i * 0x1000));
+        }
+        assert_eq!(
+            slots.len(),
+            64,
+            "64 consecutive pages must fill all 64 slots"
+        );
+    }
+
+    #[test]
+    fn t774_tlb_no_cross_eviction() {
+        // Hotfix #19.1 regression: interleaved translations of two pages
+        // must hit on the second round. The 1-entry TLB evicted VA1 when
+        // VA2 was inserted, so the third call missed (stats (3, 0)).
+        let o = t774_tlb_orchestrator();
+        let va1 = 0xFFFF_FF80_096A_B158u64;
+        let va2 = va1 + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.tlb_stats(),
+            (3, 1),
+            "interleaved re-translate must hit"
+        );
+    }
+
+    #[test]
+    fn t774_tlbi_vmalle1_flushes_tlb() {
+        // Hotfix #19.3: TLBI VMALLE1 (0xD508871F) must flush the TLB.
+        // Before the fix the lifter NOP'd it and the cached entry stayed
+        // (final stats would be (3, 1), not (3, 0)).
+        let mut o = t774_tlb_orchestrator();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        let pa = 0x416A_B158u64;
+        assert_eq!(o.translate_va_detailed(va, Access::Read).unwrap(), pa);
+        assert_eq!(o.tlb_stats(), (1, 0));
+        // Place the TLBI word in RAM at the VA's PA and step it.
+        let off = (pa - RAM_BASE) as usize;
+        o.machine_mut().ram[off..off + 4].copy_from_slice(&0xD508_871Fu32.to_le_bytes());
+        o.machine_mut().cpu[0].pc = va;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine.cpu[0].pc, va.wrapping_add(4));
+        // The Read entry is gone: re-translate misses (the fetch's
+        // Execute entry was flushed too, so stats are (3, 0)).
+        assert_eq!(o.translate_va_detailed(va, Access::Read).unwrap(), pa);
+        assert_eq!(o.tlb_stats(), (3, 0));
+    }
+
+    #[test]
+    fn t774_tlbi_vae1_invalidates_one_page() {
+        // Hotfix #19.3: TLBI VAE1 (0xD5088725, Xt=x5) invalidates only
+        // the entry for the VA in x5; other pages keep hitting.
+        let mut o = t774_tlb_orchestrator();
+        let va1 = 0xFFFF_FF80_096A_B158u64;
+        let va2 = va1 + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (2, 0));
+        // Place VAE1 (x5) at va1's PA and step it with x5 = va1.
+        let off = (0x416A_B158u64 - RAM_BASE) as usize;
+        o.machine_mut().ram[off..off + 4].copy_from_slice(&0xD508_8725u32.to_le_bytes());
+        o.machine_mut().cpu[0].regs[5] = va1;
+        o.machine_mut().cpu[0].pc = va1;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        // va1's entries are gone (miss), va2's entry survived (hit).
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (5, 1));
     }
 }

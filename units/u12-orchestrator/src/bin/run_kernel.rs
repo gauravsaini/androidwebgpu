@@ -855,6 +855,21 @@ fn main() {
     if survey {
         orch.print_survey_summary();
     }
+
+    // T774: software-TLB hit counters (env-gated; default off).
+    if std::env::var_os("T774_TLB_STATS").is_some() {
+        let (lookups, hits) = orch.tlb_stats();
+        println!("[tlb] lookups={lookups} hits={hits}");
+    }
+    // T774-hotfix: fast-path profile (env-gated; default off). T768_PROFILE
+    // also enables the counting in step_vcpu; this only prints it.
+    if std::env::var_os("T768_PROFILE").is_some() {
+        let top = orch.t768_top_words();
+        println!(
+            "[profile] fast_hit={} miss={} buckets={:?} top_words={:?}",
+            orch.t768_fast_hit, orch.t768_miss, orch.t768_miss_buckets, top
+        );
+    }
 }
 
 #[cfg(test)]
