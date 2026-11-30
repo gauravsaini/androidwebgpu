@@ -352,16 +352,27 @@ fn t768_nop() {
 // §22 — MRS/MSR whitelist (valley words).
 #[test]
 fn t768_mrs_valley_words() {
+    // T781b: TPIDR_EL0 / TPIDRRO_EL0 are stateful now (were constant 0 /
+    // no-op). MSR stores, MRS reads the stored value back.
     let mut orch = fresh();
-    step1(&mut orch, 0xD53B_D049); // MRS x9, TPIDR_EL0 -> U2 constant 0
-    assert_eq!(orch.machine.cpu[0].regs[9], 0);
+    orch.machine.cpu[0].sysregs.tpidr_el0 = 0x1122_3344_5566_7788;
+    step1(&mut orch, 0xD53B_D049); // MRS x9, TPIDR_EL0 -> stored value
+    assert_eq!(orch.machine.cpu[0].regs[9], 0x1122_3344_5566_7788);
     let mut orch = fresh();
-    step1(&mut orch, 0xD51B_D068); // MSR TPIDRRO_EL0, x8 -> U2 no-op
+    orch.machine.cpu[0].regs[8] = 0x1122_3344_5566_7788;
+    step1(&mut orch, 0xD51B_D068); // MSR TPIDRRO_EL0, x8 (persistent store)
+    assert_eq!(
+        orch.machine.cpu[0].sysregs.tpidrro_el0,
+        0x1122_3344_5566_7788
+    );
     assert_eq!(orch.machine.cpu[0].pc, PC0 + 4);
     let mut orch = fresh();
     orch.machine.cpu[0].regs[8] = 0x1122_3344_5566_7788;
-    step1(&mut orch, 0xD51B_D048); // MSR TPIDR_EL0, x8 -> U2 no-op (regs untouched)
-    assert_eq!(orch.machine.cpu[0].regs[8], 0x1122_3344_5566_7788);
+    step1(&mut orch, 0xD51B_D048); // MSR TPIDR_EL0, x8 (persistent store)
+    assert_eq!(
+        orch.machine.cpu[0].sysregs.tpidr_el0,
+        0x1122_3344_5566_7788
+    );
     assert_eq!(orch.machine.cpu[0].pc, PC0 + 4);
     let mut orch = fresh();
     orch.machine.cpu[0].sysregs.sp_el0 = 0xFFFF_FFFF_8000_1234;

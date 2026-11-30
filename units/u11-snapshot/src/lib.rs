@@ -3,7 +3,8 @@
 //! PURE: deterministic encode/decode. No I/O, no wall-clock, no threads,
 //! no hidden state. A corrupt blob is data ([`SnapshotError`]), never a panic.
 //!
-//! Wire format v8 (all integers little-endian):
+//! Wire format v16 (all integers little-endian; v15 blobs are
+//! accepted with TPIDR_EL0/TPIDRRO_EL0 defaulted to 0 — T781b):
 //! ```text
 //! u32 version            == SNAPSHOT_VERSION (8)
 //! u32 cpu_count
@@ -21,14 +22,17 @@
 use pathn_contracts::cpu::{IrqState, MmuState};
 use pathn_contracts::machine::{
     CpuState, DeviceKind, DeviceState, MachineState, Snapshot, SnapshotError, MAX_GUEST_RAM_BYTES,
-    SNAPSHOT_VERSION, SysRegs,
+    SNAPSHOT_VERSION, SNAPSHOT_VERSION_PREV, SysRegs,
 };
 
-/// Encoded size of one [`CpuState`]: 31 regs + sp + pc + pstate + 137 sysregs
+/// Encoded size of one [`CpuState`]: 31 regs + sp + pc + pstate + 139 sysregs
 /// + 32 Q registers x 2 halves, all u64LE. (Track T586 / A551, 2026-10-16:
 /// 167 + 4 EL1 exception sysregs = 171. Track T631, 2026-10-28: + 64 Q halves
-/// appended at the end of the record = 235.)
-const CPU_ENCODED_BYTES: usize = 235 * 8;
+/// appended at the end of the record = 235. Track T781b: + TPIDR_EL0 /
+/// TPIDRRO_EL0 after far_el1 = 237.)
+const CPU_ENCODED_BYTES: usize = 237 * 8;
+/// Encoded size of one [`CpuState`] in a v15 blob (no TPIDR fields).
+const CPU_ENCODED_BYTES_V15: usize = 235 * 8;
 /// Minimum encoded size of one [`DeviceState`]: u8 tag + u64 blob length.
 const DEVICE_MIN_BYTES: usize = 1 + 8;
 
@@ -166,9 +170,13 @@ impl Writer {
         self.u64(c.sysregs.elr_el1);
         self.u64(c.sysregs.esr_el1);
         self.u64(c.sysregs.far_el1);
+        // Track T781b: TPIDR_EL0 / TPIDRRO_EL0 (after far_el1).
+        self.u64(c.sysregs.tpidr_el0);
+        self.u64(c.sysregs.tpidrro_el0);
         // Track T631: Q-register file, appended at the end of the record
-        // (low half then high half per register). Old blobs are rejected
-        // by the version check, never mis-decoded.
+        // (low half then high half per register). Blobs older than the
+        // supported versions are rejected by the version check, never
+        // mis-decoded (v15 is supported with a TPIDR fallback, T781b).
         for q in c.qregs {
             self.u64(q[0]);
             self.u64(q[1]);
@@ -283,7 +291,7 @@ impl<'a> Reader<'a> {
         self.take(n as usize)
     }
 
-    fn cpu(&mut self) -> Result<CpuState, SnapshotError> {
+    fn cpu(&mut self, version: u32) -> Result<CpuState, SnapshotError> {
         let mut regs = [0u64; 31];
         for reg in regs.iter_mut() {
             *reg = self.u64()?;
@@ -370,6 +378,10 @@ impl<'a> Reader<'a> {
                 elr_el1: self.u64()?,
                 esr_el1: self.u64()?,
                 far_el1: self.u64()?,
+                // Track T781b: v15 blobs predate these fields —
+                // fall back to 0 (T773 golden snapshot 67ae0c1f).
+                tpidr_el0: if version >= SNAPSHOT_VERSION { self.u64()? } else { 0 },
+                tpidrro_el0: if version >= SNAPSHOT_VERSION { self.u64()? } else { 0 },
             },
             // Track T631: Q-register file, appended at the end of the record.
             qregs: {
@@ -391,7 +403,8 @@ impl<'a> Reader<'a> {
 /// * fewer than 4 bytes, or any truncation mid-field → `Corrupt`;
 /// * declared byte-length past the 2 GiB contract cap → `TooLarge`;
 /// * declared length within cap but beyond the bytes present → `Corrupt`;
-/// * version != [`SNAPSHOT_VERSION`] → `VersionMismatch { found }`;
+/// * version not in { [`SNAPSHOT_VERSION_PREV`], [`SNAPSHOT_VERSION`] } →
+///   `VersionMismatch { found }` (v15 accepted with TPIDR fallback, T781b);
 /// * unknown device tag, or any trailing bytes → `Corrupt`.
 pub fn restore(blob: &[u8]) -> Result<MachineState, SnapshotError> {
     let mut r = Reader::new(blob);
@@ -400,19 +413,26 @@ pub fn restore(blob: &[u8]) -> Result<MachineState, SnapshotError> {
         return Err(SnapshotError::Corrupt);
     }
     let found = r.u32()?;
-    if found != SNAPSHOT_VERSION {
+    // Track T781b: v15 blobs are accepted (TPIDR_EL0/TPIDRRO_EL0 default
+    // to 0 in the reader); any other version is a mismatch.
+    if found != SNAPSHOT_VERSION && found != SNAPSHOT_VERSION_PREV {
         return Err(SnapshotError::VersionMismatch { found });
     }
 
     let cpu_count = r.u32()? as u64;
-    // Each vCPU costs exactly CPU_ENCODED_BYTES; reject absurd counts up front.
-    // count <= u32::MAX, so the u64 multiply cannot overflow.
-    if cpu_count * CPU_ENCODED_BYTES as u64 > r.remaining() as u64 {
+    // Each vCPU costs exactly CPU_ENCODED_BYTES (v15: CPU_ENCODED_BYTES_V15);
+    // reject absurd counts up front.
+    let cpu_bytes = if found == SNAPSHOT_VERSION {
+        CPU_ENCODED_BYTES
+    } else {
+        CPU_ENCODED_BYTES_V15
+    };
+    if cpu_count * cpu_bytes as u64 > r.remaining() as u64 {
         return Err(SnapshotError::Corrupt);
     }
     let mut cpu = Vec::new();
     for _ in 0..cpu_count {
-        cpu.push(r.cpu()?);
+        cpu.push(r.cpu(found)?);
     }
 
     let mmu = MmuState {
@@ -568,6 +588,8 @@ mod tests {
                 elr_el1: seed.wrapping_add(69),
                 esr_el1: seed.wrapping_add(70),
                 far_el1: seed.wrapping_add(71),
+                tpidr_el0: seed.wrapping_add(72),
+                tpidrro_el0: seed.wrapping_add(73),
             },
             qregs: {
                 let mut qregs = [[0u64; 2]; 32];
@@ -743,6 +765,8 @@ mod tests {
                     elr_el1: u64::MAX,
                     esr_el1: u64::MAX,
                     far_el1: u64::MAX,
+                    tpidr_el0: u64::MAX,
+                    tpidrro_el0: u64::MAX,
                 },
                 qregs: [[u64::MAX; 2]; 32],
             }],
@@ -775,6 +799,26 @@ mod tests {
         let b = snapshot(&s).0;
         assert_eq!(a, b);
         assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn restore_v15_blob_defaults_tpidr_to_zero() {
+        // T781b: a v15 blob (no TPIDR fields) restores with TPIDR_EL0 /
+        // TPIDRRO_EL0 = 0 and every other field intact. Build it from a
+        // v16 blob: patch the version word, then drain the 16 TPIDR bytes
+        // of the single CPU record (offset 8 + (34 + 137) * 8 = 1376).
+        let s = machine(0x1234, 1, 4096, vec![]);
+        let mut blob = snapshot(&s).0;
+        blob[0..4].copy_from_slice(&SNAPSHOT_VERSION_PREV.to_le_bytes());
+        let tpidr_off = 8 + (34 + 137) * 8;
+        blob.drain(tpidr_off..tpidr_off + 16);
+        let back = restore(&blob).expect("v15 blob must restore");
+        assert_eq!(back.cpu[0].sysregs.tpidr_el0, 0);
+        assert_eq!(back.cpu[0].sysregs.tpidrro_el0, 0);
+        assert_eq!(back.cpu[0].sysregs.far_el1, s.cpu[0].sysregs.far_el1);
+        assert_eq!(back.cpu[0].sysregs.sp_el0, s.cpu[0].sysregs.sp_el0);
+        assert_eq!(back.cpu[0].qregs, s.cpu[0].qregs);
+        assert_eq!(back.ram, s.ram);
     }
 
     // --- corruption matrix: every hostile shape maps to an exact variant ---

@@ -384,6 +384,13 @@ pub enum SysReg {
     EsrEl1 = 138,
     /// Track A551 / T586: FAR_EL1: Fault Address Register, EL1. Stored u64.
     FarEl1 = 139,
+    /// Track T781b: TPIDR_EL0: Thread ID Register, EL0. Stored u64.
+    /// The kernel (and glibc/Bionic TLS init) reads it via MRS; the
+    /// old constant-0 MRS + no-op MSR faulted TLS access at address 0.
+    TpidrEl0 = 140,
+    /// Track T781b: TPIDRRO_EL0: Thread ID Register, EL0, read-only.
+    /// Stored u64; written by MSR (kernel writes it at exec).
+    TpidrroEl0 = 141,
 }
 
 /// Single IR operation (SSA-style). The lifter (U2) is the only producer.

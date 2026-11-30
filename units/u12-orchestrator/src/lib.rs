@@ -2058,9 +2058,17 @@ fn t768_classify(word: u32) -> usize {
         if word == 0xD69F_03E0 {
             let elr = self.machine.cpu[0].sysregs.elr_el1;
             let spsr = self.machine.cpu[0].sysregs.spsr_el1;
+            let source_mode = self.machine.cpu[0].pstate & 0x1F;
+            let target_mode = spsr & 0x1F;
             self.machine.cpu[0].pc = elr;
             self.machine.cpu[0].pstate = spsr;
             self.machine.cpu[0].sysregs.daif = spsr & 0x3C0;
+            // T781b: bank SP_EL0 on an EL1h <-> EL0t crossing.
+            Self::swap_sp_on_el_transition(
+                &mut self.machine.cpu[0],
+                source_mode,
+                target_mode,
+            );
             self.irq_return_count = self.irq_return_count.saturating_add(1);
             return Some(Ok(()));
         }
@@ -4734,11 +4742,12 @@ fn t768_classify(word: u32) -> usize {
         // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
         // The valley's five system words split 3 MRS / 2 MSR (bit21 is
         // the direction: 1 = MRS read, 0 = MSR write). MRS: TPIDR_EL0 /
-        // TPIDRRO_EL0 read as constant 0 in U2 (constant-0 arms,
-        // u2-ir-lift ~669-671); SP_EL0 reads the persistent
-        // sysregs.sp_el0 (the same storage the WASM host sysreg_load
-        // reads). MSR: writes to TPIDR_EL0 / TPIDRRO_EL0 are no-ops in
-        // U2 (vec![]); SP_EL0 is persistent (WriteSys). Any other sysreg
+        // TPIDRRO_EL0 read the persistent sysregs (T781b; graduated
+        // from U2 constant 0, as TPIDR_EL1 was in GB-sysreg2); SP_EL0
+        // reads the persistent sysregs.sp_el0 (the same storage the WASM
+        // host sysreg_load reads). MSR: writes to TPIDR_EL0 / TPIDRRO_EL0
+        // store to the persistent sysregs (T781b); SP_EL0 is persistent
+        // (WriteSys). Any other sysreg
         // returns None so the WASM path handles it (unknown ones trap
         // honestly as R_SYSTEM there).
         if (word >> 22) & 0x3FF == 0x354 {
@@ -4751,8 +4760,8 @@ fn t768_classify(word: u32) -> usize {
             if ((word >> 21) & 1) == 1 {
                 // MRS (read).
                 let val = match (op0, op1, crn, crm, op2) {
-                    (3, 3, 13, 0, 2) => 0, // TPIDR_EL0: U2 constant 0.
-                    (3, 3, 13, 0, 3) => 0, // TPIDRRO_EL0: U2 constant 0.
+                    (3, 3, 13, 0, 2) => self.machine.cpu[0].sysregs.tpidr_el0, // TPIDR_EL0: T781b persistent.
+                    (3, 3, 13, 0, 3) => self.machine.cpu[0].sysregs.tpidrro_el0, // TPIDRRO_EL0: T781b persistent.
                     (3, 0, 4, 1, 0) => self.machine.cpu[0].sysregs.sp_el0, // SP_EL0.
                     _ => return None,
                 };
@@ -4762,7 +4771,20 @@ fn t768_classify(word: u32) -> usize {
             } else {
                 // MSR (write).
                 match (op0, op1, crn, crm, op2) {
-                    (3, 3, 13, 0, 2) | (3, 3, 13, 0, 3) => {} // TPIDR_EL0/RO: U2 no-op.
+                    (3, 3, 13, 0, 2) => {
+                        self.machine.cpu[0].sysregs.tpidr_el0 = if rt == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt]
+                        };
+                    }
+                    (3, 3, 13, 0, 3) => {
+                        self.machine.cpu[0].sysregs.tpidrro_el0 = if rt == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt]
+                        };
+                    }
                     (3, 0, 4, 1, 0) => {
                         self.machine.cpu[0].sysregs.sp_el0 = if rt == 31 {
                             0
@@ -4908,8 +4930,17 @@ fn t768_classify(word: u32) -> usize {
         let source_mode = match saved_pstate & 0x1F {
             0x05 => 0x05, // EL1h
             0x04 => 0x04, // EL1t
-            0x00 if (cpu.pc >> 63) == 1 || (cpu.pc >= 0x4000_0000 && cpu.pc < 0x8000_0000) => {
+            0x00 if (cpu.pc >> 63) == 1
+                || (cpu.sysregs.sctlr_el1 & 1 == 0
+                    && cpu.pc >= 0x4000_0000
+                    && cpu.pc < 0x8000_0000) =>
+            {
                 // Kernel space with uninitialized mode bits -> EL1h
+                // (MMU off, as in the other four entries; with the MMU on
+                // a mode-0x00 RAM-range PC is genuine EL0t). T781b: the
+                // IRQ heuristic previously lacked the sctlr clause, so an
+                // IRQ from genuine EL0 vectored to EL1h and ERETed back
+                // to the wrong mode.
                 0x05
             }
             0x00 => 0x00, // EL0t (AArch64)
@@ -4935,9 +4966,27 @@ fn t768_classify(word: u32) -> usize {
         cpu.sysregs.daif |= 0x3C0;
         cpu.pstate = (saved_pstate & !(0x0000_03C0 | 0x1F)) | 0x0000_03C0 | 0x05;
         cpu.pc = vector_pc;
+        // T781b: bank SP_EL0 on an EL0t -> EL1h crossing.
+        Self::swap_sp_on_el_transition(cpu, source_mode, 0x05);
 
         self.irq_entry_count = self.irq_entry_count.saturating_add(1);
         Ok(())
+    }
+
+    /// T781b: bank SP_EL0 across an EL1h <-> EL0t transition.
+    /// `cpu.sp` is the live SP; `sysregs.sp_el0` is the other bank, so a
+    /// plain swap is correct: at ERET to EL0t, `cpu.sp` holds the kernel
+    /// stack and `sp_el0` the user SP the kernel wrote via MSR SP_EL0;
+    /// at entry to EL1h the swap restores the kernel stack and preserves
+    /// the (possibly modified) user SP. EL1t (0x04) shares the EL0 bank
+    /// architecturally but is unmodeled here (MSR SPSel is a no-op) —
+    /// no swap for EL1t crossings (audit §3 caveat).
+    fn swap_sp_on_el_transition(cpu: &mut CpuState, source_mode: u64, target_mode: u64) {
+        let crosses = (source_mode == 0x05 && target_mode == 0x00)
+            || (source_mode == 0x00 && target_mode == 0x05);
+        if crosses {
+            core::mem::swap(&mut cpu.sp, &mut cpu.sysregs.sp_el0);
+        }
     }
 
     /// Compute architectural ESR_EL1 value for synchronous Data Abort.
@@ -5003,6 +5052,8 @@ fn t768_classify(word: u32) -> usize {
         cpu.sysregs.daif |= 0x3C0;
         cpu.pstate = (saved_pstate & !(0x0000_03C0 | 0x1F)) | 0x0000_03C0 | 0x05;
         cpu.pc = vector_pc;
+        // T781b: bank SP_EL0 on an EL0t -> EL1h crossing.
+        Self::swap_sp_on_el_transition(cpu, source_mode, 0x05);
 
         self.data_abort_count = self.data_abort_count.saturating_add(1);
         Ok(())
@@ -5072,6 +5123,8 @@ fn t768_classify(word: u32) -> usize {
         cpu.sysregs.daif |= 0x3C0;
         cpu.pstate = (saved_pstate & !(0x0000_03C0 | 0x1F)) | 0x0000_03C0 | 0x05;
         cpu.pc = vector_pc;
+        // T781b: bank SP_EL0 on an EL0t -> EL1h crossing.
+        Self::swap_sp_on_el_transition(cpu, source_mode, 0x05);
 
         self.prefetch_abort_count = self.prefetch_abort_count.saturating_add(1);
         Ok(())
@@ -5137,6 +5190,8 @@ fn t768_classify(word: u32) -> usize {
         cpu.sysregs.daif |= 0x3C0;
         cpu.pstate = (saved_pstate & !(0x0000_03C0 | 0x1F)) | 0x0000_03C0 | 0x05;
         cpu.pc = vector_pc;
+        // T781b: bank SP_EL0 on an EL0t -> EL1h crossing.
+        Self::swap_sp_on_el_transition(cpu, source_mode, 0x05);
 
         self.svc_count = self.svc_count.saturating_add(1);
         Ok(())
@@ -5202,6 +5257,8 @@ fn t768_classify(word: u32) -> usize {
         cpu.sysregs.daif |= 0x3C0;
         cpu.pstate = (saved_pstate & !(0x0000_03C0 | 0x1F)) | 0x0000_03C0 | 0x05;
         cpu.pc = vector_pc;
+        // T781b: bank SP_EL0 on an EL0t -> EL1h crossing.
+        Self::swap_sp_on_el_transition(cpu, source_mode, 0x05);
 
         self.brk_count = self.brk_count.saturating_add(1);
         println!(
@@ -5305,8 +5362,9 @@ fn t768_classify(word: u32) -> usize {
         };
 
         // The empty op list is T776's system-NOP class (HINTs, barriers,
-        // DC CVAC, MSR PAN/UAO/DIT/SSBS/TCO #imm, MSR TPIDR_EL0/RO
-        // writes — U2 lifts them to vec![]; the WASM path exits at pc+4).
+        // DC CVAC, MSR PAN/UAO/DIT/SSBS/TCO #imm — U2 lifts them to
+        // vec![]; the WASM path exits at pc+4. (MSR TPIDR_EL0/RO used
+        // to be in this list; T781b made them WriteSys, so they are not.)
         if ops.is_empty() {
             self.t776_interp_sys_nop += 1;
         }
@@ -8580,6 +8638,326 @@ mod tests {
             m.cpu[0].sp = sp;
         }
         o
+    }
+
+    // T781b: SP_EL0 banking + stateful TPIDR_EL0/TPIDRRO_EL0 (expert #30,
+    // EL0 audit findings-el0-audit.md §4, vectors V1-V8). The stale EL1
+    // stack value is the FAR from slim-run2.log (T781 closeout §9.3);
+    // the user stack is RAM-mapped (MMU off, identity) so the LDR can
+    // complete in the unit test. QEMU half of each vector is blocked by
+    // the QEMU freeze; the engine half runs here.
+    const T781B_KSP: u64 = 0xFFFF_FF80_0800_C000;
+    const T781B_USP: u64 = RAM_BASE + 0x8000;
+    const T781B_CODE: u64 = RAM_BASE + 0x1000;
+    const T781B_VEC: u64 = RAM_BASE + 0x10000;
+
+    /// Helper: write `words` at `addr` (RAM-mapped, MMU off).
+    fn t781b_write_words(o: &mut Orchestrator, addr: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            let s = ((addr + (i as u64) * 4) - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Helper: fresh EL1h orchestrator about to ERET to EL0t at `el0_pc`
+    /// with the T781 fault geometry (cpu.sp = stale kernel stack,
+    /// sysregs.sp_el0 = user stack). ERET word already at T781B_CODE.
+    fn t781b_eret_setup(el0_pc: u64, spsr: u64) -> Orchestrator {
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_KSP, 0xD69F_03E0);
+        {
+            let m = o.machine_mut();
+            m.cpu[0].sysregs.elr_el1 = el0_pc;
+            m.cpu[0].sysregs.spsr_el1 = spsr;
+            m.cpu[0].pstate = 0x3C5; // EL1h, DAIF masked
+            m.cpu[0].sysregs.sp_el0 = T781B_USP;
+            m.cpu[0].sysregs.vbar_el1 = T781B_VEC;
+            // argc = 1 at the top of the user stack.
+            let s = (T781B_USP - RAM_BASE) as usize;
+            m.ram[s..s + 8].copy_from_slice(&1u64.to_le_bytes());
+        }
+        o
+    }
+
+    /// Helper: step once, expecting Continue.
+    fn t781b_step(o: &mut Orchestrator) {
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Continue),
+            "expected Continue, got: {outcome:?}"
+        );
+    }
+
+    /// Helper: place an ERET at the current exception vector and step it,
+    /// returning to EL0t. ELR_EL1/SPSR_EL1 were set by the entry.
+    fn t781b_eret_back(o: &mut Orchestrator) {
+        let vec_pc = o.machine().cpu[0].pc;
+        t781b_write_words(o, vec_pc, &[0xD69F_03E0]);
+        t781b_step(o);
+    }
+
+    #[test]
+    fn t781b_v1_eret_sp_swap_ldr_stack() {
+        // V1: exact T781 fault — ERET to EL0, then glibc _start prologue.
+        let start = RAM_BASE + 0x2000;
+        let mut o = t781b_eret_setup(start, 0x3C0);
+        t781b_write_words(
+            &mut o,
+            start,
+            &[
+                0xD503_245F, // bti c
+                0xD280_001D, // mov x29, #0
+                0xD280_001E, // mov x30, #0
+                0xAA00_03E5, // mov x5, x0
+                0xF940_03E1, // ldr x1, [sp]  <- faulted at _start+0x10
+            ],
+        );
+        t781b_step(&mut o); // ERET
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, start);
+        assert_eq!(cpu.pstate & 0x1F, 0x00);
+        assert_eq!(cpu.sp, T781B_USP, "ERET to EL0t must load SP_EL0");
+        assert_eq!(
+            cpu.sysregs.sp_el0, T781B_KSP,
+            "ERET to EL0t must bank the EL1 SP"
+        );
+        for _ in 0..4 {
+            t781b_step(&mut o); // bti, mov x29, mov x30, mov x5
+        }
+        t781b_step(&mut o); // ldr x1, [sp]
+        assert_eq!(
+            o.machine().cpu[0].regs[1],
+            1,
+            "x1 must be argc from the user stack"
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v2_svc_round_trip_preserves_sp() {
+        // V2: SVC round trip preserves both SP banks.
+        let start = RAM_BASE + 0x2000;
+        let mut o = t781b_eret_setup(start, 0x3C0);
+        t781b_write_words(&mut o, start, &[0xD400_0001]); // svc #0
+        t781b_step(&mut o); // ERET to EL0
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP);
+        // Direct entry call (not a step): the MMU-off identity rig trips
+        // the entry heuristic (MMU-off + RAM-range PC reads as EL1h), and
+        // stepping the SVC with sctlr=1 would fault the fetch with no
+        // page tables. The SVC dispatch itself (U2 lift -> R_SVC_UNIMPL
+        // -> take_svc) is proven by the live boot (golden /init runs
+        // svc #0/#101); this vector tests the entry's SP banking.
+        // sctlr=1 defeats the heuristic for the call only.
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 1;
+        o.take_svc_exception(start, 0)
+            .expect("SVC delivery must not halt");
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 0;
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, T781B_VEC + 0x400);
+        assert_eq!(cpu.pstate & 0x1F, 0x05);
+        assert_eq!(cpu.sp, T781B_KSP, "SVC entry must restore the EL1 SP");
+        assert_eq!(
+            cpu.sysregs.sp_el0, T781B_USP,
+            "SVC entry must bank the EL0 SP"
+        );
+        assert_eq!(cpu.sysregs.elr_el1, start + 4);
+        assert_eq!(cpu.sysregs.esr_el1 >> 26, 0x15); // EC SVC (AArch64)
+        t781b_eret_back(&mut o);
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, start + 4);
+        assert_eq!(cpu.pstate & 0x1F, 0x00);
+        assert_eq!(cpu.sp, T781B_USP, "ERET back must restore the EL0 SP");
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v3_irq_round_trip_preserves_sp() {
+        // V3: IRQ round trip preserves both SP banks (timer PPI 27).
+        let start = RAM_BASE + 0x2000;
+        let mut o = t781b_eret_setup(start, 0x340); // I unmasked
+        {
+            o.gic.gicd_ctlr = 1;
+            o.gic.gicc_ctlr = 1;
+            o.gic.gicc_pmr = 0xFF;
+            o.gic.gicd_isenabler0 = 1 << 27;
+            o.gic.gicd_ppi27_priority = 0;
+        }
+        t781b_write_words(&mut o, start, &[0xD503_201F]); // nop
+        t781b_step(&mut o); // ERET to EL0
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP);
+        // Direct entry call (see V2 note for the sctlr toggle). The
+        // pending bit is set HERE, not in setup: tick_clock replaces
+        // machine.irq each step, wiping a bit set before the ERET.
+        o.machine_mut().irq.pending = 1 << 27;
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 1;
+        o.try_take_irq_exception()
+            .expect("IRQ delivery must not halt");
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 0;
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, T781B_VEC + 0x480);
+        assert_eq!(cpu.pstate & 0x1F, 0x05);
+        assert_eq!(cpu.sp, T781B_KSP, "IRQ entry must restore the EL1 SP");
+        assert_eq!(cpu.sysregs.sp_el0, T781B_USP);
+        assert_eq!(cpu.sysregs.elr_el1, start);
+        t781b_eret_back(&mut o);
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, start);
+        assert_eq!(cpu.sp, T781B_USP);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v4_data_abort_round_trip_preserves_sp() {
+        // V4: data-abort round trip preserves both SP banks. The fault is
+        // the exact T781 class: translation fault, level 3, ESR 0x92000007.
+        let start = RAM_BASE + 0x2000;
+        let mut o = t781b_eret_setup(start, 0x3C0);
+        t781b_step(&mut o); // ERET to EL0
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP);
+        let fault_va: u64 = 0x0000_0000_5000_0000;
+        let df = DetailedFault {
+            va: fault_va,
+            is_permission: false,
+            level: 3,
+        };
+        // sctlr=1 defeats the MMU-off entry heuristic (see V2 note).
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 1;
+        o.take_data_abort_exception(start, fault_va, Access::Read, df)
+            .expect("data abort delivery must not halt");
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 0;
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, T781B_VEC + 0x400);
+        assert_eq!(cpu.pstate & 0x1F, 0x05);
+        assert_eq!(
+            cpu.sp, T781B_KSP,
+            "data-abort entry must restore the EL1 SP"
+        );
+        assert_eq!(cpu.sysregs.sp_el0, T781B_USP);
+        assert_eq!(cpu.sysregs.esr_el1, 0x9200_0007);
+        assert_eq!(cpu.sysregs.far_el1, fault_va);
+        assert_eq!(cpu.sysregs.elr_el1, start);
+        t781b_eret_back(&mut o);
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, start);
+        assert_eq!(cpu.sp, T781B_USP);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v5_tpidr_el0_round_trip() {
+        // V5: MSR/MRS TPIDR_EL0 round trip (was constant 0 / no-op).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xD51B_D048);
+        o.machine_mut().cpu[0].regs[8] = 0x0000_7F00_0010_00;
+        t781b_step(&mut o); // MSR TPIDR_EL0, x8
+        assert_eq!(
+            o.machine().cpu[0].sysregs.tpidr_el0,
+            0x0000_7F00_0010_00
+        );
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0xD53B_D046]); // MRS x6, TPIDR_EL0
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0000_7F00_0010_00);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v6_tpidrro_el0_round_trip() {
+        // V6: MSR/MRS TPIDRRO_EL0 round trip (was constant 0 / no-op).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xD51B_D068);
+        o.machine_mut().cpu[0].regs[8] = 0x0000_7F00_0020_00;
+        t781b_step(&mut o); // MSR TPIDRRO_EL0, x8
+        assert_eq!(
+            o.machine().cpu[0].sysregs.tpidrro_el0,
+            0x0000_7F00_0020_00
+        );
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0xD53B_D066]); // MRS x6, TPIDRRO_EL0
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0000_7F00_0020_00);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v7_tls_desc_sequence() {
+        // V7: linker64 __dl_tlsdesc_resolver_dynamic sequence
+        // (stp; mrs x19, tpidr_el0; ldr x20, [x19]).
+        let tls_block = RAM_BASE + 0x9000;
+        let tls_target = RAM_BASE + 0xA000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xD51B_D048);
+        {
+            let m = o.machine_mut();
+            m.cpu[0].regs[8] = tls_block;
+            m.cpu[0].regs[19] = 0xAAAA_AAAA_AAAA_AAAA;
+            m.cpu[0].regs[20] = 0xBBBB_BBBB_BBBB_BBBB;
+            let s = (tls_block - RAM_BASE) as usize;
+            m.ram[s..s + 8].copy_from_slice(&tls_target.to_le_bytes());
+            let s2 = (tls_target - RAM_BASE) as usize;
+            m.ram[s2..s2 + 8].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+        }
+        t781b_step(&mut o); // MSR TPIDR_EL0, x8
+        assert_eq!(o.machine().cpu[0].sysregs.tpidr_el0, tls_block);
+        t781b_write_words(
+            &mut o,
+            T781B_CODE + 4,
+            &[
+                0xA9BE_53F3, // stp x19, x20, [sp, #-32]!
+                0xD53B_D053, // mrs x19, tpidr_el0
+                0xF940_0274, // ldr x20, [x19]
+            ],
+        );
+        t781b_step(&mut o); // stp
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP - 32);
+        t781b_step(&mut o); // mrs x19, tpidr_el0
+        assert_eq!(o.machine().cpu[0].regs[19], tls_block);
+        t781b_step(&mut o); // ldr x20, [x19]
+        assert_eq!(o.machine().cpu[0].regs[20], tls_target);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t781b_v8_msr_sp_el0_eret_sub_svc() {
+        // V8: full cycle — MSR SP_EL0, ERET, user SP moves, SVC, ERET back.
+        let start = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_KSP, 0xD518_4107);
+        {
+            let m = o.machine_mut();
+            m.cpu[0].pstate = 0x3C5; // EL1h
+            m.cpu[0].regs[7] = T781B_USP;
+            m.cpu[0].sysregs.elr_el1 = start;
+            m.cpu[0].sysregs.spsr_el1 = 0x3C0; // EL0t
+            m.cpu[0].sysregs.vbar_el1 = T781B_VEC;
+        }
+        t781b_step(&mut o); // MSR SP_EL0, x7
+        assert_eq!(o.machine().cpu[0].sysregs.sp_el0, T781B_USP);
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0xD69F_03E0]); // ERET
+        t781b_step(&mut o); // ERET to EL0
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP);
+        t781b_write_words(
+            &mut o,
+            start,
+            &[
+                0xD100_C3FF, // sub sp, sp, #0x30
+                0xD400_0001, // svc #0
+            ],
+        );
+        t781b_step(&mut o); // sub sp
+        assert_eq!(o.machine().cpu[0].sp, T781B_USP - 0x30);
+        // Direct entry call (see V2 note): svc #0 at start + 4.
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 1;
+        o.take_svc_exception(start + 4, 0)
+            .expect("SVC delivery must not halt");
+        o.machine_mut().cpu[0].sysregs.sctlr_el1 = 0;
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, T781B_VEC + 0x400);
+        assert_eq!(cpu.sp, T781B_KSP, "SVC entry must restore the EL1 SP");
+        assert_eq!(
+            cpu.sysregs.sp_el0,
+            T781B_USP - 0x30,
+            "modified user SP must be banked"
+        );
+        t781b_eret_back(&mut o);
+        let cpu = &o.machine().cpu[0];
+        assert_eq!(cpu.pc, start + 8);
+        assert_eq!(cpu.sp, T781B_USP - 0x30);
+        assert_eq!(o.halted(), None);
     }
 
     #[test]

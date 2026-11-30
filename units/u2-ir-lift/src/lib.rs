@@ -281,6 +281,11 @@ fn lift_system(word: u32) -> Vec<IrOp> {
             (3, 3, 4, 2, 1) => SysReg::Daif,
             // TPIDR_EL1: thread ID register
             (3, 0, 13, 0, 4) => SysReg::TpidrEl1,
+            // TPIDR_EL0 (T781b): thread ID register, EL0 — graduated
+            // from constant 0; TLS init reads it (linker64 mrs/ldr).
+            (3, 3, 13, 0, 2) => SysReg::TpidrEl0,
+            // TPIDRRO_EL0 (T781b): thread read-only register, EL0.
+            (3, 3, 13, 0, 3) => SysReg::TpidrroEl0,
             // SP_EL0 (GB-26): the kernel keeps the current task's
             // thread_info base here (read in preempt_disable/enable via
             // `mrs xN, sp_el0`; measured halt at step 1249003,
@@ -665,10 +670,8 @@ fn lift_system(word: u32) -> Vec<IrOp> {
                         // (fam/devices) CNTVCT_EL0/CNTPCT_EL0 now persistent
                         // (ReadSys), not constant 0 -- kernel delay loops
                         // spin forever on a frozen counter.
-                        // TPIDRRO_EL0: Thread read-only register (22 static hits)
-                        (3, 3, 13, 0, 3) => 0,
-                        // TPIDR_EL0: Thread ID register EL0 (21 static hits)
-                        (3, 3, 13, 0, 2) => 0,
+                        // T781b: TPIDR_EL0 / TPIDRRO_EL0 graduated to
+                        // persistent (ReadSys); constant-0 arms removed.
                         // Performance monitors
                         // PMCR_EL0 (P3: PMUSERENR_EL0 graduated to persistent
                         // above, so it no longer belongs in this list).
@@ -700,6 +703,10 @@ fn lift_system(word: u32) -> Vec<IrOp> {
             (3, 3, 4, 2, 1) => SysReg::Daif,
             // TPIDR_EL1
             (3, 0, 13, 0, 4) => SysReg::TpidrEl1,
+            // TPIDR_EL0 (T781b): thread ID register, EL0.
+            (3, 3, 13, 0, 2) => SysReg::TpidrEl0,
+            // TPIDRRO_EL0 (T781b): thread read-only register, EL0.
+            (3, 3, 13, 0, 3) => SysReg::TpidrroEl0,
             // SCTLR_EL1, SCTLR_EL2
             (3, 0, 1, 0, 0) => SysReg::SctlrEl1,
             (3, 4, 1, 0, 0) => SysReg::SctlrEl2,
@@ -906,10 +913,8 @@ fn lift_system(word: u32) -> Vec<IrOp> {
                         // SPSel: accepted no-op (GB-3). DAIFSet/DAIFClr are real
                         // read-modify-write ops now (GB-11); see the arms above.
                         (0, 0, 4, 1, 5) => vec![],
-                        // TPIDRRO_EL0 (29 static hits)
-                        (3, 3, 13, 0, 3) => vec![],
-                        // TPIDR_EL0 (19 static hits)
-                        (3, 3, 13, 0, 2) => vec![],
+                        // T781b: TPIDR_EL0 / TPIDRRO_EL0 graduated to
+                        // persistent (WriteSys); no-op arms removed.
                         // CSSELR_EL1: Cache Size Selection
                         (3, 2, 0, 0, 0) => vec![],
                         // Performance monitors (PMCR_EL0, PMINTENSET_EL1, PMINTENCLR_EL1)
@@ -4459,6 +4464,9 @@ mod tests {
         let mrs_cases = [
             ((3, 3, 4, 2, 1), SysReg::Daif),
             ((3, 0, 13, 0, 4), SysReg::TpidrEl1),
+            // T781b: TPIDR_EL0 / TPIDRRO_EL0 are persistent now.
+            ((3, 3, 13, 0, 2), SysReg::TpidrEl0),
+            ((3, 3, 13, 0, 3), SysReg::TpidrroEl0),
             ((3, 0, 1, 0, 0), SysReg::SctlrEl1),
             ((3, 4, 1, 0, 0), SysReg::SctlrEl2),
             ((3, 4, 14, 1, 0), SysReg::CnthctlEl2),
@@ -4507,6 +4515,9 @@ mod tests {
         let msr_cases = [
             ((3, 3, 4, 2, 1), SysReg::Daif),
             ((3, 0, 13, 0, 4), SysReg::TpidrEl1),
+            // T781b: TPIDR_EL0 / TPIDRRO_EL0 are persistent now.
+            ((3, 3, 13, 0, 2), SysReg::TpidrEl0),
+            ((3, 3, 13, 0, 3), SysReg::TpidrroEl0),
             ((3, 0, 1, 0, 0), SysReg::SctlrEl1),
             ((3, 4, 1, 0, 0), SysReg::SctlrEl2),
             ((3, 4, 1, 1, 0), SysReg::HcrEl2),

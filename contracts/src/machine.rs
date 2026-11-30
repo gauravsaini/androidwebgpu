@@ -35,6 +35,10 @@ pub struct SysRegs {
     pub cntvoff_el2: u64,
     pub vbar_el1: u64,
     pub sp_el0: u64,
+    /// Track T781b: TPIDR_EL0 / TPIDRRO_EL0 thread registers (EL0).
+    /// Stored u64, default 0. The old constant-0 MRS faulted TLS.
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
     pub cpacr_el1: u64,
     pub mdscr_el1: u64,
     pub mair_el1: u64,
@@ -150,6 +154,8 @@ impl Default for SysRegs {
             cntvoff_el2: 0,
             vbar_el1: 0,
             sp_el0: 0,
+            tpidr_el0: 0,
+            tpidrro_el0: 0,
             // Reset value is architecturally UNKNOWN; the kernel always
             // writes CPACR_EL1 before reading it, so 0 is a safe default.
             cpacr_el1: 0,
@@ -258,6 +264,8 @@ impl SysRegs {
             SysReg::CntvoffEl2 => self.cntvoff_el2,
             SysReg::VbarEl1 => self.vbar_el1,
             SysReg::SpEl0 => self.sp_el0,
+            SysReg::TpidrEl0 => self.tpidr_el0,
+            SysReg::TpidrroEl0 => self.tpidrro_el0,
             SysReg::CpacrEl1 => self.cpacr_el1,
             SysReg::MdscrEl1 => self.mdscr_el1,
             SysReg::MairEl1 => self.mair_el1,
@@ -428,6 +436,8 @@ impl SysRegs {
             SysReg::CntvoffEl2 => self.cntvoff_el2 = val,
             SysReg::VbarEl1 => self.vbar_el1 = val,
             SysReg::SpEl0 => self.sp_el0 = val,
+            SysReg::TpidrEl0 => self.tpidr_el0 = val,
+            SysReg::TpidrroEl0 => self.tpidrro_el0 = val,
             SysReg::CpacrEl1 => self.cpacr_el1 = val,
             SysReg::MdscrEl1 => self.mdscr_el1 = val,
             SysReg::MairEl1 => self.mair_el1 = val,
@@ -728,6 +738,8 @@ impl SysRegs {
             137 => Some(SysReg::ElrEl1),
             138 => Some(SysReg::EsrEl1),
             139 => Some(SysReg::FarEl1),
+            140 => Some(SysReg::TpidrEl0),
+            141 => Some(SysReg::TpidrroEl0),
 
             _ => None,
         }
@@ -773,7 +785,11 @@ pub const MAX_GUEST_RAM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub struct Snapshot(pub Vec<u8>);
 
 /// Current snapshot format version. Bump on any format change.
-pub const SNAPSHOT_VERSION: u32 = 15;
+pub const SNAPSHOT_VERSION: u32 = 16;
+/// Track T781b: previous snapshot version (15). Blobs at this version
+/// predate TPIDR_EL0/TPIDRRO_EL0; restore() accepts them and defaults
+/// both fields to 0 (T773 golden snapshot 67ae0c1f).
+pub const SNAPSHOT_VERSION_PREV: u32 = 15;
 /// Track T586 / A551 (2026-10-16): v14 adds EL1 exception registers (spsr_el1, elr_el1, esr_el1, far_el1).
 /// Track T631 (2026-10-28): v15 appends the Q-register file (32 x 2 x u64LE)
 /// at the end of each CpuState record; old blobs fail cleanly as
