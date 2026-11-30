@@ -9627,7 +9627,7 @@ mod tests {
         t781b_step(&mut o); // cmeq v1.16b, v0.16b, #0
         assert_eq!(
             o.machine().cpu[0].qregs[1],
-            [0xFF00_FFFF_00FF_00FF, 0x00FF_FFFF_00FF_FF00]
+            [0xFF00_FFFF_00FF_00FF, 0x00FF_FF00_FFFF_FF00]
         );
         o.machine_mut().cpu[0].qregs[1] =
             [0x5046_3C32_281E_140A, 0xA096_8C82_786E_645A];
@@ -9645,7 +9645,7 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(
             o.machine().cpu[0].qregs[3],
-            [0xFFFF_00FF_FF00_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+            [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
         );
         assert_eq!(o.halted(), None);
     }
@@ -9705,6 +9705,9 @@ mod tests {
             o.machine().cpu[0].qregs[23],
             [0x0E0C_0A08_0604_0200, 0x1E1C_1A18_1614_1210]
         );
+        // UZP1 overwrote v23 (Rd == Rm); reload the original for UZP2.
+        o.machine_mut().cpu[0].qregs[23] =
+            [0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918];
         t781b_write_words(&mut o, T781B_CODE + 4, &[0x4E17_58D7]); // uzp2 v23.16b, v6.16b, v23.16b
         t781b_step(&mut o);
         assert_eq!(
@@ -9725,7 +9728,7 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(
             o.machine().cpu[0].qregs[28],
-            [0xBBAB_BAA9_B8A9_B8A8, 0xBFAF_BEBD_BCBA_BABA]
+            [0xBBAB_BAAA_B9A9_B8A8, 0xBFAF_BEAE_BDAD_BCAC]
         );
         // Q=0 forms (ARM-correct 8-byte values).
         o.machine_mut().cpu[0].qregs[6] =

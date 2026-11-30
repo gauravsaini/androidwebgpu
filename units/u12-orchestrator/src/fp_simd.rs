@@ -355,7 +355,7 @@ impl Orchestrator {
         let rd = (word & 0x1F) as usize;
         // Q=1 .8h, lsl #8 (cmode 0xA, top 0x4F). Assembler-verified:
         // `movi v0.8h, #0x4, lsl #8` == 0x4f00a480.
-        if (word & 0xFF00_0C00) == 0x4F00_0400 && cmode == 0xA {
+        if (word & 0xFF00_0C00) == 0x4F00_0400 && cmode == 0xA && (word >> 19) & 0xF == 0 {
             let h = (imm8 as u128) << 8;
             let mut v: u128 = 0;
             for _ in 0..8 {
@@ -367,7 +367,7 @@ impl Orchestrator {
         }
         // Q=1 .2d, any immediate (top 0x6F, cmode 0xE). The §24 arm
         // claims only imm==0; nonzero immediates bit-expand (§7: 25).
-        if (word & 0xFF00_FC00) == 0x6F00_E400 {
+        if (word & 0xFF00_FC00) == 0x6F00_E400 && (word >> 19) & 0xF == 0 {
             let e = movi_expand_64(imm8) as u128;
             self.set_q128(rd, e | (e << 64));
             self.advance_pc(pc);
@@ -375,8 +375,10 @@ impl Orchestrator {
         }
         // Q=0 D-form (top 0x0F): .8b/.4h/.2s, low 64 bits only, upper
         // zeroed. cmode 0xE=.8b, 0x8=.4h, 0xA=.4h lsl#8, 0x0/2/4/6=.2s
-        // lsl #0/8/16/24, 0xC/D=.2s MSL #8/#16.
-        if (word & 0xFF00_0C00) == 0x0F00_0400 {
+        // lsl #0/8/16/24, 0xC/D=.2s MSL #8/#16. bits[22:19]==0 is the
+        // MOVI/shift-imm discriminator (shift-imm has immh != 0 there;
+        // without it this arm claims SHRN, e.g. 0x0F0C8422 as MOVI .4h).
+        if (word & 0xFF00_0C00) == 0x0F00_0400 && (word >> 19) & 0xF == 0 {
             let v64: u64 = match cmode {
                 0xE => {
                     let b = imm8 as u64;
@@ -423,7 +425,7 @@ impl Orchestrator {
         }
         // movi d, #imm64 (top 0x2F, cmode 0xE). Top 0x2F with any other
         // cmode is MVNI, never claimed here.
-        if (word & 0xFF00_FC00) == 0x2F00_E400 {
+        if (word & 0xFF00_FC00) == 0x2F00_E400 && (word >> 19) & 0xF == 0 {
             self.set_q64(rd, movi_expand_64(imm8));
             self.advance_pc(pc);
             return Some(Ok(()));
