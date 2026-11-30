@@ -68,7 +68,7 @@ use std::collections::VecDeque;
 use pathn_contracts::adapters::{BlobStore, InputSource};
 use pathn_contracts::cpu::{
     Access, BlockExit, DecodeResult, InsnKind, Instruction, IrBlock, IrOp, IrqState, MemFault,
-    MmuState,
+    MmuState, SysReg,
 };
 use pathn_contracts::device::{DevEvent, DevOut, GpuCmd, GpuDevState, TransportState};
 use pathn_contracts::execution::{BlockExecutor, HostOps};
@@ -706,6 +706,13 @@ pub struct Orchestrator {
     pub t768_miss_buckets: [u64; 16],
     /// T768 profiling: every fall-through word (for top-20 mix analysis).
     pub t768_miss_words: Vec<u32>,
+    /// T776: direct IrOp miss-interpreter counts per decoded class
+    /// (long-multiply, MRS TPIDR_EL1, MSR DAIF, system-NOP) + total.
+    pub t776_interp_long_mul: u64,
+    pub t776_interp_mrs_tpidr: u64,
+    pub t776_interp_msr_daif: u64,
+    pub t776_interp_sys_nop: u64,
+    pub t776_interp_total: u64,
     /// T774 software TLB (see SoftTlb). Interior mutability: the
     /// fetch path translates through &self.
     tlb: std::cell::RefCell<SoftTlb>,
@@ -795,6 +802,11 @@ impl Orchestrator {
             t768_miss: 0,
             t768_miss_buckets: [0; 16],
             t768_miss_words: Vec::new(),
+            t776_interp_long_mul: 0,
+            t776_interp_mrs_tpidr: 0,
+            t776_interp_msr_daif: 0,
+            t776_interp_sys_nop: 0,
+            t776_interp_total: 0,
             tlb: std::cell::RefCell::new(SoftTlb::default()),
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -4957,6 +4969,178 @@ fn t768_classify(word: u32) -> usize {
 
     /// One vCPU step: fetch → U1 decode → U2 lift → U3 compile → wasmtime.
     /// Never panics: every failure becomes a typed [`HaltReason`].
+    /// T776: direct IrOp miss interpreter for the 4 decoded miss classes
+    /// (fresh T776 profile on the 50M-52M window, top-20 counts: long-multiply
+    /// 12,588, MRS TPIDR_EL1 6,005, MSR DAIF 3,070, system-NOP 10,861).
+    ///
+    /// Executes the lifted IrOps natively instead of compiling them to WASM
+    /// and running them through wasmi; returns true when handled (the caller
+    /// advances steps/clock and returns Continue). Returns false for anything
+    /// outside the 4 classes so the WASM path handles it exactly as before.
+    /// Semantics mirror the U3 lowering exactly (u3-wasm-jit emit_umaddl /
+    /// emit_umsubl / emit_umull_no_store / emit_smulh_long_no_store /
+    /// emit_umulh / emit_smulh, ReadSys/WriteSys host calls, DaifRmw
+    /// load-or/and-store), through the same SysRegs::load/store API the WASM
+    /// host calls use — so the interpreter cannot drift from the WASM path
+    /// on these ops. XZR (31) reads as 0 and writes are dropped, matching
+    /// U3 reg_get/reg_set. None of the 4 classes touches RAM, the console,
+    /// or WFI, so no fault/host-call handling is needed here.
+    fn interpret_miss_ops(&mut self, pc: u64, ops: &[IrOp]) -> bool {
+        // Register read with XZR-as-0 (U3 reg_get).
+        fn r(regs: &[u64; 31], i: u8) -> u64 {
+            if i == 31 {
+                0
+            } else {
+                regs[i as usize]
+            }
+        }
+        match ops {
+            [] => {
+                // System NOPs: HINTs, barriers, DC CVAC, MSR PAN/UAO/DIT/
+                // SSBS/TCO #imm, MSR TPIDR_EL0/RO writes — U2 lifts them to
+                // the empty op list, and the WASM path exits at pc+4.
+                self.t776_interp_sys_nop += 1;
+                self.t776_interp_total += 1;
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Umaddl { dst, n, m, a }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let prod =
+                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
+                let val = r(regs, *a).wrapping_add(prod);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Umsubl { dst, n, m, a }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let prod =
+                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
+                let val = r(regs, *a).wrapping_sub(prod);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Smaddl { dst, n, m, a }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let prod = ((r(regs, *n) as u32 as i32) as i64)
+                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
+                let val = r(regs, *a).wrapping_add(prod);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Smsubl { dst, n, m, a }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let prod = ((r(regs, *n) as u32 as i32) as i64)
+                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
+                let val = r(regs, *a).wrapping_sub(prod);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Umull { dst, n, m }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let val =
+                    (r(regs, *n) as u32 as u64).wrapping_mul(r(regs, *m) as u32 as u64);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Smull { dst, n, m }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let val = ((r(regs, *n) as u32 as i32) as i64)
+                    .wrapping_mul((r(regs, *m) as u32 as i32) as i64) as u64;
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Umulh { dst, n, m }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let val = ((r(regs, *n) as u128).wrapping_mul(r(regs, *m) as u128) >> 64) as u64;
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::Smulh { dst, n, m }] => {
+                self.t776_interp_long_mul += 1;
+                self.t776_interp_total += 1;
+                let regs = &self.machine.cpu[0].regs;
+                let val = (((r(regs, *n) as i64 as i128)
+                    .wrapping_mul(r(regs, *m) as i64 as i128))
+                    >> 64) as u64;
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::ReadSys {
+                dst,
+                reg: SysReg::TpidrEl1,
+            }] => {
+                self.t776_interp_mrs_tpidr += 1;
+                self.t776_interp_total += 1;
+                let val = self.machine.cpu[0].sysregs.load(SysReg::TpidrEl1);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::WriteSys {
+                src,
+                reg: SysReg::Daif,
+            }] => {
+                self.t776_interp_msr_daif += 1;
+                self.t776_interp_total += 1;
+                let val = r(&self.machine.cpu[0].regs, *src);
+                self.machine.cpu[0].sysregs.store(SysReg::Daif, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::ReadSys {
+                dst,
+                reg: SysReg::Daif,
+            }] => {
+                self.t776_interp_msr_daif += 1;
+                self.t776_interp_total += 1;
+                let val = self.machine.cpu[0].sysregs.load(SysReg::Daif);
+                self.write_interp_reg(*dst, val);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            [IrOp::DaifRmw { set, clr }] => {
+                self.t776_interp_msr_daif += 1;
+                self.t776_interp_total += 1;
+                let sys = &mut self.machine.cpu[0].sysregs;
+                let old = sys.load(SysReg::Daif);
+                sys.store(SysReg::Daif, (old | *set) & !*clr);
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Interpreter register write with XZR-drop (U3 reg_set).
+    fn write_interp_reg(&mut self, dst: u8, val: u64) {
+        if dst != 31 {
+            self.machine.cpu[0].regs[dst as usize] = val;
+        }
+    }
+
     pub fn step_vcpu(&mut self) -> StepOutcome {
         if let Some(reason) = self.halted.clone() {
             return StepOutcome::Halted(reason);
@@ -5134,6 +5318,15 @@ fn t768_classify(word: u32) -> usize {
             let halt = HaltReason::Unsupported { addr: pc, reason };
             self.halted = Some(halt.clone());
             return StepOutcome::Halted(halt);
+        }
+
+        // T776: direct IrOp miss interpreter for the 4 decoded miss classes.
+        // Executes the lifted IrOps natively instead of compiling + running
+        // WASM; falls back to the WASM path (false) for anything else.
+        if self.interpret_miss_ops(pc, &ops) {
+            self.steps += 1;
+            self.tick_clock(TIMER_CYCLES_PER_STEP);
+            return StepOutcome::Continue;
         }
 
         // Block exits: a conditional branch declares both arms (U3 lowers

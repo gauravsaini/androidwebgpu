@@ -6,6 +6,7 @@
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 use u11_snapshot;
 use u12_orchestrator::{HaltReason, Orchestrator, StepOutcome, RAM_BASE};
 
@@ -138,8 +139,19 @@ fn print_help() {
     println!("                        Full-format (T773) files carry the GIC distributor state;");
     println!("                        legacy u11-only files still load (IRQs will not flow).");
     println!("  --no-marker-break     Do not stop the run when the PID-1 marker is seen;");
+    println!("  --skip-ram-search     Skip the 4x1GiB post-run RAM scans (T776: step-timing proof);");
     println!("                        for verifying a resume from a marker snapshot.");
     println!("  --help, -h            Print this help text");
+}
+
+/// T776: step-only rate from the step-timing window (steps executed inside
+/// the window / window seconds). A zero window yields 0.0, never inf/NaN.
+fn step_rate(steps: u64, secs: f64) -> f64 {
+    if secs > 0.0 {
+        steps as f64 / secs
+    } else {
+        0.0
+    }
 }
 
 fn main() {
@@ -157,6 +169,7 @@ fn main() {
     let mut console_output: Option<String> = None;
     let mut survey = false;
     let mut no_marker_break = false;
+    let mut skip_ram_search = false;
     let mut save_snapshot: Option<String> = None;
     let mut save_at: Option<u64> = None;
     let mut save_every: Option<u64> = None;
@@ -259,6 +272,10 @@ fn main() {
             "--no-marker-break" => {
                 no_marker_break = true;
             }
+            // T776: skip the 4x1GiB post-run RAM scans entirely.
+            "--skip-ram-search" => {
+                skip_ram_search = true;
+            }
             "--save-snapshot" => {
                 i += 1;
                 if i < args.len() {
@@ -296,6 +313,9 @@ fn main() {
         i += 1;
     }
 
+    // T776: wall clock starts here (before snapshot/kernel load) so the
+    // [step-timing] line can separate load time from stepping time.
+    let wall_start = Instant::now();
     let mut orch = Orchestrator::new();
     orch.set_guest_quirks_enabled(guest_quirks_enabled);
     println!("[guest-quirks] enabled={}", orch.guest_quirks_enabled());
@@ -479,6 +499,10 @@ fn main() {
     let mut el1_steps = 0u64;
     let mut first_el0_step: Option<u64> = None;
     let mut last_el0_pc: Option<u64> = None;
+    // T776: step-timing window starts AFTER snapshot/kernel load completes
+    // and ends when the stepping loop exits, BEFORE any ram-search runs.
+    let step_base = orch.steps();
+    let step_start = Instant::now();
     for _ in 0..max_steps {
         let step = orch.steps();
         let is_el0 = (orch.machine().cpu[0].pstate & 0x1f) == 0;
@@ -691,6 +715,19 @@ fn main() {
         }
     }
 
+    let step_end = Instant::now();
+    {
+        let steps_done = orch.steps().saturating_sub(step_base);
+        let step_secs = step_end.duration_since(step_start).as_secs_f64();
+        let load_secs = step_start.duration_since(wall_start).as_secs_f64();
+        let wall_secs = step_end.duration_since(wall_start).as_secs_f64();
+        let s_rate = step_rate(steps_done, step_secs);
+        let w_rate = step_rate(steps_done, wall_secs);
+        println!(
+            "[step-timing] steps={steps_done} step_secs={step_secs:.3} step_rate={s_rate:.0} load_secs={load_secs:.3} wall_to_step_end_secs={wall_secs:.3} wall_rate={w_rate:.0} ram_search=pending"
+        );
+    }
+
     orch.flush_trace();
 
     let futex_verdict = if futex_exact_occurrences == 1
@@ -791,25 +828,33 @@ fn main() {
         ("PATHN_RAM_MARKER", b"PATHN_RAM_MARKER"),
         ("PATHN-TRACK-B", b"[PATHN-TRACK-B]"),
     ];
-    println!("[ram-search] Scanning 1 GiB guest RAM for panic/marker strings...");
-    for (name, needle) in needles {
-        let mut count = 0;
-        let mut idx = 0;
-        while let Some(pos) = ram[idx..].windows(needle.len()).position(|w| w == *needle) {
-            let pa = RAM_BASE + (idx + pos) as u64;
-            let is_rodata = (0x4008_0000..0x4168_0000).contains(&pa);
-            println!("  Found '{}' at PA {pa:#010x} (rodata={is_rodata})", name);
-            if !is_rodata {
-                count += 1;
+    // T776: --skip-ram-search omits the 4x1GiB scans; the [step-timing]
+    // window already ended before this point either way.
+    let ram_search_start = Instant::now();
+    if skip_ram_search {
+        println!("[ram-search] SKIPPED via --skip-ram-search (4x1GiB scans omitted)");
+    } else {
+        println!("[ram-search] Scanning 1 GiB guest RAM for panic/marker strings...");
+        for (name, needle) in needles {
+            let mut count = 0;
+            let mut idx = 0;
+            while let Some(pos) = ram[idx..].windows(needle.len()).position(|w| w == *needle) {
+                let pa = RAM_BASE + (idx + pos) as u64;
+                let is_rodata = (0x4008_0000..0x4168_0000).contains(&pa);
+                println!("  Found '{}' at PA {pa:#010x} (rodata={is_rodata})", name);
+                if !is_rodata {
+                    count += 1;
+                }
+                idx += pos + needle.len();
             }
-            idx += pos + needle.len();
-        }
-        if count == 0 {
-            println!("  [CLEAN] No dynamic occurrences of '{}'", name);
-        } else {
-            println!("  [FOUND] {} dynamic occurrences of '{}'", count, name);
+            if count == 0 {
+                println!("  [CLEAN] No dynamic occurrences of '{}'", name);
+            } else {
+                println!("  [FOUND] {} dynamic occurrences of '{}'", count, name);
+            }
         }
     }
+    println!("[ram-search] secs={:.3} skipped={}", ram_search_start.elapsed().as_secs_f64(), skip_ram_search);
 
     // EL Execution Histogram
     println!(
@@ -869,6 +914,15 @@ fn main() {
             "[profile] fast_hit={} miss={} buckets={:?} top_words={:?}",
             orch.t768_fast_hit, orch.t768_miss, orch.t768_miss_buckets, top
         );
+        // T776: direct IrOp miss-interpreter counts per decoded class.
+        println!(
+            "[interp] long_mul={} mrs_tpidr={} msr_daif={} sys_nop={} total={}",
+            orch.t776_interp_long_mul,
+            orch.t776_interp_mrs_tpidr,
+            orch.t776_interp_msr_daif,
+            orch.t776_interp_sys_nop,
+            orch.t776_interp_total
+        );
     }
 }
 
@@ -890,6 +944,18 @@ mod marker_tests {
         assert!(!is_full_snapshot(&legacy[8..]));
         assert!(!is_full_snapshot(&[]));
         assert!(!is_full_snapshot(&[0u8; 11]));
+    }
+
+    #[test]
+    fn step_rate_matches_measured_window() {
+        // T776: 2,000,000 steps / 3.957 s = 505,433.4 steps/s (the
+        // resume1-proof [step-timing] line printed 505,421 because its
+        // step_secs was rounded to 3 decimals: true secs ~3.9571).
+        let r = super::step_rate(2_000_000, 3.957);
+        assert!((r - 505_433.4).abs() < 1.0, "rate {r}");
+        assert_eq!(super::step_rate(2_000_000, 0.0), 0.0);
+        assert_eq!(super::step_rate(0, 0.0), 0.0);
+        assert_eq!(super::step_rate(100, 1.0), 100.0);
     }
 
     #[test]
