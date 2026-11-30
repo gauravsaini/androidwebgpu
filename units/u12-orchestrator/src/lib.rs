@@ -643,6 +643,18 @@ impl SoftTlb {
     }
 }
 
+/// T780: decode a TLBI VA operand to a VA page. Per the ARM ARM (TLBI
+/// VAE1/VAAE1/VALE1/VAALE1 field descriptions), bits[43:0] hold VA[55:12]
+/// -- the guest passes the VA page NUMBER (Linux __TLBI_VADDR /
+/// __flush_tlb_range: ubfx x8, x20, #12, #44, loop add x8, x8, #1),
+/// not a raw VA. Recover the full VA page by sign-extending bit 43
+/// (VA bit 55) and shifting back to a byte address. Bits[63:44] are
+/// RES0 for these forms and are ignored here: invalidation is by VA
+/// page across ASIDs (over-invalidation is safe).
+fn tlbi_va_operand_to_page(raw: u64) -> u64 {
+    ((((raw & 0xFFFFFFFFFFF) << 20) as i64 >> 20) as u64) << 12
+}
+
 /// T777: TLB lookup shared by the orchestrator and the WASM host
 /// (extracted from `Orchestrator::tlb_lookup` unchanged — same key:
 /// VA page + access + EL + TTBR0/TTBR1/TCR/SCTLR; MMU off never hits).
@@ -4658,7 +4670,15 @@ fn t768_classify(word: u32) -> usize {
                 if op2 == 0 || op2 == 2 || rt == 31 {
                     self.invalidate_tlb();
                 } else {
-                    let va_page = self.machine.cpu[0].regs[rt] & !0xFFF;
+                    // T780: Xt holds the VA page number, not a raw VA
+                    // (see tlbi_va_operand_to_page). The old
+                    // regs[rt] & !0xFFF yielded a bogus page (e.g.
+                    // 0xffffbefe000 for VA 0xffffffbefe63b000) matching
+                    // no cached entry, so every single-page TLBI was a
+                    // silent no-op (466/466 in the T780 trace) and stale
+                    // entries survived map_mem's vmemmap flushes.
+                    let va_page =
+                        tlbi_va_operand_to_page(self.machine.cpu[0].regs[rt]);
                     self.tlb_invalidate_va(va_page);
                 }
                 self.machine.cpu[0].pc = pc.wrapping_add(4);
@@ -10517,6 +10537,9 @@ mod tests {
     fn t774_tlbi_vae1_invalidates_one_page() {
         // Hotfix #19.3: TLBI VAE1 (0xD5088725, Xt=x5) invalidates only
         // the entry for the VA in x5; other pages keep hitting.
+        // T780: the operand is the VA page number (VA[55:12] in
+        // bits[43:0]), not the raw VA (a raw VA here would silently
+        // invalidate nothing under the corrected decode).
         let mut o = t774_tlb_orchestrator();
         let va1 = 0xFFFF_FF80_096A_B158u64;
         let va2 = va1 + 0x1000;
@@ -10532,7 +10555,67 @@ mod tests {
         // Place VAE1 (x5) at va1's PA and step it with x5 = va1.
         let off = (0x416A_B158u64 - RAM_BASE) as usize;
         o.machine_mut().ram[off..off + 4].copy_from_slice(&0xD508_8725u32.to_le_bytes());
-        o.machine_mut().cpu[0].regs[5] = va1;
+        o.machine_mut().cpu[0].regs[5] = (va1 >> 12) & 0xFFFFFFFFFFF;
+        o.machine_mut().cpu[0].pc = va1;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        // va1's entries are gone (miss), va2's entry survived (hit).
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (5, 1));
+    }
+
+    #[test]
+    fn t780_tlbi_va_operand_decode() {
+        // T780: exact guest pair from the T780 trace -- the vmemmap VA
+        // 0xFFFFFFBEFE63B000 whose stale entry caused the step
+        // 19,228,881 panic, and the operand the guest's map_mem flush
+        // passes (0xFFFFBEFE63B, built as mov #0xe63b / movk #0xfbef
+        // lsl #16 / movk #0xfff lsl #32). The old decode
+        // (operand & !0xFFF) gave 0xffffbefe000, matching no entry.
+        assert_eq!(
+            tlbi_va_operand_to_page(0xFFFFBEFE63B),
+            0xFFFFFFBEFE63B000
+        );
+        // Neighbouring page decodes to its own page (the old decode
+        // collapsed both to 0xffffbefe000).
+        assert_eq!(
+            tlbi_va_operand_to_page(0xFFFFBEFE63C),
+            0xFFFFFFBEFE63C000
+        );
+        // Userspace VA: no sign extension.
+        assert_eq!(tlbi_va_operand_to_page(0xFFFF00003), 0xFFFF00003000);
+    }
+
+    #[test]
+    fn t780_tlbi_vaae1is_linux_operand_invalidates_page() {
+        // T780: TLBI VAAE1IS (0xD5088368, Xt=x8) with the Linux-format
+        // operand must invalidate the entry for that VA page; other
+        // pages keep hitting. Under the old decode this test fails:
+        // the bogus page matches nothing, so va1 still hits (stats
+        // (5, 2) instead of (5, 1)).
+        let mut o = t774_tlb_orchestrator();
+        let va1 = 0xFFFF_FF80_096A_B158u64;
+        let va2 = va1 + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va1, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (2, 0));
+        // Place VAAE1IS (x8) at va1's PA and step it with x8 = the
+        // Linux-format page-number operand for va1.
+        let off = (0x416A_B158u64 - RAM_BASE) as usize;
+        o.machine_mut().ram[off..off + 4].copy_from_slice(&0xD508_8368u32.to_le_bytes());
+        o.machine_mut().cpu[0].regs[8] = (va1 >> 12) & 0xFFFFFFFFFFF;
         o.machine_mut().cpu[0].pc = va1;
         assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
         // va1's entries are gone (miss), va2's entry survived (hit).
