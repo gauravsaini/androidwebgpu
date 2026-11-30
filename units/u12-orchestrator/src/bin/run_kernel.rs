@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use u11_snapshot;
+use u12_orchestrator::virtio_blk::VirtioBlk;
 use u12_orchestrator::{HaltReason, Orchestrator, StepOutcome, RAM_BASE};
 
 const PID1_MARKER: &[u8] = b"[PATHN-TRACK-B] ARM64 STATIC /INIT LAUNCHED (PID 1)";
@@ -121,6 +122,7 @@ fn print_help() {
     println!("  --kernel <PATH>       Path to ARM64 kernel Image (default: /mnt/sdb1/aosp/Image)");
     println!("  --dtb <PATH>          Path to device tree blob (optional; x0 set to DTB address if given)");
     println!("  --initrd <PATH>       Path to initramfs CPIO (optional; loaded at 0x4800_0000 per Track B layout)");
+    println!("  --blk <SLOT:PATH[:ro]>  Attach a virtio-blk device (slot 8..=10, repeatable; e.g. --blk 8:/path/system.img:ro)");
     println!("  --max-steps <N>       Step budget cap (default: 2000000)");
     println!("  --trace <FILE>        Enable per-step execution tracing to file");
     println!("  --break-pc <HEX>      Capture registers before and after one instruction at PC");
@@ -174,6 +176,7 @@ fn main() {
     let mut save_at: Option<u64> = None;
     let mut save_every: Option<u64> = None;
     let mut load_snapshot: Option<String> = None;
+    let mut blk_specs: Vec<String> = Vec::new();
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -199,6 +202,12 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     initrd_path = Some(args[i].clone());
+                }
+            }
+            "--blk" => {
+                i += 1;
+                if i < args.len() {
+                    blk_specs.push(args[i].clone());
                 }
             }
             "--max-steps" => {
@@ -318,6 +327,34 @@ fn main() {
     let wall_start = Instant::now();
     let mut orch = Orchestrator::new();
     orch.set_guest_quirks_enabled(guest_quirks_enabled);
+    // T781: attach virtio-blk devices BEFORE any snapshot load, so
+    // restore_full_in_place can merge saved device state into them.
+    for spec in &blk_specs {
+        // SPEC: <slot>:<path>[:ro] — slot 8..=10 (see virtio_blk).
+        let mut parts = spec.splitn(3, ':');
+        let slot: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+            eprintln!("Invalid --blk slot in spec: {spec}");
+            std::process::exit(2);
+        });
+        let path = parts.next().unwrap_or_else(|| {
+            eprintln!("Invalid --blk path in spec: {spec}");
+            std::process::exit(2);
+        });
+        let ro = parts.next().map(|s| s == "ro").unwrap_or(false);
+        match VirtioBlk::open_file(slot, path, ro) {
+            Ok(dev) => {
+                println!(
+                    "[blk] slot {slot} base {:#x} irq {} path {path} ro={ro} capacity {} sectors",
+                    dev.base, dev.irq_id, dev.capacity_sectors
+                );
+                orch.blks.push(dev);
+            }
+            Err(e) => {
+                eprintln!("Failed to attach --blk {spec}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     println!("[guest-quirks] enabled={}", orch.guest_quirks_enabled());
     if let Some(ref tf) = trace_file {
         orch.enable_trace_file(tf)

@@ -79,6 +79,9 @@ use u4_mmu::{DetailedFault, El};
 pub mod arm64;
 use arm64::*;
 
+pub mod virtio_blk;
+use virtio_blk::VirtioBlk;
+
 // T759-C1: native backend swapped to the wasmi interpreter (wasmtime was the
 // default on native; this copy measures the interpreter backend instead).
 use u15_exec_wasmi::WasmiExecutor;
@@ -182,16 +185,43 @@ pub struct GicV2State {
     pub gicc_active: Option<u32>,
 }
 
+/// Highest-priority deliverable IRQ: the timer PPI 27 plus SPIs 32-63
+/// (T781: virtio-blk completion IRQs 56/57/58). GIC selection: lowest
+/// priority value wins, ties go to the lowest IRQ ID. A candidate needs
+/// the distributor + CPU interface enabled, its enable bit set, its
+/// priority below the PMR mask, and no active IRQ of the same ID.
 pub fn highest_pending_gic_irq(gic: &GicV2State, pending: u64) -> Option<u32> {
-    const PPI27: u32 = 1 << 27;
+    if gic.gicd_ctlr & 1 == 0 || gic.gicc_ctlr & 1 == 0 {
+        return None;
+    }
     let priority_mask = gic.gicc_pmr as u8;
-    (gic.gicd_ctlr & 1 != 0
-        && gic.gicc_ctlr & 1 != 0
-        && gic.gicd_isenabler0 & PPI27 != 0
-        && pending & (PPI27 as u64) != 0
-        && gic.gicc_active != Some(27)
-        && gic.gicd_ppi27_priority < priority_mask)
-        .then_some(27)
+    let mut best: Option<(u8, u32)> = None;
+    let consider = |id: u32, prio: u8, enabled: bool, best: &mut Option<(u8, u32)>| {
+        if enabled
+            && pending & (1u64 << id) != 0
+            && gic.gicc_active != Some(id)
+            && prio < priority_mask
+        {
+            let cand = (prio, id);
+            if best.map_or(true, |b| cand < b) {
+                *best = Some(cand);
+            }
+        }
+    };
+    consider(
+        27,
+        gic.gicd_ppi27_priority,
+        gic.gicd_isenabler0 & (1 << 27) != 0,
+        &mut best,
+    );
+    for id in 32..64u32 {
+        let bit = 1u32 << (id - 32);
+        let prio = ((gic.gicd_spi_priorities[((id - 32) / 4) as usize]
+            >> (((id - 32) % 4) * 8))
+            & 0xff) as u8;
+        consider(id, prio, gic.gicd_isenabler1 & bit != 0, &mut best);
+    }
+    best.map(|(_, id)| id)
 }
 
 /// Platform IRQ number the orchestrator raises for virtio-gpu completion.
@@ -739,6 +769,11 @@ pub struct Orchestrator {
     pub machine: MachineState,
     pub transport: TransportState,
     pub gpu: GpuDevState,
+    /// T781: virtio-blk block devices (empty unless --blk attached).
+    pub blks: Vec<VirtioBlk>,
+    /// T781: block-device state restored from a snapshot (merged into
+    /// the live devices on load; see restore_full_in_place).
+    pub restored_blk_state: Vec<virtio_blk::VirtioBlkState>,
     pub console: ConsoleState,
     /// Guest-to-host virtio-gpu command-stream port (Track A).
     pub gpu_port: GpuPort,
@@ -1014,6 +1049,8 @@ impl Orchestrator {
                 next_resource_id: 0,
                 next_fence_id: 0,
             },
+            blks: Vec::new(),
+            restored_blk_state: Vec::new(),
             console: ConsoleState::new(),
             gpu_port: GpuPort::new(),
             gic: GicV2State::default(),
@@ -5255,6 +5292,7 @@ fn t768_classify(word: u32) -> usize {
             ram: &mut self.machine.ram,
             console: &mut self.console,
             gpu_port: &mut self.gpu_port,
+            blks: &mut self.blks,
             gic: &mut self.gic,
             irq: &mut self.machine.irq,
             sysregs,
@@ -6056,6 +6094,7 @@ fn t768_classify(word: u32) -> usize {
             ram,
             console,
             gpu_port,
+            blks: &mut self.blks,
             gic,
             irq,
             sysregs,
@@ -6425,6 +6464,18 @@ fn t768_classify(word: u32) -> usize {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
+        // BLK1 (T781): virtio-blk device state. Backends are
+        // runtime-only and are NOT serialized; restore merges these
+        // records into the devices attached live at load time (see
+        // restore_full_in_place). Absent when no block device is
+        // attached (legacy-compatible).
+        if !self.blks.is_empty() {
+            out.extend_from_slice(b"BLK1");
+            out.extend_from_slice(&(self.blks.len() as u32).to_le_bytes());
+            for dev in &self.blks {
+                out.extend_from_slice(&dev.state().to_bytes());
+            }
+        }
         out
     }
 
@@ -6518,45 +6569,62 @@ fn t768_classify(word: u32) -> usize {
         // - GIC2 (8 or 16 bytes): gicd_ctlr only, or the 12-byte triple.
         // - GIC3 (70 bytes): the full GicV2State (see snapshot_full).
         // Anything else is corrupt input, never a panic.
-        match r.remaining() {
-            0 => {}
-            8 | 16 => {
-                let extension_len = r.remaining();
-                if r.take(4).ok_or(RestoreError::BadFormat)? != b"GIC2" {
-                    return Err(RestoreError::BadFormat);
+        // Extensions after the canonical section (T781: marker-driven
+        // loop). Legacy files carry exactly one GIC extension (GIC2 8/16
+        // bytes or GIC3 70 bytes); new files carry GIC3 followed by an
+        // optional BLK1.
+        while r.remaining() > 0 {
+            let mark = r.take(4).ok_or(RestoreError::BadFormat)?;
+            match mark {
+                b"GIC2" => {
+                    let rest = r.remaining();
+                    o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
+                    if rest == 12 {
+                        o.gic.gicc_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
+                        o.gic.gicc_pmr = r.u32().ok_or(RestoreError::BadFormat)?;
+                    } else if rest != 4 {
+                        return Err(RestoreError::BadFormat);
+                    }
                 }
-                o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
-                if extension_len == 16 {
+                b"GIC3" => {
+                    o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
                     o.gic.gicc_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
                     o.gic.gicc_pmr = r.u32().ok_or(RestoreError::BadFormat)?;
-                }
-            }
-            70 => {
-                if r.take(4).ok_or(RestoreError::BadFormat)? != b"GIC3" {
-                    return Err(RestoreError::BadFormat);
-                }
-                o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicc_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicc_pmr = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicd_igroupr0 = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicd_igroupr1 = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicd_isenabler0 = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicd_isenabler1 = r.u32().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicd_ppi27_priority = r.u8().ok_or(RestoreError::BadFormat)?;
-                for slot in o.gic.gicd_spi_priorities.iter_mut() {
-                    *slot = r.u32().ok_or(RestoreError::BadFormat)?;
-                }
-                let active_present = r.u8().ok_or(RestoreError::BadFormat)?;
-                o.gic.gicc_active = match active_present {
-                    0 => {
-                        let _ = r.u32().ok_or(RestoreError::BadFormat)?;
-                        None
+                    o.gic.gicd_igroupr0 = r.u32().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicd_igroupr1 = r.u32().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicd_isenabler0 = r.u32().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicd_isenabler1 = r.u32().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicd_ppi27_priority = r.u8().ok_or(RestoreError::BadFormat)?;
+                    for slot in o.gic.gicd_spi_priorities.iter_mut() {
+                        *slot = r.u32().ok_or(RestoreError::BadFormat)?;
                     }
-                    1 => Some(r.u32().ok_or(RestoreError::BadFormat)?),
-                    _ => return Err(RestoreError::BadFormat),
-                };
+                    let active_present = r.u8().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicc_active = match active_present {
+                        0 => {
+                            let _ = r.u32().ok_or(RestoreError::BadFormat)?;
+                            None
+                        }
+                        1 => Some(r.u32().ok_or(RestoreError::BadFormat)?),
+                        _ => return Err(RestoreError::BadFormat),
+                    };
+                }
+                b"BLK1" => {
+                    let n = r.u32().ok_or(RestoreError::BadFormat)? as usize;
+                    if n > 8 {
+                        return Err(RestoreError::BadFormat);
+                    }
+                    for _ in 0..n {
+                        let rec = r
+                            .take(virtio_blk::BLK_STATE_RECORD_BYTES)
+                            .ok_or(RestoreError::BadFormat)?;
+                        o.restored_blk_state.push(
+                            virtio_blk::VirtioBlkState::from_bytes(rec)
+                                .ok_or(RestoreError::BadFormat)?,
+                        );
+                    }
+                }
+                _ => return Err(RestoreError::BadFormat),
             }
-            _ => return Err(RestoreError::BadFormat),
         }
         o.last_notified = vec![0; o.transport.queues.len()];
         Ok(o)
@@ -6580,7 +6648,22 @@ fn t768_classify(word: u32) -> usize {
         restored.survey_traps = std::mem::take(&mut self.survey_traps);
         restored.vmemmap_pages_used = self.vmemmap_pages_used;
         restored.exclusive = self.exclusive;
+        // T781: keep the LIVE block devices (their backends are
+        // runtime-only, attached from --blk before the load); merge
+        // the saved device state into them by MMIO base.
+        let mut live_blks = std::mem::take(&mut self.blks);
+        let records = std::mem::take(&mut restored.restored_blk_state);
         *self = restored;
+        for rec in &records {
+            match live_blks.iter_mut().find(|d| d.base == rec.base) {
+                Some(dev) => dev.apply_state(rec),
+                None => eprintln!(
+                    "[blk] WARNING: snapshot has state for base {:#x} but no live device is attached — guest I/O to it will hang",
+                    rec.base
+                ),
+            }
+        }
+        self.blks = live_blks;
         Ok(())
     }
 
@@ -6680,6 +6763,8 @@ struct WasmHost<'a> {
     ram: &'a mut Vec<u8>,
     console: &'a mut ConsoleState,
     gpu_port: &'a mut GpuPort,
+    /// T781: virtio-blk devices (borrowed from the orchestrator).
+    blks: &'a mut Vec<VirtioBlk>,
     gic: &'a mut GicV2State,
     irq: &'a mut IrqState,
     sysregs: &'a mut SysRegs,
@@ -6706,6 +6791,30 @@ struct WasmHost<'a> {
 }
 
 impl WasmHost<'_> {
+    /// T781: route an MMIO load to a virtio-blk window, if any.
+    /// Returns `Some` when the address hits a block device.
+    fn blk_mmio_load(&mut self, pa: u64, size: i64) -> Option<Result<i64, String>> {
+        let idx = self
+            .blks
+            .iter()
+            .position(|d| (d.base..d.base + virtio_blk::MMIO_SIZE).contains(&pa))?;
+        let base = self.blks[idx].base;
+        Some(self.blks[idx].mmio_load(pa - base, size))
+    }
+
+    /// T781: route an MMIO store to a virtio-blk window, if any.
+    /// The destructuring split keeps device state, RAM, and IRQ
+    /// pending as disjoint borrows.
+    fn blk_mmio_store(&mut self, pa: u64, size: i64, val: i64) -> Option<Result<(), String>> {
+        let idx = self
+            .blks
+            .iter()
+            .position(|d| (d.base..d.base + virtio_blk::MMIO_SIZE).contains(&pa))?;
+        let base = self.blks[idx].base;
+        let Self { blks, ram, irq, .. } = self;
+        Some(blks[idx].mmio_store(pa - base, size, val, ram, &mut irq.pending))
+    }
+
     /// Live stage-1 translation state, rebuilt from the guest's current
     /// system registers on every data access. MSR writes update
     /// `sysregs` directly, so this is always fresh; the persisted
@@ -6848,6 +6957,10 @@ impl HostOps for WasmHost<'_> {
             }
             // Defined MMIO region, no readable registers: reads return 0.
             return Ok(0);
+        }
+        // T781: virtio-blk windows (slots 8-10, above the GPU window).
+        if let Some(r) = self.blk_mmio_load(pa, size) {
+            return r;
         }
         if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa) {
             let offset = (pa - GICD_BASE) & !3;
@@ -6995,6 +7108,10 @@ impl HostOps for WasmHost<'_> {
             }
             // Writes to other GPU offsets are acknowledged, no effect.
             return Ok(());
+        }
+        // T781: virtio-blk windows (slots 8-10, above the GPU window).
+        if let Some(r) = self.blk_mmio_store(pa, size, val) {
+            return r;
         }
         if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa) {
             let offset = pa - GICD_BASE;
@@ -8220,6 +8337,7 @@ mod tests {
         ram: Vec<u8>,
         console: ConsoleState,
         gpu_port: GpuPort,
+        blks: Vec<VirtioBlk>,
         gic: GicV2State,
         irq: IrqState,
         sysregs: SysRegs,
@@ -8231,6 +8349,7 @@ mod tests {
             ram: v01_ram(),
             console: ConsoleState::new(),
             gpu_port: GpuPort::new(),
+            blks: Vec::new(),
             gic: GicV2State::default(),
             irq: IrqState {
                 enabled: 0,
@@ -8249,6 +8368,7 @@ mod tests {
             ram: &mut p.ram,
             console: &mut p.console,
             gpu_port: &mut p.gpu_port,
+            blks: &mut p.blks,
             gic: &mut p.gic,
             irq: &mut p.irq,
             sysregs: &mut p.sysregs,
