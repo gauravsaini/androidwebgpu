@@ -4655,8 +4655,9 @@ fn t768_classify(word: u32) -> usize {
         // (ASIDE1*) flush the whole TLB; op2 in {1,3,5,7} (VAE1/VAAE1/
         // VALE1/VAALE1, *IS/*OS) invalidate the single entry for the VA
         // in Xt; op1==4 ALLE1* (op2==0) also flushes. Any other C8
-        // encoding returns None so the WASM path handles it exactly as
-        // before. Over-invalidation is always safe.
+        // encoding (TLBI RANGE op2==4/6, unallocated forms) flushes
+        // the whole TLB (T780 hardening, expert #25) instead of
+        // passing to the NOP lifter. Over-invalidation is always safe.
         if (word >> 22) & 0x3FF == 0x354 && (word >> 19) & 0x3 == 1 && (word >> 12) & 0xF == 8 {
             let op1 = (word >> 16) & 0x7;
             let crm = (word >> 8) & 0xF;
@@ -4684,7 +4685,13 @@ fn t768_classify(word: u32) -> usize {
                 self.machine.cpu[0].pc = pc.wrapping_add(4);
                 return Some(Ok(()));
             }
-            return None;
+            // T780 hardening (expert #25): any other CRn=8 encoding
+            // (TLBI RANGE op2==4/6, unallocated forms) flushes the
+            // whole TLB instead of passing to the NOP lifter -
+            // over-invalidation is always safe, a silent no-op is not.
+            self.invalidate_tlb();
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
         }
 
         // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
