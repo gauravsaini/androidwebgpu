@@ -137,7 +137,12 @@ pub const CONSOLE_PL011_FR_VALUE: u32 = 0x90;
 /// GPU command-stream MMIO base (Track A; PLATFORM.md §GPU port).
 /// The guest STRBs one virtio-gpu control-stream byte per write to
 /// [`GPU_DATA`], then STRBs [`GPU_SUBMIT`] to hand the accumulated buffer
-/// to the host. Byte-wide accesses only, mirroring the console port model.
+/// to the host. The command stream itself is byte-oriented, but wide
+/// MMIO accesses are accepted: loads of any width return 0 (T770 - the
+/// guest virtio-mmio probe does a 32-bit readl of the magic register at
+/// this window, and the window is an unpopulated virtio-mmio slot, so 0
+/// makes the probe cleanly skip it instead of halting the guest), and
+/// wide stores are acknowledged with no stream effect.
 pub const GPU_BASE: u64 = 0x0A00_0000;
 /// GPU MMIO size: one page (PLATFORM.md).
 pub const GPU_SIZE: u64 = 0x1000;
@@ -4985,8 +4990,19 @@ impl HostOps for WasmHost<'_> {
             return Ok(ret);
         }
         if (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa) {
-            if size != 1 {
-                return Err("mem_load: GPU MMIO is byte-only".to_string());
+            // T770: accept 1/2/4/8-byte loads, like the GIC/RAM paths.
+            // The DTB exposes exactly one virtio-mmio slot at this
+            // window (virtio_mmio@a000000, reg size 0x200, no virtio
+            // device behind it - no virtio-gpu node anywhere in the
+            // DTB; Stage 5 display is the simple-framebuffer at
+            // 0x5f000000, not virtio-gpu). The guest virtio-mmio probe
+            // does a 32-bit readl of the magic register here (T767:
+            // ldr w8, [x0] at PA 0x0A000000, expecting 0x74726976).
+            // Returning 0 makes the magic check fail cleanly so the
+            // probe skips the slot instead of halting the guest; the
+            // byte-oriented command-stream protocol is untouched.
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(format!("mem_load: bad GPU size {size}"));
             }
             // Defined MMIO region, no readable registers: reads return 0.
             return Ok(0);
@@ -5118,14 +5134,22 @@ impl HostOps for WasmHost<'_> {
             return Ok(());
         }
         if (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa) {
-            if size != 1 {
-                return Err("mem_store: GPU MMIO is byte-only".to_string());
+            // T770: accept 1/2/4/8-byte stores, like the GIC/RAM paths
+            // (sibling of the mem_load trap above - a real driver may
+            // writel here too). Only byte writes carry the
+            // command-stream protocol; wider writes are acknowledged
+            // with no effect, so a 32-bit STR to GPU_DATA can never
+            // inject four stream bytes.
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(format!("mem_store: bad GPU size {size}"));
             }
-            if pa == GPU_DATA {
-                self.gpu_port.push_byte(val as u8);
-            } else if pa == GPU_SUBMIT {
-                // Write value ignored; the signal is the submit itself.
-                self.gpu_port.submit();
+            if size == 1 {
+                if pa == GPU_DATA {
+                    self.gpu_port.push_byte(val as u8);
+                } else if pa == GPU_SUBMIT {
+                    // Write value ignored; the signal is the submit itself.
+                    self.gpu_port.submit();
+                }
             }
             // Writes to other GPU offsets are acknowledged, no effect.
             return Ok(());
@@ -5573,6 +5597,52 @@ mod tests {
         assert!(r.is_err(), "8-byte console store must still be rejected");
         let r = with_host(&mut p, |h| h.mem_load(CONSOLE_PL011_FR as i64, 8));
         assert!(r.is_err(), "8-byte console load must still be rejected");
+    }
+
+    // ---- GPU MMIO width (T770: T767 trap at PA 0x0A000000) ----
+
+    #[test]
+    fn gpu_mmio_accepts_wide_loads_returning_zero() {
+        let mut p = host_parts(SysRegs::default());
+        for size in [1i64, 2, 4, 8] {
+            let got = with_host(&mut p, |h| h.mem_load(GPU_BASE as i64, size));
+            assert_eq!(got, Ok(0), "GPU {size}-byte load must return 0, not trap");
+        }
+        // The exact T767 faulting access: 32-bit ldr at PA 0x0A000000.
+        let got = with_host(&mut p, |h| h.mem_load(0x0A00_0000i64, 4));
+        assert_eq!(got, Ok(0));
+        // A 32-bit load at the last word of the window still returns 0.
+        let got = with_host(&mut p, |h| h.mem_load((GPU_BASE + GPU_SIZE - 4) as i64, 4));
+        assert_eq!(got, Ok(0));
+        // Nonsense widths still rejected, like the GIC/RAM paths.
+        let r = with_host(&mut p, |h| h.mem_load(GPU_BASE as i64, 3));
+        assert!(r.is_err(), "3-byte GPU load must still be rejected");
+        let r = with_host(&mut p, |h| h.mem_load(GPU_BASE as i64, 16));
+        assert!(r.is_err(), "16-byte GPU load must still be rejected");
+    }
+
+    #[test]
+    fn gpu_mmio_accepts_wide_stores_without_stream_effect() {
+        let mut p = host_parts(SysRegs::default());
+        // 32-bit store to GPU_DATA must not trap and must not inject bytes.
+        let r = with_host(&mut p, |h| h.mem_store(GPU_DATA as i64, 4, 0x1122_3344));
+        assert!(r.is_ok(), "GPU 4-byte store must be accepted");
+        assert_eq!(p.gpu_port.buffered_len(), 0, "wide store must not inject stream bytes");
+        assert!(!p.gpu_port.is_pending(), "wide store must not submit");
+        // 32-bit store to GPU_SUBMIT must not trap and must not submit.
+        let r = with_host(&mut p, |h| h.mem_store(GPU_SUBMIT as i64, 4, 0));
+        assert!(r.is_ok(), "GPU 4-byte submit store must be accepted");
+        assert!(!p.gpu_port.is_pending(), "wide submit store must not submit");
+        // Byte stores keep the command-stream protocol.
+        let r = with_host(&mut p, |h| h.mem_store(GPU_DATA as i64, 1, 0x41));
+        assert!(r.is_ok());
+        assert_eq!(p.gpu_port.buffered_len(), 1, "byte store must still append");
+        let r = with_host(&mut p, |h| h.mem_store(GPU_SUBMIT as i64, 1, 0));
+        assert!(r.is_ok());
+        assert!(p.gpu_port.is_pending(), "byte submit must still submit");
+        // Nonsense widths still rejected.
+        let r = with_host(&mut p, |h| h.mem_store(GPU_DATA as i64, 3, 0x41));
+        assert!(r.is_err(), "3-byte GPU store must still be rejected");
     }
 
     // ---- timer (U5, injected clock) ----
