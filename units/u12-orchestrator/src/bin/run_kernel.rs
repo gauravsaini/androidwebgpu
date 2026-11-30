@@ -84,6 +84,24 @@ fn pid1_marker_seen(console_bytes: &[u8]) -> bool {
     })
 }
 
+// T773: detect the full snapshot format (snapshot_full blob) inside a
+// snapshot file's payload (after the 8-byte step-count header). The full
+// blob starts with a u64 U11-blob length followed by the U11 blob and the
+// "PN12" marker; a legacy u11-only blob starts with SNAPSHOT_VERSION (8)
+// as u32 + a u32 CPU count, which decodes as a multi-gibibyte length
+// that can never point at a "PN12" inside the file — so this test is exact.
+fn is_full_snapshot(blob: &[u8]) -> bool {
+    if blob.len() < 12 {
+        return false;
+    }
+    let u11_len = u64::from_le_bytes(blob[0..8].try_into().unwrap()) as usize;
+    let marker_at = match 8usize.checked_add(u11_len) {
+        Some(v) => v,
+        None => return false,
+    };
+    blob.len() >= marker_at + 4 && blob[marker_at..marker_at + 4] == *b"PN12"
+}
+
 fn futex_vector_matches(esr: u64, far: u64, elr: u64) -> bool {
     esr == FUTEX_NULL_ESR && far == FUTEX_NULL_FAR && elr == FUTEX_NULL_ELR
 }
@@ -117,6 +135,10 @@ fn print_help() {
     println!("  --load-snapshot <PATH>  Restore emulator state from PATH instead of fresh boot;");
     println!("                        --max-steps then counts from the snapshot's step count.");
     println!("                        Snapshot files store an 8-byte LE step count header.");
+    println!("                        Full-format (T773) files carry the GIC distributor state;");
+    println!("                        legacy u11-only files still load (IRQs will not flow).");
+    println!("  --no-marker-break     Do not stop the run when the PID-1 marker is seen;");
+    println!("                        for verifying a resume from a marker snapshot.");
     println!("  --help, -h            Print this help text");
 }
 
@@ -134,6 +156,7 @@ fn main() {
     let mut dump_console = false;
     let mut console_output: Option<String> = None;
     let mut survey = false;
+    let mut no_marker_break = false;
     let mut save_snapshot: Option<String> = None;
     let mut save_at: Option<u64> = None;
     let mut save_every: Option<u64> = None;
@@ -228,6 +251,14 @@ fn main() {
                 // to claim boot progress or move any baseline.
                 survey = true;
             }
+            // T773: do not break the run when the PID-1 marker is seen.
+            // Needed to verify a resume from a snapshot taken AT the marker:
+            // the restored console already contains the marker (full format)
+            // or the guest re-prints it (legacy), so the default break would
+            // stop the verification run after ~1 step / ~39k steps.
+            "--no-marker-break" => {
+                no_marker_break = true;
+            }
             "--save-snapshot" => {
                 i += 1;
                 if i < args.len() {
@@ -282,7 +313,11 @@ fn main() {
 
     // Snapshot load takes precedence over fresh boot: the restored
     // MachineState already contains kernel, DTB, registers, RAM, etc.
-    // File format: u64 LE step-count header followed by the u11-snapshot blob.
+    // File format: u64 LE step-count header followed by the snapshot blob —
+    // either the T773 full format (snapshot_full, carries the GIC
+    // distributor state) or the legacy u11-only format (distributor state
+    // was never saved; it defaults to cold-boot state and IRQs will not
+    // flow from a legacy snapshot).
     if let Some(ref snap_path) = load_snapshot {
         let bytes = fs::read(snap_path).expect("failed to read snapshot file");
         if bytes.len() < 8 {
@@ -290,14 +325,26 @@ fn main() {
             std::process::exit(1);
         }
         let saved_steps = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let state = u11_snapshot::restore(&bytes[8..]).expect("failed to restore snapshot");
-        let pc = state.cpu[0].pc;
-        *orch.machine_mut() = state;
-        orch.steps = saved_steps;
-        println!(
-            "[snapshot] Loaded {} bytes from {snap_path} at step {saved_steps}, PC={pc:#018x}",
-            bytes.len()
-        );
+        if is_full_snapshot(&bytes[8..]) {
+            orch.restore_full_in_place(&bytes[8..])
+                .expect("failed to restore full snapshot");
+            // The header step count is authoritative (it equals the blob's).
+            orch.steps = saved_steps;
+            let pc = orch.machine.cpu[0].pc;
+            println!(
+                "[snapshot] Loaded FULL {} bytes from {snap_path} at step {saved_steps}, PC={pc:#018x}",
+                bytes.len()
+            );
+        } else {
+            let state = u11_snapshot::restore(&bytes[8..]).expect("failed to restore snapshot");
+            let pc = state.cpu[0].pc;
+            *orch.machine_mut() = state;
+            orch.steps = saved_steps;
+            println!(
+                "[snapshot] Loaded LEGACY {} bytes from {snap_path} at step {saved_steps}, PC={pc:#018x}",
+                bytes.len()
+            );
+        }
         println!(
             "[boot] Resuming from snapshot. Running up to {max_steps} steps from step {}...",
             orch.steps()
@@ -613,7 +660,7 @@ fn main() {
         let cur_console_len = orch.console().tx_bytes.len();
         if cur_console_len != last_marker_check_len {
             last_marker_check_len = cur_console_len;
-            if pid1_marker_seen(&orch.console().tx_bytes) {
+            if !no_marker_break && pid1_marker_seen(&orch.console().tx_bytes) {
                 println!("[marker] EXACT PID-1 MARKER OBSERVED at step {s}!");
                 use std::io::Write;
                 std::io::stdout().flush().ok();
@@ -631,7 +678,8 @@ fn main() {
         if let (Some(ref base), Some(every)) = (&save_snapshot, save_every) {
             if every > 0 && orch.steps() > 0 && orch.steps() % every == 0 {
                 let path = format!("{}.{}", base, orch.steps());
-                let blob = u11_snapshot::snapshot(orch.machine()).0;
+                // T773: auto-saves use the full format (GIC state included).
+                let blob = orch.snapshot_full();
                 let mut out = Vec::with_capacity(8 + blob.len());
                 out.extend_from_slice(&orch.steps().to_le_bytes());
                 out.extend_from_slice(&blob);
@@ -659,9 +707,10 @@ fn main() {
         pending_futex_steps.len()
     );
 
-    // Snapshot save: u64 LE step-count header + u11-snapshot blob.
+    // Snapshot save (T773): u64 LE step-count header + snapshot_full blob
+    // (full format, GIC distributor state included).
     if let Some(ref snap_path) = save_snapshot {
-        let blob = u11_snapshot::snapshot(orch.machine()).0;
+        let blob = orch.snapshot_full();
         let mut out = Vec::with_capacity(8 + blob.len());
         out.extend_from_slice(&orch.steps().to_le_bytes());
         out.extend_from_slice(&blob);
@@ -810,7 +859,23 @@ fn main() {
 
 #[cfg(test)]
 mod marker_tests {
-    use super::{futex_vector_matches, pid1_marker_seen};
+    use super::{futex_vector_matches, is_full_snapshot, pid1_marker_seen};
+    use u12_orchestrator::Orchestrator;
+
+    #[test]
+    fn is_full_snapshot_detects_both_formats() {
+        // T773: a full-format blob (snapshot_full) detects as full; a
+        // legacy u11-only blob detects as legacy; short input is not full.
+        let o = Orchestrator::new();
+        let mut full = o.steps.to_le_bytes().to_vec();
+        full.extend_from_slice(&o.snapshot_full());
+        assert!(is_full_snapshot(&full[8..]));
+        let mut legacy = o.steps.to_le_bytes().to_vec();
+        legacy.extend_from_slice(&u11_snapshot::snapshot(o.machine()).0);
+        assert!(!is_full_snapshot(&legacy[8..]));
+        assert!(!is_full_snapshot(&[]));
+        assert!(!is_full_snapshot(&[0u8; 11]));
+    }
 
     #[test]
     fn only_guest_pid1_uart_bytes_stop_the_runner() {

@@ -3617,6 +3617,14 @@ impl Orchestrator {
                 } else {
                     self.machine.cpu[0].regs[rn]
                 };
+                // GB-21 / T773: the exact -1 sentinel means ExitVm (mirror
+                // the WASM path at :4364-4376). A BR/BLR/RET to
+                // 0xFFFF_FFFF_FFFF_FFFF must halt, not set pc to an
+                // untranslatable address. Checked before the BLR link write
+                // so a sentinel branch has no side effects.
+                if target == u64::MAX {
+                    return Some(Err(HaltReason::ExitVm));
+                }
                 if masked == 0xD63F_0000 {
                     // BLR: link first, then branch.
                     self.machine.cpu[0].regs[30] = pc.wrapping_add(4);
@@ -4597,7 +4605,9 @@ impl Orchestrator {
     /// Full snapshot: U11's machine snapshot plus a canonical encoding of the
     /// orchestrator-owned device states (transport, gpu, console), the injected
     /// clock, step count, and halt reason. Layout: `u64` U11-blob length,
-    /// U11 blob, `b"PN12"`, then the canonical section.
+    /// U11 blob, `b"PN12"`, then the canonical section, then the `b"GIC3"`
+    /// extension carrying the full [`GicV2State`] (70 bytes, fixed layout;
+    /// see the writer tail).
     pub fn snapshot_full(&self) -> Vec<u8> {
         let snap = u11_snapshot::snapshot(&self.machine);
         let mut out = Vec::new();
@@ -4668,15 +4678,42 @@ impl Orchestrator {
             }
         }
         out.extend_from_slice(&w.buf);
-        out.extend_from_slice(b"GIC2");
+        // GIC3 (T773): the full GicV2State. Layout after the "GIC3"
+        // marker: 7x u32 (gicd_ctlr, gicc_ctlr, gicc_pmr, gicd_igroupr0,
+        // gicd_igroupr1, gicd_isenabler0, gicd_isenabler1), u8
+        // gicd_ppi27_priority, 8x u32 gicd_spi_priorities, u8
+        // gicc_active present-flag + u32 value (0 when absent, so the
+        // extension is a fixed 70 bytes: 4 + 28 + 1 + 32 + 1 + 4).
+        out.extend_from_slice(b"GIC3");
         out.extend_from_slice(&self.gic.gicd_ctlr.to_le_bytes());
         out.extend_from_slice(&self.gic.gicc_ctlr.to_le_bytes());
         out.extend_from_slice(&self.gic.gicc_pmr.to_le_bytes());
+        out.extend_from_slice(&self.gic.gicd_igroupr0.to_le_bytes());
+        out.extend_from_slice(&self.gic.gicd_igroupr1.to_le_bytes());
+        out.extend_from_slice(&self.gic.gicd_isenabler0.to_le_bytes());
+        out.extend_from_slice(&self.gic.gicd_isenabler1.to_le_bytes());
+        out.push(self.gic.gicd_ppi27_priority);
+        for p in &self.gic.gicd_spi_priorities {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        match self.gic.gicc_active {
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         out
     }
 
     /// Restore a [`Orchestrator::snapshot_full`] blob. Data in, state out —
-    /// corrupt input is a typed error, never a panic.
+    /// corrupt input is a typed error, never a panic. Backward compatible:
+    /// GIC2 blobs (12-byte extension, or 8-byte) and pre-GIC2 blobs (no
+    /// extension) restore with the distributor defaulting to the
+    /// cold-boot state; only GIC3 blobs restore the full distributor.
     pub fn restore_full(bytes: &[u8]) -> Result<Self, RestoreError> {
         let mut r = CanonReader::new(bytes);
         let u11_len = r.u64().ok_or(RestoreError::BadFormat)? as usize;
@@ -4753,21 +4790,79 @@ impl Orchestrator {
             }),
             _ => return Err(RestoreError::BadFormat),
         };
-        if matches!(r.remaining(), 8 | 16) {
-            let extension_len = r.remaining();
-            if r.take(4).ok_or(RestoreError::BadFormat)? != b"GIC2" {
-                return Err(RestoreError::BadFormat);
+        // Trailing GIC extension (T773). Three shapes, all accepted:
+        // - none: pre-GIC2 blobs; the distributor keeps the cold-boot
+        //   default from Orchestrator::new() above (GicV2State::default():
+        //   all enable/priority registers 0, no active IRQ). A legacy
+        //   snapshot therefore restores but cannot flow timer IRQs — the
+        //   enable bits were never saved, by construction.
+        // - GIC2 (8 or 16 bytes): gicd_ctlr only, or the 12-byte triple.
+        // - GIC3 (70 bytes): the full GicV2State (see snapshot_full).
+        // Anything else is corrupt input, never a panic.
+        match r.remaining() {
+            0 => {}
+            8 | 16 => {
+                let extension_len = r.remaining();
+                if r.take(4).ok_or(RestoreError::BadFormat)? != b"GIC2" {
+                    return Err(RestoreError::BadFormat);
+                }
+                o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
+                if extension_len == 16 {
+                    o.gic.gicc_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
+                    o.gic.gicc_pmr = r.u32().ok_or(RestoreError::BadFormat)?;
+                }
             }
-            o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
-            if extension_len == 16 {
+            70 => {
+                if r.take(4).ok_or(RestoreError::BadFormat)? != b"GIC3" {
+                    return Err(RestoreError::BadFormat);
+                }
+                o.gic.gicd_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
                 o.gic.gicc_ctlr = r.u32().ok_or(RestoreError::BadFormat)?;
                 o.gic.gicc_pmr = r.u32().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicd_igroupr0 = r.u32().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicd_igroupr1 = r.u32().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicd_isenabler0 = r.u32().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicd_isenabler1 = r.u32().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicd_ppi27_priority = r.u8().ok_or(RestoreError::BadFormat)?;
+                for slot in o.gic.gicd_spi_priorities.iter_mut() {
+                    *slot = r.u32().ok_or(RestoreError::BadFormat)?;
+                }
+                let active_present = r.u8().ok_or(RestoreError::BadFormat)?;
+                o.gic.gicc_active = match active_present {
+                    0 => {
+                        let _ = r.u32().ok_or(RestoreError::BadFormat)?;
+                        None
+                    }
+                    1 => Some(r.u32().ok_or(RestoreError::BadFormat)?),
+                    _ => return Err(RestoreError::BadFormat),
+                };
             }
-        } else if r.remaining() != 0 {
-            return Err(RestoreError::BadFormat);
+            _ => return Err(RestoreError::BadFormat),
         }
         o.last_notified = vec![0; o.transport.queues.len()];
         Ok(o)
+    }
+
+    /// Restore a [`Orchestrator::snapshot_full`] blob into this
+    /// orchestrator, preserving runtime-only machinery (trace writer,
+    /// WASM executor, survey/quirks switches, vmemmap bump cursor,
+    /// exclusive monitor). Diagnostic counters stay as restored (0), so
+    /// post-restore IRQ flow is measured from the restore point — the
+    /// same convention as the legacy u11 restore path in run_kernel.
+    /// Used by run_kernel's --load-snapshot for full-format files.
+    pub fn restore_full_in_place(&mut self, bytes: &[u8]) -> Result<(), RestoreError> {
+        let mut restored = Self::restore_full(bytes)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        std::mem::swap(&mut self.trace_writer, &mut restored.trace_writer);
+        std::mem::swap(&mut self.executor, &mut restored.executor);
+        restored.guest_quirks_enabled = self.guest_quirks_enabled;
+        restored.survey_mode = self.survey_mode;
+        restored.survey_first_miss = std::mem::take(&mut self.survey_first_miss);
+        restored.survey_traps = std::mem::take(&mut self.survey_traps);
+        restored.vmemmap_pages_used = self.vmemmap_pages_used;
+        restored.exclusive = self.exclusive;
+        *self = restored;
+        Ok(())
     }
 
     /// Persist the full snapshot through a U13 BlobStore (5.1 acceptance).
@@ -5732,6 +5827,14 @@ mod tests {
         o.console.feed_rx(b"yz");
         o.gic.gicd_ctlr = 1;
         o.gic.gicc_pmr = 0xf0;
+        // T773: the previously-unsaved distributor fields must round-trip.
+        o.gic.gicd_igroupr0 = 0x0000_0001;
+        o.gic.gicd_igroupr1 = 0x0000_0002;
+        o.gic.gicd_isenabler0 = 1 << 27; // timer PPI 27 enabled
+        o.gic.gicd_isenabler1 = 1 << (48 - 32); // SPI 48 enabled
+        o.gic.gicd_ppi27_priority = 0x80;
+        o.gic.gicd_spi_priorities = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        o.gic.gicc_active = Some(27);
         o.transport.queue_count = 1;
         o.transport.status = 4;
         o.transport.queues.push(pathn_contracts::device::VirtQueue {
@@ -5761,6 +5864,68 @@ mod tests {
         assert_eq!(r.halted, o.halted);
         // State hash is stable across the roundtrip.
         assert_eq!(r.state_hash(), o.state_hash());
+    }
+
+    #[test]
+    fn snapshot_full_restores_legacy_gic2_and_no_extension() {
+        // T773 backward compatibility: blobs written by the GIC2 engine
+        // (12-byte extension, or the older 8-byte shape) and by the
+        // pre-GIC2 engine (no extension) must still restore, with the
+        // distributor defaulting to the cold-boot state (all
+        // enable/priority registers 0, no active IRQ).
+        let mut o = Orchestrator::new();
+        o.load_image(&minimal_image(0x4000_0000, &[0xD28000A1]))
+            .unwrap();
+        o.gic.gicd_ctlr = 1;
+        o.gic.gicc_ctlr = 1;
+        o.gic.gicc_pmr = 0xf0;
+        o.gic.gicd_isenabler0 = 1 << 27;
+        let blob = o.snapshot_full();
+        // The GIC3 extension is a fixed 70-byte tail; the canonical
+        // section is identical across formats, so a legacy blob is the
+        // same blob with the tail replaced.
+        assert!(blob.len() > 70);
+        let head = &blob[..blob.len() - 70];
+        // Legacy GIC2 shape (16 bytes: marker + 3x u32).
+        let mut legacy = head.to_vec();
+        legacy.extend_from_slice(b"GIC2");
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&0xf0u32.to_le_bytes());
+        let r = Orchestrator::restore_full(&legacy).unwrap();
+        assert_eq!(r.gic.gicd_ctlr, 1);
+        assert_eq!(r.gic.gicc_ctlr, 1);
+        assert_eq!(r.gic.gicc_pmr, 0xf0);
+        // Fields the GIC2 format never saved default to cold-boot state.
+        assert_eq!(r.gic.gicd_isenabler0, 0);
+        assert_eq!(r.gic.gicd_isenabler1, 0);
+        assert_eq!(r.gic.gicd_igroupr0, 0);
+        assert_eq!(r.gic.gicd_igroupr1, 0);
+        assert_eq!(r.gic.gicd_ppi27_priority, 0);
+        assert_eq!(r.gic.gicd_spi_priorities, [0; 8]);
+        assert_eq!(r.gic.gicc_active, None);
+        assert_eq!(r.machine, o.machine);
+        // Older 8-byte GIC2 shape (marker + gicd_ctlr only).
+        let mut legacy8 = head.to_vec();
+        legacy8.extend_from_slice(b"GIC2");
+        legacy8.extend_from_slice(&1u32.to_le_bytes());
+        let r8 = Orchestrator::restore_full(&legacy8).unwrap();
+        assert_eq!(r8.gic.gicd_ctlr, 1);
+        assert_eq!(r8.gic.gicc_ctlr, 0);
+        assert_eq!(r8.gic.gicc_pmr, 0);
+        assert_eq!(r8.gic.gicd_isenabler0, 0);
+        // No-extension shape: the same blob with the GIC tail cut off.
+        let bare = head.to_vec();
+        let r2 = Orchestrator::restore_full(&bare).unwrap();
+        assert_eq!(r2.gic, GicV2State::default());
+        assert_eq!(r2.machine, o.machine);
+        // A corrupt tail is still a typed error, never a panic.
+        let mut corrupt = blob.clone();
+        corrupt.truncate(corrupt.len() - 5);
+        assert!(matches!(
+            Orchestrator::restore_full(&corrupt),
+            Err(RestoreError::BadFormat)
+        ));
     }
 
     #[test]
