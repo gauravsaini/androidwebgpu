@@ -79,10 +79,9 @@ use u4_mmu::{DetailedFault, El};
 pub mod arm64;
 use arm64::*;
 
-#[cfg(target_arch = "wasm32")]
+// T759-C1: native backend swapped to the wasmi interpreter (wasmtime was the
+// default on native; this copy measures the interpreter backend instead).
 use u15_exec_wasmi::WasmiExecutor;
-#[cfg(not(target_arch = "wasm32"))]
-use u15_exec_wasmtime::WasmtimeExecutor;
 
 // ---------------------------------------------------------------------------
 // Platform constants (mirrored from guest-image/PLATFORM.md)
@@ -642,7 +641,8 @@ fn default_executor() -> Box<dyn BlockExecutor> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Box::new(WasmtimeExecutor::new())
+        // T759-C1: wasmi interpreter on native (candidate executor).
+        Box::new(WasmiExecutor::new())
     }
 }
 
@@ -655,7 +655,9 @@ impl Orchestrator {
                     regs: [0; 31],
                     // Shelf Job 2 (2026-10-05): SP moved from 0x4800_0000 to
                     // 0x4830_0000 to avoid initrd (0x4800_0000) and DTB (0x4820_0000).
-                    sp: 0x4830_0000,
+                    // T759: SP moved to 0x4C00_0000 - the widened initrd window
+                    // (0x4800_0000..0x4B40_0000, contract CPIO) now covers 0x4830_0000.
+                    sp: 0x4C00_0000,
                     pc: 0x4000_0000,
                     pstate: 0,
                     sysregs: SysRegs::default(),
@@ -3591,6 +3593,207 @@ impl Orchestrator {
                 self.machine.cpu[0].pc = pc.wrapping_add(4);
                 return Some(Ok(()));
             }
+        }
+
+        // 10. T768: Branch (register): BR / BLR / RET (no PAC variants).
+        // Profile2: 286,940 fall-throughs (45.1% of misses) — RET alone
+        // 144,101, BLR x19 95,216, BLR x24 47,558. Encoding: bits[31:25]
+        // == 0b1101011, bits[24:21] 0000=BR / 0001=BLR / 0010=RET,
+        // bits[20:16] == 0b11111, bits[15:10] == 0, bits[4:0] == 0.
+        // The (word & 0xFFFFFC00) match excludes BRAA/BRAAZ/BLRAA etc.
+        // (bits[24:21] 1000..1011) and ERET (0xD69F03E0, handled in §2b).
+        // Rn=31 reads XZR (0); BLR writes LR (x30) = pc+4 before branching.
+        {
+            let masked = word & 0xFFFF_FC00;
+            if masked == 0xD61F_0000 || masked == 0xD63F_0000 || masked == 0xD65F_0000 {
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let target = if rn == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                if masked == 0xD63F_0000 {
+                    // BLR: link first, then branch.
+                    self.machine.cpu[0].regs[30] = pc.wrapping_add(4);
+                }
+                self.machine.cpu[0].pc = target;
+                return Some(Ok(()));
+            }
+        }
+
+        // 11. T768: LDR/STR (unsigned immediate), non-SP base, W/X sizes.
+        // Profile2: 204,818 fall-throughs (32.2% of misses) — top words
+        // LDR x8, [x0, #16] / LDR x9, [x1, #16] (95,216 each). §7 handles
+        // SP-relative (any size) and non-SP B/H sizes; this arm claims the
+        // excluded case only: bits[29:24] == 0b111001, Rn != 31, size 2/3.
+        // Only architecturally-allocated opc values are claimed
+        // (00=STR, 01=LDR, 10=LDRSW for size 2); opc 11 and size-3 opc
+        // 10/11 fall through to the WASM path (unallocated there).
+        if ((word >> 24) & 0x3F) == 0b111001 {
+            let size = (word >> 30) & 0x3;
+            let rn11 = ((word >> 5) & 0x1F) as usize;
+            if rn11 != 31 && size >= 2 {
+                let opc = (word >> 22) & 0x3;
+                let is_store = opc == 0b00;
+                let is_load = opc == 0b01 || (size == 2 && opc == 0b10);
+                if is_store || is_load {
+                    let imm12 = ((word >> 10) & 0xFFF) as u64;
+                    let rt = (word & 0x1F) as usize;
+                    let nbytes: u64 = 1 << size;
+                    let base = self.machine.cpu[0].regs[rn11];
+                    let va = base.wrapping_add(imm12 * nbytes);
+                    let access = if is_store {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    };
+                    let pa = match self.translate_data_orch(va, access) {
+                        Ok(pa) => pa,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    let off = match self.ram_offset(pa, nbytes) {
+                        Ok(off) => off,
+                        Err(_) => return None, // MMIO/device: WASM path knows it.
+                    };
+                    if is_store {
+                        let val = if rt == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt]
+                        };
+                        if is_kernel_text_va(va) {
+                            self.invalidate_code_cache();
+                        }
+                        match size {
+                            2 => self.machine.ram[off..off + 4]
+                                .copy_from_slice(&(val as u32).to_le_bytes()),
+                            _ => self.machine.ram[off..off + 8]
+                                .copy_from_slice(&val.to_le_bytes()),
+                        }
+                    } else {
+                        let val = match (size, opc) {
+                            (2, 0b10) => {
+                                (i32::from_le_bytes(
+                                    self.machine.ram[off..off + 4].try_into().unwrap(),
+                                ) as i64) as u64
+                            } // LDRSW
+                            (2, _) => u32::from_le_bytes(
+                                self.machine.ram[off..off + 4].try_into().unwrap(),
+                            ) as u64, // LDR W
+                            _ => u64::from_le_bytes(
+                                self.machine.ram[off..off + 8].try_into().unwrap(),
+                            ), // LDR X
+                        };
+                        if rt != 31 {
+                            self.machine.cpu[0].regs[rt] = val;
+                        }
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
+        }
+
+        // 12. T768: Bitfield move SBFM / BFM / UBFM (incl. LSL/LSR/ASR/UXT*
+        // aliases). Profile2: 63,642 fall-throughs (10.0%). Semantics mirror
+        // the U3 lowering of IrOp::Bitfield (u3-wasm-jit/src/lib.rs) exactly:
+        // r = immr mod D, s = imms mod D, d = (s-r) mod D; welem/tmask from
+        // the same formulas; UBFM = ROR(src,r) & (wmask&tmask); SBFM = same
+        // then sign-extend from bit d; BFM = insert per the same masks.
+        // N-bit mismatches are NOT rejected (U2 lifts them identically, so
+        // the WASM path defines them the same way); opc 11 is unallocated.
+        if (word >> 23) & 0x3F == 0b100110 {
+            let sf = (word >> 31) & 1;
+            let opc = (word >> 29) & 0x3;
+            if opc < 3 {
+                let immr = ((word >> 16) & 0x3F) as u64;
+                let imms = ((word >> 10) & 0x3F) as u64;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rd = (word & 0x1F) as usize;
+                let is_32 = sf == 0;
+                let datasize: u64 = if is_32 { 32 } else { 64 };
+                let r = immr & (datasize - 1);
+                let s = imms & (datasize - 1);
+                let d = s.wrapping_sub(r) & (datasize - 1);
+                let mask: u64 = if is_32 { 0xFFFF_FFFF } else { u64::MAX };
+                let welem = if s == datasize - 1 {
+                    mask
+                } else {
+                    (1u64 << (s + 1)) - 1
+                };
+                let wmask = if r == 0 {
+                    welem
+                } else if is_32 {
+                    // Rotate within 32 bits (U3 rotates within datasize).
+                    (welem as u32).rotate_right(r as u32) as u64
+                } else {
+                    welem.rotate_right(r as u32)
+                };
+                let tmask = if d == datasize - 1 {
+                    mask
+                } else {
+                    (1u64 << (d + 1)) - 1
+                };
+                let src_val = if rn == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                let rot = if is_32 {
+                    (src_val as u32).rotate_right(r as u32) as u64
+                } else {
+                    src_val.rotate_right(r as u32)
+                };
+                let result = match opc {
+                    2 => rot & (wmask & tmask), // UBFM
+                    0 => {
+                        // SBFM: extract then sign-extend from bit d.
+                        let v = rot & (wmask & tmask);
+                        let shift = 63 - d;
+                        let v = if shift > 0 {
+                            ((v as i64) << shift >> shift) as u64
+                        } else {
+                            v
+                        };
+                        if is_32 {
+                            v & 0xFFFF_FFFF
+                        } else {
+                            v
+                        }
+                    }
+                    _ => {
+                        // BFM: insert the field, keeping Rd elsewhere.
+                        let dst_val = if rd == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rd]
+                        };
+                        let dst_top = (dst_val & !tmask) & mask;
+                        let dst_bottom = (dst_val & !wmask) & mask;
+                        dst_top | (((dst_bottom | (rot & wmask)) & tmask) & mask)
+                    }
+                };
+                if rd != 31 {
+                    self.machine.cpu[0].regs[rd] = result;
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+
+        // 13. T768: Unconditional branch B / BL (immediate).
+        // Profile2: 49,936 fall-throughs (7.8%) — B #8 40,971, BL #-96
+        // 4,335, BL #-148 2,272. Encoding: bits[30:26] == 0b00101,
+        // op = bit30 (0=B, 1=BL), imm26 sign-extended, scaled by 4.
+        if (word >> 26) & 0x1F == 0b00101 {
+            let op = (word >> 31) & 1; // B: bit31=0, BL: bit31=1 (U2 lift_branch: 000101 vs 100101).
+            let imm26 = (word & 0x3FF_FFFF) as i32;
+            let offset = (((imm26 << 6) >> 6) as i64) * 4;
+            if op == 1 {
+                self.machine.cpu[0].regs[30] = pc.wrapping_add(4);
+            }
+            self.machine.cpu[0].pc = (pc as i64).wrapping_add(offset) as u64;
+            return Some(Ok(()));
         }
 
         None

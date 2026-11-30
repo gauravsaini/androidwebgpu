@@ -16,6 +16,66 @@ const FUTEX_NULL_ESR: u64 = 0x9600_0005;
 const FUTEX_NULL_FAR: u64 = 0;
 const FUTEX_FIXUP_RESUME: u64 = 0xffff_ff80_08c8_5a8c;
 
+/// T759: rewrite /chosen linux,initrd-start/end (u64 BE) in the in-RAM DTB
+/// copy so the kernel unpacks the initramfs from the loader window.
+/// Panics if /chosen or either property is absent, or a property is not u64.
+fn patch_chosen_initrd(dtb: &mut [u8], start: u64, end: u64) {
+    fn be32(b: &[u8], o: usize) -> u32 {
+        u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    assert!(dtb.len() >= 40, "DTB too small for FDT header");
+    assert_eq!(be32(dtb, 0), 0xd00dfeed, "bad FDT magic");
+    let off_struct = be32(dtb, 8) as usize;
+    let off_strings = be32(dtb, 12) as usize;
+    let mut pos = off_struct;
+    let mut path: Vec<String> = Vec::new();
+    let mut patched = 0;
+    while pos + 4 <= off_strings {
+        match be32(dtb, pos) {
+            1 => {
+                let name_start = pos + 4;
+                let name_end = dtb[name_start..off_strings]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map(|i| name_start + i)
+                    .expect("unterminated FDT node name");
+                path.push(String::from_utf8_lossy(&dtb[name_start..name_end]).into_owned());
+                pos = name_start + ((name_end - name_start + 4) / 4) * 4;
+            }
+            2 => {
+                path.pop();
+                pos += 4;
+            }
+            3 => {
+                let len = be32(dtb, pos + 4) as usize;
+                let nameoff = be32(dtb, pos + 8) as usize;
+                let prop_start = off_strings + nameoff;
+                let prop_end = dtb[prop_start..]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map(|i| prop_start + i)
+                    .expect("unterminated FDT property name");
+                let prop = String::from_utf8_lossy(&dtb[prop_start..prop_end]).into_owned();
+                let val_off = pos + 12;
+                if path.len() == 2 && path[1] == "chosen"
+                    && (prop == "linux,initrd-start" || prop == "linux,initrd-end")
+                {
+                    assert_eq!(len, 8, "initrd prop is not u64");
+                    let v = if prop == "linux,initrd-start" { start } else { end };
+                    dtb[val_off..val_off + 8].copy_from_slice(&v.to_be_bytes());
+                    patched += 1;
+                }
+                pos = val_off + ((len + 3) / 4) * 4;
+            }
+            4 => pos += 4,
+            9 => break,
+            t => panic!("unknown FDT token"),
+        }
+    }
+    assert_eq!(patched, 2, "patched less than 2 initrd props in /chosen");
+    println!("[boot] Patched /chosen initrd range to {start:#x}..{end:#x}");
+}
+
 fn pid1_marker_seen(console_bytes: &[u8]) -> bool {
     [PID1_MARKER, M3_PID1_MARKER].iter().any(|marker| {
         console_bytes
@@ -274,12 +334,17 @@ fn main() {
 
         // Initrd (Shelf Job 2, 2026-10-05): Track B QEMU layout.
         // - Initramfs CPIO at 0x4800_0000 (INITRD_LOAD_ADDR)
-        // - DTB at 0x4820_0000 (DTB_LOAD_ADDR, moved from 0x4800_0000)
+        // - DTB at 0x4B40_0000 (DTB_LOAD_ADDR, T759: moved from 0x4820_0000 so the
+        //   initrd window is 0x4800_0000..0x4B40_0000 = 54,525,952 B, fitting the
+        //   53,753,325 B contract CPIO with 772,627 B margin)
         // - Kernel Image at 0x4008_0000 (unchanged)
-        // Non-overlapping: kernel ends at 0x4168_1200, initrd is 6656 bytes,
-        // DTB is 1501 bytes. All clear of each other and framebuffer (0x7F00_0000).
+        // Non-overlapping: kernel ends at 0x4168_1200, initrd ends 0x4B34_35ED,
+        // DTB is 2049 bytes at 0x4B40_0000, guest SP moved to 0x4C00_0000 (was
+        // 0x4830_0000, inside the widened window). All clear of each other and
+        // framebuffer (0x7F00_0000).
         const INITRD_LOAD_ADDR: u64 = RAM_BASE + 0x0800_0000; // 0x4800_0000
-        const DTB_LOAD_ADDR: u64 = RAM_BASE + 0x0820_0000; // 0x4820_0000
+        const DTB_LOAD_ADDR: u64 = RAM_BASE + 0x0B40_0000; // 0x4B40_0000 (T759: widened initrd window 0x4800_0000..0x4B40_0000 = 54,525,952 B for the 53,753,325 B contract CPIO)
+        let mut initrd_range: Option<(u64, u64)> = None;
         if let Some(ref initrd_p) = initrd_path {
             let initrd_bytes = fs::read(initrd_p).expect("failed to read initrd");
             let off = (INITRD_LOAD_ADDR - RAM_BASE) as usize;
@@ -294,6 +359,10 @@ fn main() {
                 "initrd overlaps DTB region"
             );
             ram[off..off + initrd_bytes.len()].copy_from_slice(&initrd_bytes);
+            initrd_range = Some((
+                INITRD_LOAD_ADDR,
+                INITRD_LOAD_ADDR + initrd_bytes.len() as u64,
+            ));
             println!(
                 "[boot] Loaded initrd ({} bytes) at {INITRD_LOAD_ADDR:#x}",
                 initrd_bytes.len()
@@ -322,6 +391,13 @@ fn main() {
             let ram = &mut orch.machine_mut().ram;
             assert!(off + dtb_bytes.len() <= ram.len(), "DTB does not fit in RAM");
             ram[off..off + dtb_bytes.len()].copy_from_slice(dtb_bytes);
+            // T759: the contract DTB bakes in initrd [0x110000000, 0x1133435ed),
+            // outside the 1 GiB guest RAM. Rewrite /chosen in the RAM copy so the
+            // kernel looks at the loader window instead. (QEMU rewrites this
+            // range at load; run_kernel never did - see the DTB open item.)
+            if let Some((start, end)) = initrd_range {
+                patch_chosen_initrd(&mut ram[off..off + dtb_bytes.len()], start, end);
+            }
             orch.machine_mut().cpu[0].regs[0] = DTB_LOAD_ADDR;
             println!(
                 "[boot] Loaded DTB ({} bytes) at {DTB_LOAD_ADDR:#x}, x0 set",
