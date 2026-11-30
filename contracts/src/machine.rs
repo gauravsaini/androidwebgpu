@@ -947,10 +947,13 @@ mod tests {
             (40, SysReg::CntpTvalEl0),
             (42, SysReg::Fpcr),
             (44, SysReg::OsdlrEl1),
+            // T781b: TPIDR_EL0 / TPIDRRO_EL0 are persistent now.
+            (140, SysReg::TpidrEl0),
+            (141, SysReg::TpidrroEl0),
         ] {
             assert_eq!(SysRegs::from_index(idx), Some(reg));
         }
-        assert_eq!(SysRegs::from_index(140), None);
+        assert_eq!(SysRegs::from_index(142), None);
     }
 
     #[test]
@@ -1003,9 +1006,12 @@ mod tests {
             (133, SysReg::LorcEl1),
             (134, SysReg::PmccntrEl0),
             (135, SysReg::ZcrEl1),
+            // T781b: TPIDR_EL0 / TPIDRRO_EL0 are persistent now.
+            (140, SysReg::TpidrEl0),
+            (141, SysReg::TpidrroEl0),
         ] {
             assert_eq!(SysRegs::from_index(idx), Some(reg));
         }
-        assert_eq!(SysRegs::from_index(140), None);
+        assert_eq!(SysRegs::from_index(142), None);
     }
 }
