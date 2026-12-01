@@ -750,6 +750,52 @@ impl Orchestrator {
             self.advance_pc(pc);
             return Some(Ok(()));
         }
+        // FCVTPS / FCVTPU / FCVTMS / FCVTMU (T782 Step 1c build #2,
+        // Lane 5): rmode==1 (toward +inf) / rmode==2 (toward -inf),
+        // op3==0/1, sub6==0x00 — the same shape as FCVTZS/ZU (rmode==3).
+        // FRINT* share rmode 1/2 but have op3 4-7 and sub6 0x10/0x30, so
+        // they do not match. Rust / +  saturates and
+        // maps NaN to 0, matching ARM, the same way the rmode==3 arm
+        // already does. Sweep word 0x9e29000a (fcvtpu x10, s0, linker64
+        // libcxx hash-table routine at 0x6be2c, 52 static instances).
+        if rmode == 1 || rmode == 2 {
+            let is_unsigned = match op3 {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            if sub6 != 0x00 {
+                return None;
+            }
+            let (fbits, is_f64) = if is_d {
+                (self.machine.cpu[0].qregs[rn][0], true)
+            } else {
+                (self.machine.cpu[0].qregs[rn][0] as u32 as u64, false)
+            };
+            // Round first, then saturate at the DESTINATION width (sf).
+            let val: u64 = if is_f64 {
+                let f = f64::from_bits(fbits);
+                let r = if rmode == 1 { f.ceil() } else { f.floor() };
+                match (is_unsigned, sf) {
+                    (false, true) => r as i64 as u64,
+                    (false, false) => r as i32 as i64 as u64,
+                    (true, true) => r as u64,
+                    (true, false) => r as u32 as u64,
+                }
+            } else {
+                let f = f32::from_bits(fbits as u32);
+                let r = if rmode == 1 { f.ceil() } else { f.floor() };
+                match (is_unsigned, sf) {
+                    (false, true) => r as i64 as u64,
+                    (false, false) => r as i32 as i64 as u64,
+                    (true, true) => r as u64,
+                    (true, false) => r as u32 as u64,
+                }
+            };
+            self.write_gp(rd, val, sf);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
         if rmode != 0 {
             return None;
         }
@@ -956,6 +1002,55 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // UMOV (T782 Step 1c build #2): U=0, bit21=0, opc5=0x07,
+        // bit10=1. Copies one lane of Vn to a GP register,
+        // zero-extended. Xd form (Q=1) takes D lanes only; Wd form
+        // (Q=0) takes B/H/S lanes. Sweep word 0x4e083c01 (mov x1,
+        // v0.d[0], __dl___strrchr_aarch64). ZIP1 shares opc5==0x07
+        // but has bit10==0, so it does not collide.
+        if u == 0 && b21 == 0 && opc5 == 0x07 && b10 == 1 {
+            let imm5 = (word >> 16) & 0x1F;
+            let (esz, idx) = match Self::imm5_esz_idx(imm5) {
+                Some(v) => v,
+                None => return None,
+            };
+            if (q && esz != 64) || (!q && esz == 64) {
+                return None;
+            }
+            let val = lane(self.q128(rn), esz, idx);
+            self.write_gp(rd, val, q);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SMOV (T782 Step 1c build #2): U=0, bit21=0, opc5=0x05,
+        // bit10=1. Sign-extended lane to a GP register. Xd takes
+        // B/H/S lanes; Wd takes B/H lanes (a 32-bit lane to Wd is
+        // just UMOV, so the assembler rejects it). Bit21 is 0 for
+        // SMOV (same as UMOV); opc5 separates the two.
+        if u == 0 && b21 == 0 && opc5 == 0x05 && b10 == 1 {
+            let imm5 = (word >> 16) & 0x1F;
+            let (esz, idx) = match Self::imm5_esz_idx(imm5) {
+                Some(v) => v,
+                None => return None,
+            };
+            if esz == 64 || (!q && esz == 32) {
+                return None;
+            }
+            let raw = lane(self.q128(rn), esz, idx);
+            let val: u64 = match (esz, q) {
+                (8, true) => (raw as u8 as i8) as i64 as u64,
+                (8, false) => (raw as u8 as i8) as i32 as i64 as u64,
+                (16, true) => (raw as u16 as i16) as i64 as u64,
+                (16, false) => (raw as u16 as i16) as i32 as i64 as u64,
+                (32, true) => (raw as u32 as i32) as i64 as u64,
+                _ => return None,
+            };
+            self.write_gp(rd, val, q);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // ADD (vector): U=0, bit21=1, opc5=0x10, bit10=1. Per-lane
         // wrapping add, no flags. (SUB is U=1 and stays unclaimed.)
         if u == 0 && b21 == 1 && opc5 == 0x10 && b10 == 1 {
@@ -1104,6 +1199,162 @@ impl Orchestrator {
                 (1u64 << esz) - 1
             };
             self.set_q128(rd, (sum & mask) as u128);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // UADDLV / SADDLV (T782 Step 1c build #2): bit21=1,
+        // opc5=0x07, bit10=0, bits[20:16]==0b10000. Widening
+        // across-lanes add: H<-8b, S<-16b, D<-32b; the sums always fit
+        // the doubled width, so no saturation is needed. Sweep word
+        // 0x2e303800 (uaddlv h0, v0.8b, linker64 popcount idiom in
+        // soinfo::prelink_image). FMAXV/FMINV share the class but use
+        // opc5==0x1F; CMHS uses opc5==0x07 with bit10==1.
+        if b21 == 1 && opc5 == 0x07 && b10 == 0 && rm == 0b10000 {
+            let esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & dmask;
+            let dmask2: u64 = if esz == 32 {
+                u64::MAX
+            } else {
+                (1u64 << (2 * esz)) - 1
+            };
+            let val: u64 = if u == 1 {
+                let mut sum: u64 = 0;
+                for i in 0..nlanes {
+                    sum = sum.wrapping_add(lane(src, esz, i));
+                }
+                sum & dmask2
+            } else {
+                let mut sum: i64 = 0;
+                for i in 0..nlanes {
+                    let v = lane(src, esz, i);
+                    let sv: i64 = match esz {
+                        8 => (v as u8 as i8) as i64,
+                        16 => (v as u16 as i16) as i64,
+                        _ => (v as u32 as i32) as i64,
+                    };
+                    sum = sum.wrapping_add(sv);
+                }
+                (sum as u64) & dmask2
+            };
+            self.set_q64(rd, val);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SHLL / SHLL2 (T782 Step 1c build #2): U=1, bit21=1,
+        // opc5=0x07, bit10=0, bits[20:16]==0b00001. Widen then shift
+        // left by the source element size (the shift is implicit:
+        // class 0x0E carries no immediate field, GAS accepts only
+        // #8/#16/#32). Q selects the source half; dest is always
+        // the full 128-bit Vd. UADDLV shares opc5 but has
+        // rm==0b10000; XTN has opc5==0x05; CMHS has bit10==1.
+        // U=0 stays unclaimed.
+        if ((word >> 31) & 1) == 0 && u == 1 && b21 == 1 && opc5 == 0x07 && b10 == 0 && rm == 0b00001 {
+            let src_esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let dst_esz = src_esz * 2;
+            let shift = src_esz;
+            let src = self.q128(rn);
+            let half: u128 = if q { src >> 64 } else { src & 0xFFFF_FFFF_FFFF_FFFF };
+            let nlanes = 128 / dst_esz as usize;
+            let dmask2: u64 = if dst_esz == 64 { u64::MAX } else { (1u64 << dst_esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(half, src_esz, i);
+                res = set_lane(res, dst_esz, i, (v << shift) & dmask2);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // XTN / XTN2 (T782 Step 1c build #2): U=0, bit21=1,
+        // opc5=0x05, bit10=0, bits[20:16]==0b00001. Narrow: each
+        // source lane truncates to half width. The source is the
+        // full 128-bit Vn (same shape as SHRN in fp_shift_imm);
+        // Q=0 writes the low 64 bits (upper zeroed), Q=1 writes
+        // the high 64 bits (low half preserved). SQXTN/UQXTN have
+        // opc5==0x0C; SQXTUN has U=1; SHLL has opc5==0x07.
+        if ((word >> 31) & 1) == 0 && u == 0 && b21 == 1 && opc5 == 0x05 && b10 == 0 && rm == 0b00001 {
+            let src_esz = match size {
+                0 => 16u32,
+                1 => 32,
+                2 => 64,
+                _ => return None,
+            };
+            let dst_esz = src_esz / 2;
+            let src = self.q128(rn);
+            let nlanes = 128 / src_esz as usize;
+            let dmask2: u64 = if dst_esz == 32 { u64::MAX } else { (1u64 << dst_esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, src_esz, i) & dmask2;
+                res = set_lane(res, dst_esz, i, v);
+            }
+            if q {
+                let lo = self.machine.cpu[0].qregs[rd][0];
+                self.set_q128(rd, lo as u128 | ((res as u128) << 64));
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // UMAXV / UMINV / SMAXV / SMINV (T782 Step 1c build #2):
+        // bit21=1, opc5=0x15, bit10=0, bits[20:16]==0b10000 (MAX) /
+        // 0b10001 (MIN); U=1 unsigned, U=0 signed. Dest element =
+        // source element (B/H/S only; size==3 has no valid form).
+        // UMINP uses opc5==0x15 with bit10==1, so it does not collide.
+        if b21 == 1 && opc5 == 0x15 && b10 == 0 && (rm == 0b10000 || rm == 0b10001) {
+            let esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & dmask;
+            let is_max = rm == 0b10000;
+            let emask: u64 = if esz == 32 {
+                u64::MAX
+            } else {
+                (1u64 << esz) - 1
+            };
+            let val: u64 = if u == 1 {
+                let mut best = lane(src, esz, 0);
+                for i in 1..nlanes {
+                    let v = lane(src, esz, i);
+                    best = if is_max { best.max(v) } else { best.min(v) };
+                }
+                best & emask
+            } else {
+                let sext = |v: u64| -> i64 {
+                    match esz {
+                        8 => (v as u8 as i8) as i64,
+                        16 => (v as u16 as i16) as i64,
+                        _ => (v as u32 as i32) as i64,
+                    }
+                };
+                let mut best = sext(lane(src, esz, 0));
+                for i in 1..nlanes {
+                    let v = sext(lane(src, esz, i));
+                    best = if is_max { best.max(v) } else { best.min(v) };
+                }
+                (best as u64) & emask
+            };
+            self.set_q64(rd, val);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1363,6 +1614,32 @@ impl Orchestrator {
         if is_shrn && esz > 32 {
             return None;
         }
+        // UXTL / UXTL2 (T782 Step 1c build #2): U=1, opc5=0x14,
+        // immb==0, immh in {1,2}. Zero-extend widening: the low
+        // half (Q=0) or high half (Q=1) of Vn widens to the full
+        // 128-bit Vd. SXTL/SXTL2 are U=0 and stay unclaimed. The
+        // guard is exactly the oracle doc mask
+        // (word & 0xAF20A400) == 0x2F00A400 (bit21==0, so immh==4
+        // /.2d is NOT claimed: the doc collision-checked .8h/.4s
+        // only; .2d defers to Build 2b). Live wall: 0x6f08a786
+        // (uxtl2 v6.8h, v28.16b) at 0x400cec in glibc sha256_block
+        // (Step 3 rerun 14:37).
+        if ((word >> 31) & 1) == 0 && u == 1 && opc5 == 0x14 && immb == 0 && (immh == 1 || immh == 2) {
+            let src_esz = esz;
+            let dst_esz = esz * 2;
+            let src = self.q128(rn);
+            let half: u128 = if q { src >> 64 } else { src & 0xFFFF_FFFF_FFFF_FFFF };
+            let nlanes = 128 / dst_esz as usize;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(half, src_esz, i);
+                res = set_lane(res, dst_esz, i, v);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         let shift: u32 = match (u, opc5) {
             (0, 0x0A) => {
                 // SHL: shift = imm - esize.

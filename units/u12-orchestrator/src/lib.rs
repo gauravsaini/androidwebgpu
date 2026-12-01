@@ -10572,7 +10572,326 @@ mod tests {
         );
     }
 
+        #[test]
+    fn t782_step1c_b2_uaddlv() {
+        // V-UADD-1: uaddlv h0, v0.8b, bytes 1..8 -> 36.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e303800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0807060504030201, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [36, 0]);
+        // V-UADD-2: 8x 0xFF -> 2040.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e303800);
+        o.machine_mut().cpu[0].qregs[0] = [0xFFFF_FFFF_FFFF_FFFF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [2040, 0]);
+        // V-UADD-3 (replacement: the doc input is unphysical for .16b
+        // lanes; bytes 1..16 sum to 136, verified by construction).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e303800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0807060504030201, 0x100F0E0D0C0B0A09];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [136, 0]);
+        // V-UADD-4: uaddlv s0, v0.4h [0x1234, 1, 0xFFFF, 0x8000] -> 102964.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e703800);
+        o.machine_mut().cpu[0].qregs[0] = [0x8000_FFFF_0001_1234, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x19234, 0]);
+        // Negatives: FMAXV (opc5 0x1F) and size==3 must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e30f800);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2ef03800);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
     #[test]
+    fn t782_step1c_b2_fcvt_round() {
+        // V-FC-01: fcvtpu x10, s0, 1.5 -> 2.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(1.5f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 2);
+        // V-FC-02: -1.5 -> 0 (ceil -1 saturates).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(-1.5f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0);
+        // V-FC-06: 123456.75 -> 123457.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(123456.75f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 123457);
+        // V-FC-07: 1e19 -> 9999999980506447872.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(1e19f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 9999999980506447872);
+        // V-FC-08: 1.9e19 -> u64::MAX (saturated).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(1.9e19f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], u64::MAX);
+        // V-FC-09: +inf -> u64::MAX.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(f32::INFINITY).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], u64::MAX);
+        // V-FC-10: -inf -> 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(f32::NEG_INFINITY).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0);
+        // V-FC-11: NaN -> 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(f32::NAN).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0);
+        // V-FC-12: -0.0 -> 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(-0.0f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0);
+        // fcvtpu w10, s0: 3.7 -> 4.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1e29000a);
+        o.machine_mut().cpu[0].qregs[0] = [(3.7f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 4);
+        // fcvtpu x10, d0: 2.25 -> 3.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e69000a);
+        o.machine_mut().cpu[0].qregs[0] = [(2.25f64).to_bits(), 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 3);
+        // fcvtps x10, s0: -1.5 -> -1.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e28000a);
+        o.machine_mut().cpu[0].qregs[0] = [(-1.5f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0xFFFF_FFFF_FFFF_FFFF);
+        // fcvtmu x10, s0: 1.5 -> 1.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e31000a);
+        o.machine_mut().cpu[0].qregs[0] = [(1.5f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 1);
+        // fcvtms x10, s0: -1.5 -> -2.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9e30000a);
+        o.machine_mut().cpu[0].qregs[0] = [(-1.5f32).to_bits() as u64, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0xFFFF_FFFF_FFFF_FFFE);
+        // Negatives: FRINTP / FRINTZ must halt (not claimed by FCVT).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1e24c000);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1e25c000);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782_step1c_b2_umov_smov() {
+        // V-UMOV-1: mov x10, v17.d[0].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e083e2a);
+        o.machine_mut().cpu[0].qregs[17] = [0x1111_1111_2222_2222, 0x3333_3333_4444_4444];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0x1111_1111_2222_2222);
+        // V-UMOV-2: mov x11, v17.d[1].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e183e2b);
+        o.machine_mut().cpu[0].qregs[17] = [0x1111_1111_2222_2222, 0x3333_3333_4444_4444];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[11], 0x3333_3333_4444_4444);
+        // V-UMOV-3: mov x1, v0.d[0].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e083c01);
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[1], 0xAAAA_BBBB_CCCC_DDDD);
+        // SMOV x3, v0.s[1]: 0xFFFF0000 as i32 -> sign-extended.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e0c2c03);
+        o.machine_mut().cpu[0].qregs[0] = [0xFFFF_0000_0000_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[3], 0xFFFF_FFFF_FFFF_0000);
+        // SMOV w4, v0.h[2]: 0xFFFF as i16 -> -1. h[2] is bits[47:32],
+        // so the 0xFFFF sits at bits[47:32], not bits[63:48].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e0a2c04);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_FFFF_0000_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[4], 0xFFFF_FFFF);
+        // Negatives: UMOV Q=0/esz64 and SMOV esz64 must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e083c01);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e082c03);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782_step1c_b2_umaxmin() {
+        // v0 bytes (lane 0 first): FB 03 FF 07 01 02 03 04 01 02 03 04 05 06 07 08.
+        // UMAXV .8b -> 255; UMINV .16b -> 1; SMAXV .8b -> 7; SMINV .8b -> -5.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e30a800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0403_0201_07FF_03FB, 0x0807_0605_0403_0201];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [255, 0]);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e31a800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0403_0201_07FF_03FB, 0x0807_0605_0403_0201];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [1, 0]);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e30a800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0403_0201_07FF_03FB, 0x0807_0605_0403_0201];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [7, 0]);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e31a800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0403_0201_07FF_03FB, 0x0807_0605_0403_0201];
+        t781b_step(&mut o);
+        // SMINV writes the 8-bit lane value (0xFB), rest zeroed:
+        // same scalar-result rule as ADDV/UADDLV, not sign-extended.
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFB, 0]);
+        // Negative: FMAXV must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e30f800);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782_step1c_b2_uxtl_shll() {
+        // V-UX-1: uxtl2 v6.8h, v28.16b (live wall word 0x6f08a786).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f08a786);
+        o.machine_mut().cpu[0].qregs[28] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[6], [0x000B_000A_0009_0008, 0x000F_000E_000D_000C]);
+        // V-UX-2: uxtl v28.8h, v28.8b.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f08a79c);
+        o.machine_mut().cpu[0].qregs[28] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[28], [0x0003_0002_0001_0000, 0x0007_0006_0005_0004]);
+        // V-UX-3: shll2 v5.8h, v30.16b, #8.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e213bc5);
+        o.machine_mut().cpu[0].qregs[30] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0x0B00_0A00_0900_0800, 0x0F00_0E00_0D00_0C00]);
+        // V-UX-4: shll v30.8h, v30.8b, #8.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e213bde);
+        o.machine_mut().cpu[0].qregs[30] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[30], [0x0300_0200_0100_0000, 0x0700_0600_0500_0400]);
+        // V-UX-5: uxtl2 v17.4s, v6.8h.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f10a4d1);
+        o.machine_mut().cpu[0].qregs[6] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[17], [0x0000_0B0C_0000_090A, 0x0000_0F10_0000_0D0E]);
+        // V-UX-6: uxtl v6.4s, v6.4h.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f10a4c6);
+        o.machine_mut().cpu[0].qregs[6] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[6], [0x0000_0304_0000_0102, 0x0000_0708_0000_0506]);
+        // V-UX-7: shll2 v18.4s, v26.8h, #16 (v26 carries the v6 lanes).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e613b52);
+        o.machine_mut().cpu[0].qregs[26] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[18], [0x0B0C_0000_090A_0000, 0x0F10_0000_0D0E_0000]);
+        // Newly as-verified: shll v18.4s, v26.4h, #16 (0x2e613b52).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e613b52);
+        o.machine_mut().cpu[0].qregs[26] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[18], [0x0304_0000_0102_0000, 0x0708_0000_0506_0000]);
+        // Negatives: SXTL (U=0) and SHLL size==3 must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f08a786);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2ee13820);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782_step1c_b2_ld1() {
+        // V-LD1-1: ld1 {v1.16b-v2.16b}, [x2], #32 (strrchr word).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4cdfa041);
+        {
+            let m = o.machine_mut();
+            m.cpu[0].regs[2] = T781B_USP;
+            let s = (T781B_USP - RAM_BASE) as usize;
+            for i in 0..32usize {
+                m.ram[s + i] = i as u8;
+            }
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908]);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918]);
+        assert_eq!(o.machine().cpu[0].regs[2], T781B_USP + 32);
+        // V-LD1-2: ld1 {v1.16b}, [x2], #16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4cdf7041);
+        {
+            let m = o.machine_mut();
+            m.cpu[0].regs[2] = T781B_USP;
+            let s = (T781B_USP - RAM_BASE) as usize;
+            for i in 0..32usize {
+                m.ram[s + i] = i as u8;
+            }
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908]);
+        assert_eq!(o.machine().cpu[0].regs[2], T781B_USP + 16);
+    }
+
+    #[test]
+    fn t782_step1c_b2_add_xtn() {
+        // V-T3-01: add v0.2d, v0.2d, v1.2d (regression: Lane 2 ADD).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ee18400);
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_1111_2222_2222, 0xFFFF_FFFF_FFFF_FFFF];
+        o.machine_mut().cpu[0].qregs[1] = [1, 1];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x1111_1111_2222_2223, 0]);
+        // V-T3-02: add v0.4s, v2.4s, v0.4s.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea08440);
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0002_0000_0001, 0x0000_0004_0000_0003];
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0014_0000_000A, 0x0000_0028_0000_001E];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0016_0000_000B, 0x0000_002C_0000_0021]);
+        // V-T3-02 overflow: [0xFFFFFFFF, 0x80000000, 0, 5] + [1, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFB].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea08440);
+        o.machine_mut().cpu[0].qregs[2] = [0x8000_0000_FFFF_FFFF, 0x0000_0005_0000_0000];
+        o.machine_mut().cpu[0].qregs[0] = [0x8000_0000_0000_0001, 0xFFFF_FFFB_FFFF_FFFF];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0, 0x0000_0000_FFFF_FFFF]);
+        // V-T3-03: add v1.4s, v3.4s, v1.4s.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea18461);
+        o.machine_mut().cpu[0].qregs[3] = [0x0000_0200_0000_0100, 0x0000_0400_0000_0300];
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0002_0000_0001, 0x0000_0004_0000_0003];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0000_0202_0000_0101, 0x0000_0404_0000_0303]);
+        // V-T3-04: add v0.2s, v0.2s, v12.2s (Q=0).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0eac8400);
+        o.machine_mut().cpu[0].qregs[0] = [0xFFFF_FFFF_7FFF_FFFF, 0];
+        o.machine_mut().cpu[0].qregs[12] = [0x0000_0001_0000_0001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0000_8000_0000, 0]);
+        // V-ADD-S: add v7.4s, v16.4s, v16.4s (strrchr word).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4eb08607);
+        o.machine_mut().cpu[0].qregs[16] = [0x4010_4010_4010_4010, 0x4010_4010_4010_4010];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[7], [0x8020_8020_8020_8020, 0x8020_8020_8020_8020]);
+        // V-T3-05: xtn v0.8b, v0.8h.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e212800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x100E_0C0A_0806_0402, 0]);
+        // XTN2 v0.16b, v0.8h: high half narrowed, low half preserved.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e212800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0708_0506_0304_0102, 0x100E_0C0A_0806_0402]);
+    }
+
+    #[test]
+    fn t782_step1c_b2_addp() {
+        // V-ADDP-1..4 chained (regression: ADDP landed in build #1).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e24bc63);
+        o.machine_mut().cpu[0].qregs[3] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        o.machine_mut().cpu[0].qregs[4] = [0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918];
+        o.machine_mut().cpu[0].qregs[5] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        o.machine_mut().cpu[0].qregs[6] = [0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918];
+        t781b_write_words(&mut o, T781B_CODE, &[0x4e24bc63, 0x4e26bca5, 0x4e25bc71, 0x4e25be31]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x1F1B_1713_0F0B_0703, 0x3D39_3531_2D29_2521]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0x1F1B_1713_0F0B_0703, 0x3D39_3531_2D29_2521]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[17], [0x7666_5646_3A2A_1A0A, 0x7666_5646_3A2A_1A0A]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[17], [0xDC9C_6424_DC9C_6424, 0x7666_5646_3A2A_1A0A]);
+    }
+
+#[test]
     fn t781c_v15_scalar_fp_arithmetic() {
         // V15: scalar FP arithmetic (spec §7 vectors). NZCV is read
         // from the top nibble of pstate (N=8,Z=4,C=2,V=1).
@@ -10686,8 +11005,10 @@ mod tests {
         );
         assert!(o.halted().is_some());
         // Gap ops (second pass, survey-driven) also halt today:
-        // UMOV, TBL, LD1R, LD2 are not claimed as real arms.
-        for word in [0x0E01_3C20u32, 0x4E02_0020, 0x4D40_C803, 0x4C40_8000] {
+        // TBL, LD1R, LD2 are not claimed as real arms. UMOV was
+        // removed from this list: build #2 implements it
+        // (as-verified: umov w0, v1.b[0] assembles to 0x0e013c20).
+        for word in [0x4E02_0020u32, 0x4D40_C803, 0x4C40_8000] {
             let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
             let outcome = o.step_vcpu();
             assert!(
