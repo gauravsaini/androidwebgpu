@@ -80,6 +80,18 @@ pub fn is_fp_simd_word(word: u32) -> bool {
     if (word & 0x7F80_0000) == 0x1E00_0000 {
         return true;
     }
+    // T782 Step 1c build #4: FP 3-source (FMADD/FMSUB/FNMADD/FNMSUB,
+    // top byte 0x1F) and scalar by-element (FMUL, top byte 0x5F; the
+    // U=1 twin 0x7F is included so the dispatch can decline it loud
+    // rather than mis-route it). The scalar-shift class shares
+    // 0x5F/0x7F but is NOT implemented (SHL-scalar stays a trap);
+    // exec declines it.
+    if (word & 0xFF00_0000) == 0x1F00_0000
+        || (word & 0xFF00_0000) == 0x5F00_0000
+        || (word & 0xFF00_0000) == 0x7F00_0000
+    {
+        return true;
+    }
     // AdvSIMD three-register-same / one-source class (CNT/ADDV/CMEQ/CMHS/
     // UMAXP/UMINP/DUP-element/UZP/ZIP/logic/EXT): bit31==0, bits[28:24]
     // == 01110. Also matches DUP-general (§24) — exec declines it.
@@ -101,9 +113,12 @@ pub fn is_fp_simd_word(word: u32) -> bool {
         return true;
     }
     // LD1R / LD1 (single structure, T782 Step 1c build #3):
-    // bits[29:24]==001101, bit21==0. The multi-structure mask above
-    // excludes this class by the class bits (assembler-verified).
-    if (word & 0xBF20_0000) == 0x0D00_0000 {
+    // bits[29:24]==001101. Build #4 widens the mask to the whole
+    // class (bit21 is part of the register-count encoding: LD2/LD4
+    // and LD2R/LD4R have bit21==1, so the old mask's bit21==0 pin
+    // excluded them). The multi-structure mask above excludes this
+    // class by the class bits (assembler-verified).
+    if (word & 0xBF00_0000) == 0x0D00_0000 {
         return true;
     }
     // AdvSIMD scalar copy class (DUP scalar element): bits[28:24] ==
@@ -115,6 +130,12 @@ pub fn is_fp_simd_word(word: u32) -> bool {
     // LDP/STP D pairs: top byte 0x6C/0x6D (bits[31:30]==01, V==1).
     // Q pairs are 0xAC/0xAD and stay on the U2 path.
     if (word & 0xFF00_0000) == 0x6C00_0000 || (word & 0xFF00_0000) == 0x6D00_0000 {
+        return true;
+    }
+    // LDP/STP S pairs (T782 Step 1c build #4): top byte 0x2C/0x2D.
+    // STNP-S (bit24==0, bit23==0) is the non-temporal form and is
+    // handled by fp_ldp_stp_s.
+    if (word & 0xFF00_0000) == 0x2C00_0000 || (word & 0xFF00_0000) == 0x2D00_0000 {
         return true;
     }
     // No CAS/LSE arms (expert #34): zero inline sites in either Bionic
@@ -277,6 +298,18 @@ fn set_lane(v: u128, esize: u32, i: usize, x: u64) -> u128 {
 #[inline]
 fn esize_of(size: u32) -> u32 {
     8 << size
+}
+
+/// Sign-extend the low `esize` bits of `v` to i64. `v` must already be
+/// masked to `esize` bits (as `lane` returns). Build #4 (SMAX/SMIN,
+/// widening SUBL, SSHLL).
+#[inline]
+fn sext(v: u64, esize: u32) -> i64 {
+    if esize >= 64 {
+        v as i64
+    } else {
+        ((v << (64 - esize)) as i64) >> (64 - esize)
+    }
 }
 
 /// AdvSIMD modified-immediate 64-bit expansion (MOVI .2d / MOVI d):
@@ -493,6 +526,20 @@ impl Orchestrator {
                 return Some(r);
             }
         }
+        // T782 Step 1c build #4: FP 3-source (FMADD/FMSUB/FNMADD/
+        // FNMSUB, top byte 0x1F) and scalar by-element (FMUL, top
+        // bytes 0x5F/0x7F). The scalar-shift class shares 0x5F/0x7F;
+        // fp_scalar_byelem declines it (loud halt).
+        if (word & 0xFF00_0000) == 0x1F00_0000 {
+            if let Some(r) = self.fp_scalar_3src(word, pc) {
+                return Some(r);
+            }
+        }
+        if (word & 0xFF00_0000) == 0x5F00_0000 || (word & 0xFF00_0000) == 0x7F00_0000 {
+            if let Some(r) = self.fp_scalar_byelem(word, pc) {
+                return Some(r);
+            }
+        }
         // AdvSIMD three-register-same / one-source class.
         if (word & 0x8000_0000) == 0 && (word >> 24) & 0x1F == 0x0E {
             if let Some(r) = self.fp_simd_3reg(word, pc) {
@@ -502,6 +549,11 @@ impl Orchestrator {
         // AdvSIMD shift-by-immediate class.
         if (word & 0x8000_0000) == 0 && (word >> 24) & 0x1F == 0x0F {
             if let Some(r) = self.fp_shift_imm(word, pc) {
+                return Some(r);
+            }
+            // T782 Step 1c build #4: vector by-element (FMUL).
+            // fp_shift_imm declines b10==0 words, so they fall here.
+            if let Some(r) = self.fp_byelem(word, pc) {
                 return Some(r);
             }
         }
@@ -518,8 +570,11 @@ impl Orchestrator {
         }
         // LD1R / LD1 single-structure (T782 Step 1c build #3; bit22
         // is L, so loads go to fp_ld1r / fp_ld1_single; ST1R/ST1
-        // decline inside those functions and fall through).
-        if (word & 0xBF20_0000) == 0x0D00_0000 {
+        // decline inside those functions and fall through). Build #4:
+        // stores go to fp_st1_single; the mask is widened (bit21 is
+        // part of the register-count encoding, so LD2/LD4 and
+        // LD2R/LD4R have bit21==1).
+        if (word & 0xBF00_0000) == 0x0D00_0000 {
             if (word >> 22) & 1 == 1 {
                 if let Some(r) = self.fp_ld1r(word, pc) {
                     return Some(r);
@@ -527,6 +582,8 @@ impl Orchestrator {
                 if let Some(r) = self.fp_ld1_single(word, pc) {
                     return Some(r);
                 }
+            } else if let Some(r) = self.fp_st1_single(word, pc) {
+                return Some(r);
             }
         }
         // AdvSIMD scalar copy (DUP scalar element, class 0x1E).
@@ -542,10 +599,26 @@ impl Orchestrator {
             if let Some(r) = self.fp_addp_scalar(word, pc) {
                 return Some(r);
             }
+            // Build #4: FCVTZS/FCVTZU (scalar, integer, FP dest) and
+            // FADDP (scalar). fp_scalar_cvt declines them (Rm==1 is
+            // UCVTF/SCVTF; FADDP has Rm==16; FCVTZS/ZU has opc5==0x17
+            // with size==2/3).
+            if let Some(r) = self.fp_scalar_fcvt(word, pc) {
+                return Some(r);
+            }
+            if let Some(r) = self.fp_faddp_scalar(word, pc) {
+                return Some(r);
+            }
         }
         // LDP / STP D pairs.
         if (word & 0xFF00_0000) == 0x6C00_0000 || (word & 0xFF00_0000) == 0x6D00_0000 {
             if let Some(r) = self.fp_ldp_stp_d(word, pc) {
+                return Some(r);
+            }
+        }
+        // LDP / STP S pairs (T782 Step 1c build #4).
+        if (word & 0xFF00_0000) == 0x2C00_0000 || (word & 0xFF00_0000) == 0x2D00_0000 {
+            if let Some(r) = self.fp_ldp_stp_s(word, pc) {
                 return Some(r);
             }
         }
@@ -647,6 +720,59 @@ impl Orchestrator {
         let rn = ((word >> 5) & 0x1F) as usize;
         let rm = ((word >> 16) & 0x1F) as usize;
         let rd = (word & 0x1F) as usize;
+        // Fixed-point FCVTZS / FCVTZU (T782 Step 1c build #4): the
+        // fixed-point form uses a DIFFERENT type field from the
+        // 1-source FP ops — bits[22:21] is 2 (D source) or 0 (S
+        // source), so the `is_d` match below (which requires typ 1
+        // or 3) would reject it. This arm runs BEFORE that match.
+        // rmode==3 (toward zero), op3==0 (FCVTZS) / 1 (FCVTZU),
+        // sub6 = scale != 0, fbits = 64 - scale. Value =
+        // trunc(fp * 2^fbits), saturating at the destination width.
+        // Bit21==0 is what distinguishes the fixed-point form from
+        // the regular FP ops (which always have bit21==1), so this
+        // arm cannot steal a 1-source/2-source word.
+        // Assembler-verified: fcvtzs w8, d0, #24 = 0x1e58a008
+        // (scale 40, fbits 24), fcvtzu x0, d0, #10 = 0x9e59d800
+        // (scale 54, fbits 10), fcvtzs w0, s0, #10 = 0x1e18d800.
+        // S-source fixed-point requires scale >= 32 (the assembler
+        // enforces fbits 1..32 for S, so scale = 64 - fbits is 32..63;
+        // D-source allows scale 1..63). The Q=0 scalar DUP word
+        // 0x1e180413 has typ==0, rmode==3, op3==0 but scale 1, so it
+        // must NOT be claimed here — without the scale >= 32 bound
+        // this arm steals it (found by the t782_el1_fail_closed
+        // regression, 2026-12-01).
+        if ((typ == 2 && sub6 != 0x00) || (typ == 0 && sub6 >= 32))
+            && rmode == 3
+            && (op3 == 0 || op3 == 1)
+        {
+            let is_unsigned = op3 == 1;
+            let is_d = typ == 2;
+            let fbits = 64u32 - sub6;
+            let scale = 2f64.powi(fbits as i32);
+            let val: u64 = if is_d {
+                let f = f64::from_bits(self.machine.cpu[0].qregs[rn][0]);
+                let t = (f * scale).trunc();
+                match (is_unsigned, sf) {
+                    (false, true) => t as i64 as u64,
+                    (false, false) => t as i32 as i64 as u64,
+                    (true, true) => t as u64,
+                    (true, false) => t as u32 as u64,
+                }
+            } else {
+                let f = f32::from_bits(self.machine.cpu[0].qregs[rn][0] as u32);
+                let t = (f as f64 * scale).trunc();
+                match (is_unsigned, sf) {
+                    (false, true) => t as i64 as u64,
+                    (false, false) => t as i32 as i64 as u64,
+                    (true, true) => t as u64,
+                    (true, false) => t as u32 as u64,
+                }
+            };
+            self.write_gp(rd, val, sf);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         let is_d = match typ {
             1 => false,
             3 => true,
@@ -671,8 +797,19 @@ impl Orchestrator {
         // Bits[20:16] are Rm here, so rmode/op3 are meaningless for
         // this class — the check must precede the rmode dispatch
         // (an Rm >= 8 would otherwise look like rmode 1 or 3).
-        // FMAX (opc 4) and FNMUL (opc 8) are DEFERRED to Build 3b
-        // (cold strtod tail); they decline here and halt loud.
+        // FMAX (opc 4), FMIN (opc 5), FMAXNM (opc 6), FMINNM
+        // (opc 7) and FNMUL (opc 8) are implemented in Build 4.
+        // CORRECTED 2026-12-01: the NaN convention is the other way
+        // round from the first draft — FMAX/FMIN propagate NaN
+        // (either operand NaN => the default NaN), while FMAXNM/
+        // FMINNM ignore a single NaN (return the other operand;
+        // both NaN => NaN). Rust's f64::max/min already implements
+        // the FMAXNM/FMINNM rule, so FMAX/FMIN are a manual
+        // is_nan check plus max/min. (f64::maximum/minimum would
+        // be the FMAX/FMIN rule, but they are unstable in this
+        // toolchain, so they are not used.) The -0/+0 edge is
+        // handled by Rust max/min (max(-0,+0)=+0, min(-0,+0)=-0);
+        // the oracle only distinguishes Continue from Halt.
         if b11_10 == 2 {
             let opc = (word >> 12) & 0xF;
             let a_lo = self.machine.cpu[0].qregs[rn][0];
@@ -685,6 +822,23 @@ impl Orchestrator {
                     1 => a / b,
                     2 => a + b,
                     3 => a - b,
+                    4 => {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else {
+                            a.max(b)
+                        }
+                    }
+                    5 => {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else {
+                            a.min(b)
+                        }
+                    }
+                    6 => a.max(b),
+                    7 => a.min(b),
+                    8 => -(a * b),
                     _ => return None,
                 };
                 self.set_q64(rd, r.to_bits());
@@ -696,6 +850,23 @@ impl Orchestrator {
                     1 => a / b,
                     2 => a + b,
                     3 => a - b,
+                    4 => {
+                        if a.is_nan() || b.is_nan() {
+                            f32::NAN
+                        } else {
+                            a.max(b)
+                        }
+                    }
+                    5 => {
+                        if a.is_nan() || b.is_nan() {
+                            f32::NAN
+                        } else {
+                            a.min(b)
+                        }
+                    }
+                    6 => a.max(b),
+                    7 => a.min(b),
+                    8 => -(a * b),
                     _ => return None,
                 };
                 self.set_q64(rd, r.to_bits() as u64);
@@ -778,6 +949,44 @@ impl Orchestrator {
             self.advance_pc(pc);
             return Some(Ok(()));
         }
+        // FCVTAS / FCVTAU (T782 Step 1c build #4): rmode==0, op3==4/5,
+        // sub6==0x00 — round to nearest, ties away from zero, then
+        // saturating convert to the GP register. CORRECTED 2026-12-01:
+        // the rmode is 0, not 2 (assembler-verified: fcvtas x0, d0
+        // = 0x9e640000 has rmode bits[20:19] = 0; the first draft
+        // misread bits[21:20]). This arm must precede the rmode==1||2
+        // arm below, which returns None on op3==4/5. Sweep words:
+        // 0x9e640000 (fcvtas x0, d0), 0x9e240000 (fcvtas w0, s0),
+        // 0x9e640008, 0x9e640049, 0x9e640009, 0x9e6400a9 (libm
+        // tgamma/j0f/acos).
+        if rmode == 0 && (op3 == 4 || op3 == 5) && sub6 == 0x00 {
+            let is_unsigned = op3 == 5;
+            let (fbits, is_f64) = if is_d {
+                (self.machine.cpu[0].qregs[rn][0], true)
+            } else {
+                (self.machine.cpu[0].qregs[rn][0] as u32 as u64, false)
+            };
+            let val: u64 = if is_f64 {
+                let r = f64::from_bits(fbits).round();
+                match (is_unsigned, sf) {
+                    (false, true) => r as i64 as u64,
+                    (false, false) => r as i32 as i64 as u64,
+                    (true, true) => r as u64,
+                    (true, false) => r as u32 as u64,
+                }
+            } else {
+                let r = f32::from_bits(fbits as u32).round();
+                match (is_unsigned, sf) {
+                    (false, true) => r as i64 as u64,
+                    (false, false) => r as i32 as i64 as u64,
+                    (true, true) => r as u64,
+                    (true, false) => r as u32 as u64,
+                }
+            };
+            self.write_gp(rd, val, sf);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
         // FCVTPS / FCVTPU / FCVTMS / FCVTMU (T782 Step 1c build #2,
         // Lane 5): rmode==1 (toward +inf) / rmode==2 (toward -inf),
         // op3==0/1, sub6==0x00 — the same shape as FCVTZS/ZU (rmode==3).
@@ -794,6 +1003,10 @@ impl Orchestrator {
                 1 => true,
                 _ => return None,
             };
+            // NOTE (Build #4): the fixed-point FCVTZS/ZU form lives
+            // in the rmode==3 class (typ 0/2, scale != 0) and is
+            // handled by the arm before the `is_d` match above — it
+            // is NOT here. rmode==1/2 with sub6 != 0 is unallocated.
             if sub6 != 0x00 {
                 return None;
             }
@@ -927,7 +1140,221 @@ impl Orchestrator {
             self.advance_pc(pc);
             return Some(Ok(()));
         }
+        // FSQRT / FRINT* (T782 Step 1c build #4): rmode==0, b11_10==0,
+        // (op3, sub6) = FSQRT (1, 0x30), FRINTN (4, 0x10), FRINTP
+        // (4, 0x30), FRINTM (5, 0x10), FRINTZ (5, 0x30), FRINTA
+        // (6, 0x10), FRINTI (6, 0x30), FRINTX (7, 0x10). (7, 0x30)
+        // is unallocated and declines. FRINTX/FRINTI round to
+        // nearest, ties to even (FPCR is not modelled; the default
+        // RN rounding mode is used). Sweep words: 0x1e61c000
+        // (fsqrt d0, d0), 0x1e65c009 (frintz d9, d0), 0x1e674000
+        // (frintx d0, d0).
+        if b11_10 == 0 && ((op3 == 1 && sub6 == 0x30) || (op3 >= 4 && op3 <= 7)) {
+            let mode = match (op3, sub6) {
+                (1, 0x30) => 0u8, // FSQRT
+                (4, 0x10) => 1,   // FRINTN
+                (4, 0x30) => 2,   // FRINTP
+                (5, 0x10) => 3,   // FRINTM
+                (5, 0x30) => 4,   // FRINTZ
+                (6, 0x10) => 5,   // FRINTA
+                (6, 0x30) => 6,   // FRINTI
+                (7, 0x10) => 7,   // FRINTX
+                _ => return None,
+            };
+            let v = self.machine.cpu[0].qregs[rn][0];
+            let r: u64 = if is_d {
+                let f = f64::from_bits(v);
+                let out = match mode {
+                    0 => f.sqrt(),
+                    1 => f.round_ties_even(),
+                    2 => f.ceil(),
+                    3 => f.floor(),
+                    4 => f.trunc(),
+                    5 => f.round(),
+                    6 | 7 => f.round_ties_even(),
+                    _ => unreachable!(),
+                };
+                out.to_bits()
+            } else {
+                let f = f32::from_bits(v as u32);
+                let out = match mode {
+                    0 => f.sqrt(),
+                    1 => f.round_ties_even(),
+                    2 => f.ceil(),
+                    3 => f.floor(),
+                    4 => f.trunc(),
+                    5 => f.round(),
+                    6 | 7 => f.round_ties_even(),
+                    _ => unreachable!(),
+                };
+                out.to_bits() as u64
+            };
+            self.set_q64(rd, r);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
         None
+    }
+
+    // FP 3-source (T782 Step 1c build #4): FMADD/FMSUB/FNMADD/FNMSUB
+    // (top byte 0x1F: bits[31:29]==000, bits[28:24]==11111). The
+    // type is bits[23:22] (0=S, 1=D); o1 (bit21) negates the
+    // product, o3 (bit15) subtracts the addend. The four mnemonics
+    // collapse to one fused multiply-add: result = sa.mul_add(b, sc)
+    // where sa = -a if o1 else a, sc = -c if o3 else c (FMADD:
+    // a*b+c, FMSUB: a*b-c, FNMADD: c-a*b, FNMSUB: -(a*b+c)). The
+    // fused multiply-add is used (single rounding). Sweep words:
+    // 0x1f420c20 (fmadd d0, d1, d2, d3), 0x1f020c20 (fmadd s0, s1,
+    // s2, s3), 0x1f428c20 (fmsub d0, d1, d2, d3).
+    fn fp_scalar_3src(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word & 0xFF00_0000) != 0x1F00_0000 {
+            return None;
+        }
+        let typ = (word >> 22) & 0x3;
+        let is_d = match typ {
+            0 => false,
+            1 => true,
+            _ => return None, // 2=H (FP16), 3=unallocated
+        };
+        let o1 = (word >> 21) & 1 == 1;
+        let rm = ((word >> 16) & 0x1F) as usize;
+        let o3 = (word >> 15) & 1 == 1;
+        let ra = ((word >> 10) & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        if is_d {
+            let a = f64::from_bits(self.machine.cpu[0].qregs[rn][0]);
+            let b = f64::from_bits(self.machine.cpu[0].qregs[rm][0]);
+            let c = f64::from_bits(self.machine.cpu[0].qregs[ra][0]);
+            let sa = if o1 { -a } else { a };
+            let sc = if o3 { -c } else { c };
+            self.set_q64(rd, sa.mul_add(b, sc).to_bits());
+        } else {
+            let a = f32::from_bits(self.machine.cpu[0].qregs[rn][0] as u32);
+            let b = f32::from_bits(self.machine.cpu[0].qregs[rm][0] as u32);
+            let c = f32::from_bits(self.machine.cpu[0].qregs[ra][0] as u32);
+            let sa = if o1 { -a } else { a };
+            let sc = if o3 { -c } else { c };
+            self.set_q64(rd, sa.mul_add(b, sc).to_bits() as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // Scalar by-element FMUL (T782 Step 1c build #4): top byte 0x5F
+    // (U==0). The scalar-shift class shares 0x5F/0x7F and declines
+    // here (SHL-scalar stays a trap). Only FMUL (opcode 9) is
+    // implemented; FMLA/FMLS (opcodes 1/5) decline. CORRECTED
+    // 2026-12-01: the element size is bits[23:22] (2=S, 3=D) — Q
+    // is always 1 in this class, not the size bit. The indexed
+    // source register Rm is 5 bits: M (bit20) is the high bit
+    // (assembler-verified: v20.d[0] = 0x4fd49020). Index: D = H
+    // (bit11, L must be 0); S = (L<<1)|H. Sweep word: 0x5fc29000
+    // (fmul d0, d0, v2.d[0]).
+    fn fp_scalar_byelem(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let top = (word >> 24) & 0xFF;
+        if top != 0x5F && top != 0x7F {
+            return None;
+        }
+        let u = (word >> 29) & 1 == 1;
+        let size = (word >> 22) & 0x3;
+        let b21 = (word >> 21) & 1 == 1;
+        let opcode = (word >> 12) & 0xF;
+        let b10 = (word >> 10) & 1 == 1;
+        if u || b10 || opcode != 9 {
+            return None;
+        }
+        let is_d = match size {
+            3 => true,
+            2 => false,
+            _ => return None, // 0/1 are the integer/H by-element forms
+        };
+        let l = b21 as usize;
+        let m = ((word >> 20) & 1) as usize;
+        let rm = (m << 4) | (((word >> 16) & 0xF) as usize);
+        let h = ((word >> 11) & 1) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        if is_d && l != 0 {
+            return None; // D index is H only; L must be 0
+        }
+        let idx = if is_d { h } else { (l << 1) | h };
+        let esz: u32 = if is_d { 64 } else { 32 };
+        let b = lane(self.q128(rm), esz, idx);
+        if is_d {
+            let a = f64::from_bits(self.machine.cpu[0].qregs[rn][0]);
+            self.set_q64(rd, (a * f64::from_bits(b)).to_bits());
+        } else {
+            let a = f32::from_bits(self.machine.cpu[0].qregs[rn][0] as u32);
+            self.set_q64(rd, (a * f32::from_bits(b as u32)).to_bits() as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // Vector by-element FMUL (T782 Step 1c build #4): the 0x0F
+    // class (bits[28:24]==01111). Only FMUL (opcode 9, bits[15:12])
+    // is implemented; FMLA/FMLS (opcodes 1/5) decline. The element
+    // size is bits[23:22] (2=S, 3=D); Q selects the vector length
+    // (0=64-bit dest: 2s, 1=128-bit dest: 4s/2d). The indexed source
+    // register Rm is 5 bits: M (bit20) is the high bit
+    // (assembler-verified: v20.d[0] = 0x4fd49020). Index: D = H
+    // (bit11, L must be 0); S = (L<<1)|H. FDIV-by-element does not
+    // exist (the assembler rejects it). Sweep words: 0x4fc29020
+    // (fmul v0.2d, v1.2d, v2.d[0]), 0x0f829020 (fmul v0.2s).
+    fn fp_byelem(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word & 0x8000_0000) != 0 || (word >> 24) & 0x1F != 0x0F {
+            return None;
+        }
+        let q = (word >> 30) & 1 == 1;
+        let u = (word >> 29) & 1 == 1;
+        let size = (word >> 22) & 0x3;
+        let l = (word >> 21) & 1 == 1;
+        let m = ((word >> 20) & 1) as usize;
+        let rm = (m << 4) | (((word >> 16) & 0xF) as usize);
+        let opcode = (word >> 12) & 0xF;
+        let h = ((word >> 11) & 1) as usize;
+        let b10 = (word >> 10) & 1 == 1;
+        if u || b10 || opcode != 9 {
+            return None;
+        }
+        let is_d = match size {
+            3 => true,
+            2 => false,
+            _ => return None, // 0/1 are the integer/H by-element forms
+        };
+        if is_d && !q {
+            return None; // .1d has no valid vector form
+        }
+        if is_d && l {
+            return None; // D index is H only; L must be 0
+        }
+        let datasize = if q { 128 } else { 64 };
+        let dmask: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let idx = if is_d { h } else { ((l as usize) << 1) | h };
+        let esz: u32 = if is_d { 64 } else { 32 };
+        let nlanes = datasize / esz as usize;
+        let a = self.q128(rn) & dmask;
+        let b = lane(self.q128(rm), esz, idx);
+        let mut res: u128 = 0;
+        for i in 0..nlanes {
+            if is_d {
+                let x = f64::from_bits(lane(a, 64, i));
+                res = set_lane(res, 64, i, (x * f64::from_bits(b)).to_bits());
+            } else {
+                let x = f32::from_bits(lane(a, 32, i) as u32);
+                res = set_lane(res, 32, i, (x * f32::from_bits(b as u32)).to_bits() as u64);
+            }
+        }
+        if q {
+            self.set_q128(rd, res);
+        } else {
+            self.set_q64(rd, res as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
     }
 }
 
@@ -1100,6 +1527,36 @@ impl Orchestrator {
                 let av = lane(a, esz, i);
                 let bv = lane(b, esz, i);
                 res = set_lane(res, esz, i, av.wrapping_add(bv) & lmask);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SHADD (T782 Step 1c build #4): U=0, bit21=1, opc5==0x00,
+        // bit10=1. Signed halving add: per lane, (a + b) >> 1 with
+        // the sum computed in i128 (no overflow) and the shift
+        // arithmetic. The DUP-element arm is (u==0, b21==0, opc5==
+        // 0x00, b10==1), so bit21 distinguishes it. Sweep word:
+        // 0x4e610441 (shadd v1.2d, v2.2d, v1.2d, libm).
+        if u == 0 && b21 == 1 && opc5 == 0x00 && b10 == 1 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let sum = sext(lane(a, esz, i), esz) as i128
+                    + sext(lane(b, esz, i), esz) as i128;
+                let out = (sum >> 1) as u64;
+                res = set_lane(res, esz, i, out);
             }
             if q {
                 self.set_q128(rd, res);
@@ -1525,6 +1982,9 @@ impl Orchestrator {
 
         // Vector logic: bit21=1, opc5=0x03, bit10=1.
         // AND (U=0,size=0), BIC (U=0,size=1), ORR (U=0,size=2), EOR (U=1,size=0).
+        // Build #4: ORN (U=0,size=3) = a | !b. The write masks to
+        // datasize (set_q64 for Q=0), so the NOT above datasize is
+        // discarded. Sweep word 0x4e20c020 etc. (libm).
         if b21 == 1 && opc5 == 0x03 && b10 == 1 {
             let a = self.q128(rn) & dmask;
             let b = self.q128(rm) & dmask;
@@ -1532,6 +1992,7 @@ impl Orchestrator {
                 (0, 0) => a & b,
                 (0, 1) => a & !b,
                 (0, 2) => a | b,
+                (0, 3) => a | !b,
                 (1, 0) => a ^ b,
                 _ => return None,
             };
@@ -1661,6 +2122,22 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // CMGE (zero, T782 Step 1c build #4): U=1, bit21=1, opc5=0x11,
+        // bit10=0, bits[20:16]==0. Unsigned compare >= 0 is always
+        // true, so every lane is all-ones. Sweep word 0x2e208800
+        // (cmge v0.8b, v0.8b, #0, libart). CMGT (zero) is U=0 with
+        // the same opc5 and CMLE (zero) is U=1 opc5==0x13; neither
+        // is in the residual, so they stay unclaimed.
+        if u == 1 && b21 == 1 && opc5 == 0x11 && b10 == 0 && rm == 0 {
+            if q {
+                self.set_q128(rd, dmask);
+            } else {
+                self.set_q64(rd, dmask as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // UZP1 / UZP2 / ZIP1 / ZIP2: U=0, bit21=0, bit10=0.
         if u == 0 && b21 == 0 && b10 == 0
             && (opc5 == 0x03 || opc5 == 0x0B || opc5 == 0x07 || opc5 == 0x0F)
@@ -1714,6 +2191,42 @@ impl Orchestrator {
                     _ => return None,
                 };
                 res = set_lane(res, esz, i, v);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // TRN1 / TRN2 (T782 Step 1c build #4): U=0, bit21=0,
+        // opc5==0x05 (TRN1) / 0x0D (TRN2), bit10=0. TRN1 takes the
+        // even lanes of Vn and the odd lanes of Vm; TRN2 takes the
+        // odd lanes of Vn and the even lanes of Vm. XTN has
+        // bit21==1, so it does not collide; UZP/ZIP use opc5
+        // 0x03/0x0B/0x07/0x0F. Sweep words 0x4ecf29c9 (trn1 v9.2d),
+        // 0x4e416820 (trn2 v0.8h).
+        if u == 0 && b21 == 0 && b10 == 0 && (opc5 == 0x05 || opc5 == 0x0D) {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes / 2 {
+                let (x, y) = if opc5 == 0x05 {
+                    // TRN1: even of Vn, odd of Vm.
+                    (lane(a, esz, i * 2), lane(b, esz, i * 2 + 1))
+                } else {
+                    // TRN2: odd of Vn, even of Vm.
+                    (lane(a, esz, i * 2 + 1), lane(b, esz, i * 2))
+                };
+                res = set_lane(res, esz, i * 2, x);
+                res = set_lane(res, esz, i * 2 + 1, y);
             }
             if q {
                 self.set_q128(rd, res);
@@ -1870,7 +2383,10 @@ impl Orchestrator {
         // UMAX (T782 Step 1c build #3): U=1, bit21=1, opc5=0x0C,
         // bit10=1. Per-lane unsigned maximum. Sweep words 0x6ea06440
         // etc. (linker64). esz==64 with Q==0 declines (.1d invalid).
-        if u == 1 && b21 == 1 && opc5 == 0x0C && b10 == 1 {
+        // Build #4: SMAX is the U=0 twin (per-lane SIGNED maximum,
+        // via sext); the guard drops the U pin and branches inside.
+        // Sweep words 0x4e60c040 etc. (libm).
+        if b21 == 1 && opc5 == 0x0C && b10 == 1 {
             if size == 3 && !q {
                 return None;
             }
@@ -1880,7 +2396,11 @@ impl Orchestrator {
             let b = self.q128(rm) & dmask;
             let mut res: u128 = 0;
             for i in 0..nlanes {
-                let out = lane(a, esz, i).max(lane(b, esz, i));
+                let out = if u == 1 {
+                    lane(a, esz, i).max(lane(b, esz, i))
+                } else {
+                    sext(lane(a, esz, i), esz).max(sext(lane(b, esz, i), esz)) as u64
+                };
                 res = set_lane(res, esz, i, out);
             }
             if q {
@@ -1897,7 +2417,9 @@ impl Orchestrator {
         // opc5 with bit10==0, Rm==0, so it does not collide. Sweep
         // words 0x6ea46c01 etc. (linker64). esz==64 with Q==0
         // declines (.1d invalid).
-        if u == 1 && b21 == 1 && opc5 == 0x0D && b10 == 1 {
+        // Build #4: SMIN is the U=0 twin (per-lane SIGNED minimum,
+        // via sext); the guard drops the U pin and branches inside.
+        if b21 == 1 && opc5 == 0x0D && b10 == 1 {
             if size == 3 && !q {
                 return None;
             }
@@ -1907,7 +2429,11 @@ impl Orchestrator {
             let b = self.q128(rm) & dmask;
             let mut res: u128 = 0;
             for i in 0..nlanes {
-                let out = lane(a, esz, i).min(lane(b, esz, i));
+                let out = if u == 1 {
+                    lane(a, esz, i).min(lane(b, esz, i))
+                } else {
+                    sext(lane(a, esz, i), esz).min(sext(lane(b, esz, i), esz)) as u64
+                };
                 res = set_lane(res, esz, i, out);
             }
             if q {
@@ -2027,6 +2553,29 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // RBIT (T782 Step 1c build #4): U=1, bit21=1, opc5=0x0B,
+        // bit10=0, bits[20:16]==0, size==1. Reverses the 8 bits of
+        // each byte (only .8b/.16b are valid — the assembler rejects
+        // .4h/.2d, so the size field is fixed at 01 and is part of
+        // the opcode). MVN is the same key with size==0. Sweep
+        // words 0x6e605861 (rbit v1.16b, v3.16b), 0x6e605846
+        // (rbit v6.16b, v2.16b, libcrypto).
+        if u == 1 && b21 == 1 && opc5 == 0x0B && b10 == 0 && rm == 0 && size == 1 {
+            let src = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..datasize / 8 {
+                let b = lane(src, 8, i) as u8;
+                res = set_lane(res, 8, i, b.reverse_bits() as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // REV64 (T782 Step 1c build #3): U=0, bit21=1, opc5=0x01,
         // bit10=0, bits[20:16]==0. Reverses the element order within
         // each 64-bit word: size 0 reverses the 8 bytes, size 1 the
@@ -2121,6 +2670,250 @@ impl Orchestrator {
                 res = set_lane(res, wesz, i, out);
             }
             self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // Widening three-different (T782 Step 1c build #4): bit21=1,
+        // bit10=0, opc5==0x04 (SUBL), 0x10 (MLAL), 0x18 (MULL).
+        // U=0 is the signed form (SMLAL/SMULL/SSUBL), U=1 the
+        // unsigned form (UMLAL/UMULL/USUBL). size 0/1/2 = narrow
+        // 8/16/32 (size==3 has no valid form). Q selects the LOW
+        // (Q=0) or HIGH (Q=1) narrow half of both sources; the
+        // destination is ALWAYS the full 128-bit Vd (set_q128).
+        // MULL: a*b (exact in i128/u128, low wesz bits kept).
+        // MLAL: old dest lane + a*b (wrapping). SUBL: widen(a) -
+        // widen(b). This is the Step 4 wall family: the live trap
+        // word 0x2e638022 is UMLAL v2.4s, v1.4h, v3.4h in linker64
+        // __dl__calculate_gnu_hash_neon. Sweep words: 0x2e628020
+        // (umlal v0.4s), 0x6e628020 (umlal2 v0.4s), 0x2e62c020
+        // (umull v0.4s), 0x2ea28020 (umlal v0.2d), 0x2e222020
+        // (usubl v0.8h).
+        if b21 == 1 && b10 == 0 && (opc5 == 0x04 || opc5 == 0x10 || opc5 == 0x18) {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half_n: u128 = if q { vn >> 64 } else { vn & 0xFFFF_FFFF_FFFF_FFFF };
+            let half_m: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let old = self.q128(rd);
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let a = lane(half_n, nesz, i);
+                let b = lane(half_m, nesz, i);
+                let out: u64 = if u == 1 {
+                    match opc5 {
+                        0x18 => (a as u128 * b as u128) as u64,
+                        0x10 => lane(old, wesz, i)
+                            .wrapping_add((a as u128 * b as u128) as u64),
+                        _ => a.wrapping_sub(b),
+                    }
+                } else {
+                    let sa = sext(a, nesz) as i128;
+                    let sb = sext(b, nesz) as i128;
+                    match opc5 {
+                        0x18 => (sa * sb) as u64,
+                        0x10 => lane(old, wesz, i).wrapping_add((sa * sb) as u64),
+                        _ => (sa - sb) as u64,
+                    }
+                };
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // Vector FP three-same (T782 Step 1c build #4). CORRECTED
+        // 2026-12-01: all seven forms have bit10==1 (the earlier
+        // b10==0 table was wrong — the assembler proves it: fmul
+        // v0.2d = 0x6e62dc20 has bit10==1, and UCVTF is the b10==0
+        // twin with Rm==1). The FP element size is bit22 ONLY
+        // (0=S, 1=D); bit23 is an opcode bit: FADD (bit23=0) vs
+        // FSUB (bit23=1), FMAXNM (0) vs FMINNM (1). FADD (U=0,
+        // opc5=0x1A), FSUB (0, 0x1A, bit23=1), FMUL (U=1, 0x1B),
+        // FDIV (1, 0x1F), FMAXNM (0, 0x18), FMINNM (0, 0x18,
+        // bit23=1), FADDP-vector (1, 0x1A). FMAXNM/FMINNM/FADDP
+        // have 0 residual words but are included as same-arm family
+        // completion (assembler-verified). FADDP-vector mirrors
+        // UMAXP/UMINP: the first half comes from Vn pairs, the
+        // second half from Vm pairs. The guard is the exact key, so
+        // a non-match falls through to the later arms (UCVTF needs
+        // b10==0 and is never swallowed here). Sweep words:
+        // 0x4e62d420 (fadd v0.2d), 0x6e62dc20 (fmul v0.2d),
+        // 0x6e62fc20 (fdiv v0.2d), 0x4e62c420 (fmaxnm v0.2d).
+        if b21 == 1
+            && b10 == 1
+            && ((u == 0 && (opc5 == 0x1A || opc5 == 0x18))
+                || (u == 1 && (opc5 == 0x1A || opc5 == 0x1B || opc5 == 0x1F)))
+        {
+            let bit23 = (word >> 23) & 1 == 1;
+            let op = match (u, opc5, bit23) {
+                (0, 0x1A, false) => 0u8, // FADD
+                (0, 0x1A, true) => 1,    // FSUB
+                (1, 0x1B, false) => 2,    // FMUL
+                (1, 0x1F, false) => 3,    // FDIV
+                (0, 0x18, false) => 4,    // FMAXNM
+                (0, 0x18, true) => 5,     // FMINNM
+                (1, 0x1A, false) => 6,    // FADDP-vector
+                _ => return None, // bit23==1 with U==1 is unallocated
+            };
+            let esz: u32 = if size & 1 == 1 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let mut res: u128 = 0;
+            if op == 6 {
+                // FADDP-vector: pairwise over BOTH sources.
+                let elements = nlanes / 2;
+                for i in 0..elements {
+                    let (x, y) = if esz == 64 {
+                        (
+                            f64::from_bits(lane(a, 64, i * 2)),
+                            f64::from_bits(lane(a, 64, i * 2 + 1)),
+                        )
+                    } else {
+                        (
+                            f32::from_bits(lane(a, 32, i * 2) as u32) as f64,
+                            f32::from_bits(lane(a, 32, i * 2 + 1) as u32) as f64,
+                        )
+                    };
+                    let out = x + y;
+                    if esz == 64 {
+                        res = set_lane(res, 64, i, out.to_bits());
+                    } else {
+                        res = set_lane(res, 32, i, (out as f32).to_bits() as u64);
+                    }
+                }
+                for i in 0..elements {
+                    let (x, y) = if esz == 64 {
+                        (
+                            f64::from_bits(lane(b, 64, i * 2)),
+                            f64::from_bits(lane(b, 64, i * 2 + 1)),
+                        )
+                    } else {
+                        (
+                            f32::from_bits(lane(b, 32, i * 2) as u32) as f64,
+                            f32::from_bits(lane(b, 32, i * 2 + 1) as u32) as f64,
+                        )
+                    };
+                    let out = x + y;
+                    if esz == 64 {
+                        res = set_lane(res, 64, elements + i, out.to_bits());
+                    } else {
+                        res = set_lane(res, 32, elements + i, (out as f32).to_bits() as u64);
+                    }
+                }
+            } else {
+                for i in 0..nlanes {
+                    if esz == 64 {
+                        let x = f64::from_bits(lane(a, 64, i));
+                        let y = f64::from_bits(lane(b, 64, i));
+                        let out = match op {
+                            0 => x + y,
+                            1 => x - y,
+                            2 => x * y,
+                            3 => x / y,
+                            4 => x.max(y), // FMAXNM: Rust max ignores a single NaN.
+                            5 => x.min(y), // FMINNM: same.
+                            _ => unreachable!(),
+                        };
+                        res = set_lane(res, 64, i, out.to_bits());
+                    } else {
+                        let x = f32::from_bits(lane(a, 32, i) as u32);
+                        let y = f32::from_bits(lane(b, 32, i) as u32);
+                        let out = match op {
+                            0 => x + y,
+                            1 => x - y,
+                            2 => x * y,
+                            3 => x / y,
+                            4 => x.max(y),
+                            5 => x.min(y),
+                            _ => unreachable!(),
+                        };
+                        res = set_lane(res, 32, i, out.to_bits() as u64);
+                    }
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FNEG / FABS (vector, T782 Step 1c build #4): bit21=1,
+        // opc5==0x1F, bit10=0, bits[20:16]==0, size==2/3 (bit23==1
+        // — this is what separates them from FDIV, which has
+        // size==0/1). U=1 is FNEG, U=0 is FABS. Sweep words:
+        // 0x6ee0f821 (fneg v1.2d), 0x4ee0f821 (fabs v1.2d).
+        if b21 == 1 && opc5 == 0x1F && b10 == 0 && rm == 0 && (size == 2 || size == 3) {
+            let esz: u32 = if size == 3 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(a, esz, i);
+                let out = if u == 1 {
+                    // FNEG: flip the sign bit.
+                    v ^ (1u64 << (esz - 1))
+                } else {
+                    // FABS: clear the sign bit.
+                    v & !(1u64 << (esz - 1))
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // UCVTF / SCVTF (vector, T782 Step 1c build #4): bit21=1,
+        // opc5==0x1B, bit10=0, bits[20:16]==1, size==0/1 (bit22
+        // selects S/D). U=1 is UCVTF (unsigned source), U=0 is
+        // SCVTF (signed source). The scalar twin is fp_scalar_cvt
+        // (0x1E class); this is the vector form. Sweep words:
+        // 0x6e61d8a5 (ucvtf v5.2d), 0x4e61d820 (scvtf v0.2d).
+        if b21 == 1 && opc5 == 0x1B && b10 == 0 && rm == 1 && size <= 1 {
+            let esz: u32 = if size == 1 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(a, esz, i);
+                if esz == 64 {
+                    let out = if u == 1 {
+                        (v as f64).to_bits()
+                    } else {
+                        (v as i64 as f64).to_bits()
+                    };
+                    res = set_lane(res, 64, i, out);
+                } else {
+                    let out = if u == 1 {
+                        (v as u32 as f32).to_bits() as u64
+                    } else {
+                        (v as u32 as i32 as f32).to_bits() as u64
+                    };
+                    res = set_lane(res, 32, i, out);
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -2318,6 +3111,41 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // USHLL / SSHLL (T782 Step 1c build #4): opc5==0x14 with
+        // immb!=0 (the UXTL arm above claims immb==0). Shift-left
+        // widening: shift = imm - esz, dest esz = 2*esz, source is
+        // the low (Q=0) or high (Q=1) half at esz, dest is always
+        // the full 128-bit Vd. U=1 zero-extends (USHLL), U=0
+        // sign-extends (SSHLL); shift==0 with U=0 is the SXTL
+        // alias. esz==64 declines (no 128-bit dest). Sweep words:
+        // 0x2f1aa4a6 (ushll v6.8h, v5.8b, #3), 0x6f1aa4a5
+        // (ushll2 v5.8h, v5.8b, #3).
+        if opc5 == 0x14 && !(u == 1 && immb == 0 && (immh == 1 || immh == 2 || immh == 4)) {
+            if esz >= 64 {
+                return None;
+            }
+            let s = imm - esz as i32;
+            if s < 0 || s as u32 >= esz {
+                return None;
+            }
+            let shift = s as u32;
+            let dst_esz = esz * 2;
+            let src = self.q128(rn);
+            let half: u128 = if q { src >> 64 } else { src & 0xFFFF_FFFF_FFFF_FFFF };
+            let nlanes = 128 / dst_esz as usize;
+            let dmask2: u64 = if dst_esz == 64 { u64::MAX } else { (1u64 << dst_esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(half, esz, i);
+                let w: u64 = if u == 1 { v } else { sext(v, esz) as u64 };
+                let out = (w << shift) & dmask2;
+                res = set_lane(res, dst_esz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // USRA (T782 Step 1c build #2b): U=1, opc5=0x02, b10==1.
         // Unsigned shift-right-and-accumulate: Vd = Vd + (Vn >> shift)
         // per lane, wrapping add, no flags; shift = 2*esize - imm (same
@@ -2341,6 +3169,115 @@ impl Orchestrator {
                 // Shift-64 guard (Build 2c, oracle #42 §5): u64 >> 64 masks to >> 0 in release mode, so shift == esize must yield 0.
                 let shifted = if shift == esz { 0 } else { lane(src, esz, i) >> shift };
                 let out = lane(dst, esz, i).wrapping_add(shifted) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SSHR (T782 Step 1c build #4): U=0, opc5==0x00, b10==1.
+        // Signed shift-right by immediate: shift = 2*esz - imm,
+        // per lane the esz-bit value is sign-extended and shifted
+        // right arithmetically. Sweep words: 0x4f1f0632 (sshr
+        // v18.2d, v18.2d, #3), 0x4f7d0400 (sshr v0.2d, v0.2d, #3).
+        if u == 0 && opc5 == 0x00 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let out = if shift == 64 {
+                    if (v >> 63) & 1 == 1 { lmask } else { 0 }
+                } else {
+                    (sext(v, esz) >> shift) as u64 & lmask
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SSRA (T782 Step 1c build #4): U=0, opc5==0x02, b10==1.
+        // Signed shift-right-and-accumulate: Vd = Vd + (Vn
+        // arithmetic>>shift) per lane, wrapping add. (USRA is the
+        // U=1 twin above.) Sweep words: 0x4f211677 (ssra v23.4s,
+        // v19.4s, #17), 0x4f2116b7 (ssra v23.4s, v19.4s, #17).
+        if u == 0 && opc5 == 0x02 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let shifted = if shift == 64 {
+                    if (v >> 63) & 1 == 1 { lmask } else { 0 }
+                } else {
+                    (sext(v, esz) >> shift) as u64 & lmask
+                };
+                let out = lane(dst, esz, i).wrapping_add(shifted) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // UQSHL (T782 Step 1c build #4): U=1, opc5==0x0E, b10==1.
+        // Unsigned saturating shift-left by immediate: shift =
+        // imm - esz; if any of the top `shift` bits of the lane are
+        // nonzero, the result saturates to all-ones. CORRECTED
+        // 2026-12-01: the shift-imm UQSHL opcode is 0x0E, not 0x09
+        // (0x09 is the 3-register form, which is not in the
+        // residual; the residual word 0x6f697461 decodes to opc5
+        // 0x0E). This is the immediate form — the residual uqshl
+        // word 0x6f697461 is `uqshl v1.2d, v3.2d, #41`, not the
+        // 3-register form.
+        // Sweep word: 0x6f697461 (libcrypto).
+        if u == 1 && opc5 == 0x0E {
+            let s = imm - esz as i32;
+            if s < 0 || s as u32 >= esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let out = if shift == 0 {
+                    v
+                } else if v >> (esz - shift) != 0 {
+                    lmask
+                } else {
+                    (v << shift) & lmask
+                };
                 res = set_lane(res, esz, i, out);
             }
             if q {
@@ -2438,11 +3375,10 @@ impl Orchestrator {
     }
 
     // ------------------------------------------------------------------
-    // LD1 (1-4 registers) / LD2 / LD4 (multiple structure).
+    // LD1 (1-4 registers) / LD2 / LD3 / LD4 (multiple structure).
     // opc 0x0 = LD4 interleaved, 0x8 = LD2 interleaved (Build 3),
-    // 0x7/0xA/0x6/0x2 = LD1 with 1/2/3/4 registers, contiguous.
-    // LD3 (opc 0x4, interleaved 3-reg) stays unimplemented and
-    // declines.
+    // 0x4 = LD3 interleaved (Build 4), 0x7/0xA/0x6/0x2 = LD1 with
+    // 1/2/3/4 registers, contiguous.
     // ------------------------------------------------------------------
     fn fp_ld_multi(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
         // T782 EL1: loads only (bit22==1 is L); stores go to fp_st_multi.
@@ -2464,6 +3400,7 @@ impl Orchestrator {
         let (is_interleaved, nregs) = match opc {
             0x0 => (true, 4usize),
             0x8 => (true, 2),
+            0x4 => (true, 3), // Build #4: LD3 interleaved.
             0x7 => (false, 1),
             0xA => (false, 2),
             0x6 => (false, 3),
@@ -2532,12 +3469,12 @@ impl Orchestrator {
     // ------------------------------------------------------------------
     // T782 EL1: ST1/ST2/ST3/ST4 (multiple-structure stores). Mirror of
     // fp_ld_multi: same opc -> nregs map (0x0 = ST4 interleaved,
-    // 0x8 = ST2 interleaved, 0x7/0xA/0x6/0x2 = ST1 with 1/2/3/4
-    // registers, contiguous), same post-index writeback (Rm==31
-    // immediate = bytes transferred, else Rn += Xm). LD3/ST3 (opc
-    // 0x4, interleaved 3-reg) stay unimplemented and decline.
-    // Fault order: the buffer is built first, the store runs, and the
-    // writeback + PC advance happen only on success.
+    // 0x8 = ST2 interleaved, 0x4 = ST3 interleaved (Build 4),
+    // 0x7/0xA/0x6/0x2 = ST1 with 1/2/3/4 registers, contiguous),
+    // same post-index writeback (Rm==31 immediate = bytes
+    // transferred, else Rn += Xm). Fault order: the buffer is built
+    // first, the store runs, and the writeback + PC advance happen
+    // only on success.
     // ------------------------------------------------------------------
     fn fp_st_multi(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
         // Stores only (bit22==0 is L==0); loads go to fp_ld_multi.
@@ -2557,6 +3494,7 @@ impl Orchestrator {
         let (is_interleaved, nregs) = match opc {
             0x0 => (true, 4usize),
             0x8 => (true, 2),
+            0x4 => (true, 3), // Build #4: ST3 interleaved.
             0x7 => (false, 1),
             0xA => (false, 2),
             0x6 => (false, 3),
@@ -2615,10 +3553,11 @@ impl Orchestrator {
     // Sweep words 0x4ddfc923 (ld1r {v3.4s}, [x9], #4) etc.
     // ------------------------------------------------------------------
     fn fp_ld1r(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
-        if (word & 0xBF20_0000) != 0x0D00_0000 || (word >> 22) & 1 == 0 {
+        if (word & 0xBF00_0000) != 0x0D00_0000 || (word >> 22) & 1 == 0 {
             return None;
         }
-        if (word >> 12) & 0xF != 0xC {
+        let opc = (word >> 12) & 0xF;
+        if opc != 0xC && opc != 0xE {
             return None;
         }
         let q = (word >> 30) & 1 == 1;
@@ -2627,6 +3566,15 @@ impl Orchestrator {
         if !post_index && rm != 0 {
             return None;
         }
+        // Build #4: LD2R/LD3R/LD4R. nregs = 1 + bit21 + 2*bit13
+        // (LD1R: opc 0xC, bit21=0; LD2R: 0xC, bit21=1; LD3R: 0xE,
+        // bit21=0; LD4R: 0xE, bit21=1). The single element is
+        // replicated to all lanes of each of the nregs registers.
+        // The mask above is widened (bit21 is part of the
+        // register-count encoding). Sweep words: 0x4d60e960
+        // (ld4r {v0.4s-v3.4s}, [x11]), 0x4dffe8a5 (ld4r
+        // {v5.4s-v8.4s}, [x5], #16).
+        let nregs = 1usize + ((word >> 21) & 1) as usize + 2 * ((word >> 13) & 1) as usize;
         let size = (word >> 10) & 0x3;
         let rn = ((word >> 5) & 0x1F) as usize;
         let rt = (word & 0x1F) as usize;
@@ -2648,14 +3596,17 @@ impl Orchestrator {
         for i in 0..nlanes {
             res = set_lane(res, esz, i, val);
         }
-        if q {
-            self.set_q128(rt, res);
-        } else {
-            self.set_q64(rt, res as u64);
+        for j in 0..nregs {
+            let rj = (rt + j) % 32;
+            if q {
+                self.set_q128(rj, res);
+            } else {
+                self.set_q64(rj, res as u64);
+            }
         }
         if post_index {
             let wb = if rm == 31 {
-                base.wrapping_add(esz_bytes as u64)
+                base.wrapping_add((nregs * esz_bytes) as u64)
             } else {
                 base.wrapping_add(self.read_gp(rm as usize, true))
             };
@@ -2679,11 +3630,11 @@ impl Orchestrator {
     // Sweep words 0x0d408120 (ld1 {v0.s}[0], [x9]) etc.
     // ------------------------------------------------------------------
     fn fp_ld1_single(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
-        if (word & 0xBF20_0000) != 0x0D00_0000 || (word >> 22) & 1 == 0 {
+        if (word & 0xBF00_0000) != 0x0D00_0000 || (word >> 22) & 1 == 0 {
             return None;
         }
         let size_code = (word >> 14) & 0x3;
-        if size_code == 0b11 || (word >> 13) & 1 != 0 {
+        if size_code == 0b11 {
             return None;
         }
         let q = (word >> 30) & 1 == 1;
@@ -2692,6 +3643,14 @@ impl Orchestrator {
         if !post_index && rm != 0 {
             return None;
         }
+        // Build #4: LD2/LD3/LD4 single-structure. nregs = 1 + bit21
+        // + 2*bit13 (LD1: bit21=0, bit13=0; LD2: bit21=1; LD3:
+        // bit13=1; LD4: bit21=1, bit13=1). The bit13==0 requirement
+        // is dropped (it was the LD1-only pin). Each register gets
+        // one element at the indexed lane, from consecutive
+        // addresses. The mask above is widened (bit21 is part of
+        // the register-count encoding).
+        let nregs = 1usize + ((word >> 21) & 1) as usize + 2 * ((word >> 13) & 1) as usize;
         let bit10 = (word >> 10) & 1;
         // Low bits of the lane index (the high bit is Q, per size).
         let idx_lo = match size_code {
@@ -2713,28 +3672,110 @@ impl Orchestrator {
         let esz = (esz_bytes * 8) as u32;
         let rn = ((word >> 5) & 0x1F) as usize;
         let rt = (word & 0x1F) as usize;
-        let datasize: usize = if q { 128 } else { 64 };
         let dmask: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
         let base = self.read_gp(rn, true);
-        let mut buf = [0u8; 8];
-        match self.fp_mem_load(base, &mut buf[..esz_bytes]) {
-            Some(Ok(())) => {}
-            Some(Err(r)) => return Some(Err(r)),
-            None => return None,
+        // Load all elements first (into a temp buffer), then write
+        // the registers, so a fault mid-transfer leaves no partial
+        // register state.
+        let mut vals = [0u64; 4];
+        for j in 0..nregs {
+            let mut buf = [0u8; 8];
+            match self.fp_mem_load(base.wrapping_add((j * esz_bytes) as u64), &mut buf[..esz_bytes]) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            let mut lane_bytes = [0u8; 8];
+            lane_bytes[..esz_bytes].copy_from_slice(&buf[..esz_bytes]);
+            vals[j] = u64::from_le_bytes(lane_bytes);
         }
-        let mut lane_bytes = [0u8; 8];
-        lane_bytes[..esz_bytes].copy_from_slice(&buf[..esz_bytes]);
-        let val = u64::from_le_bytes(lane_bytes);
-        let mut res = self.q128(rt) & dmask;
-        res = set_lane(res, esz, index, val);
-        if q {
-            self.set_q128(rt, res);
-        } else {
-            self.set_q64(rt, res as u64);
+        for j in 0..nregs {
+            let rj = (rt + j) % 32;
+            let mut res = self.q128(rj) & dmask;
+            res = set_lane(res, esz, index, vals[j]);
+            if q {
+                self.set_q128(rj, res);
+            } else {
+                self.set_q64(rj, res as u64);
+            }
         }
         if post_index {
             let wb = if rm == 31 {
-                base.wrapping_add(esz_bytes as u64)
+                base.wrapping_add((nregs * esz_bytes) as u64)
+            } else {
+                base.wrapping_add(self.read_gp(rm as usize, true))
+            };
+            self.write_gp(rn, wb, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1c build #4: ST1 (single structure) — store one lane
+    // of each of 1-4 registers. Mirror of fp_ld1_single: same
+    // size_code / index decode, same nregs = 1 + bit21 + 2*bit13,
+    // same post-index writeback (immediate amount = nregs *
+    // esz_bytes). size_code==3 (ST1R) declines. The stores run
+    // after all lanes are read, so a fault mid-transfer leaves no
+    // partial memory state. Sweep words: 0x0d0091c0 (st1 {v0.s}[1],
+    // [x14], libart), 0x4d008624 (st1 {v4.d}[1], [x17], libart),
+    // 0x4d207972 (st4 {v18.h-v21.h}[7], [x11], libcrypto).
+    // ------------------------------------------------------------------
+    fn fp_st1_single(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word & 0xBF00_0000) != 0x0D00_0000 || (word >> 22) & 1 == 1 {
+            return None;
+        }
+        let size_code = (word >> 14) & 0x3;
+        if size_code == 0b11 {
+            return None;
+        }
+        let q = (word >> 30) & 1 == 1;
+        let rm = (word >> 16) & 0x1F;
+        let post_index = (word >> 23) & 1 == 1;
+        if !post_index && rm != 0 {
+            return None;
+        }
+        let nregs = 1usize + ((word >> 21) & 1) as usize + 2 * ((word >> 13) & 1) as usize;
+        let bit10 = (word >> 10) & 1;
+        let idx_lo = match size_code {
+            0 => ((word >> 10) & 0x7) as usize,
+            1 => ((word >> 11) & 0x3) as usize,
+            _ => ((word >> 12) & 0x1) as usize,
+        };
+        let (esz_bytes, index) = match size_code {
+            0 => (1usize, ((q as usize) << 3) | idx_lo),
+            1 => (2usize, ((q as usize) << 2) | idx_lo),
+            _ => {
+                if bit10 == 1 {
+                    (8usize, q as usize)
+                } else {
+                    (4usize, ((q as usize) << 1) | idx_lo)
+                }
+            }
+        };
+        let esz = (esz_bytes * 8) as u32;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt = (word & 0x1F) as usize;
+        let base = self.read_gp(rn, true);
+        // Read all lanes first, then store, so a fault mid-transfer
+        // leaves no partial memory state.
+        let mut vals = [0u64; 4];
+        for j in 0..nregs {
+            let rj = (rt + j) % 32;
+            vals[j] = lane(self.q128(rj), esz, index);
+        }
+        for j in 0..nregs {
+            let addr = base.wrapping_add((j * esz_bytes) as u64);
+            match self.fp_mem_store(addr, &vals[j].to_le_bytes()[..esz_bytes]) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+        }
+        if post_index {
+            let wb = if rm == 31 {
+                base.wrapping_add((nregs * esz_bytes) as u64)
             } else {
                 base.wrapping_add(self.read_gp(rm as usize, true))
             };
@@ -2792,9 +3833,16 @@ impl Orchestrator {
         let u = (word >> 29) & 1;
         let size = (word >> 22) & 0x3;
         let b21 = (word >> 21) & 1;
+        let rm = (word >> 16) & 0x1F;
         let opc5 = (word >> 11) & 0x1F;
         let b10 = (word >> 10) & 1;
-        if !q || u != 1 || b21 != 1 || opc5 != 0x1B || b10 != 0 {
+        // Build #4: Rm==1 is REQUIRED. Without it, FADDP-scalar
+        // words (U=1, opc5==0x1B, b10==0, Rm==16) were mis-claimed
+        // as UCVTF. U=0 is the SCVTF twin (signed source).
+        // Sweep words: 0x5e21d800 (scvtf s0, s0, libart),
+        // 0x5e61d800 (scvtf d0, d0, libart/libprocessgroup),
+        // 0x7e61d800 (ucvtf d0, d0).
+        if !q || b21 != 1 || rm != 1 || opc5 != 0x1B || b10 != 0 {
             return None;
         }
         let rn = ((word >> 5) & 0x1F) as usize;
@@ -2802,11 +3850,19 @@ impl Orchestrator {
         let bits: u64 = match size {
             0 => {
                 let v = self.q128(rn) as u32;
-                (v as f32).to_bits() as u64
+                if u == 1 {
+                    (v as f32).to_bits() as u64
+                } else {
+                    (v as i32 as f32).to_bits() as u64
+                }
             }
             1 => {
                 let v = self.q128(rn) as u64;
-                (v as f64).to_bits()
+                if u == 1 {
+                    (v as f64).to_bits()
+                } else {
+                    (v as i64 as f64).to_bits()
+                }
             }
             _ => return None,
         };
@@ -2839,6 +3895,83 @@ impl Orchestrator {
         let v = self.q128(rn);
         let sum = (v as u64).wrapping_add((v >> 64) as u64);
         self.set_q64(rd, sum);
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1c build #4: FADDP (scalar) — AdvSIMD scalar copy
+    // class (bits[28:24]==11110), Q=1, U=1, bit21=1, Rm==0b10000,
+    // opc5==0x1B, bit10==0, size==0 (S, .2s) / 1 (D, .2d). Adds the
+    // two lanes of Vn (floating-point) into the scalar Vd. (The
+    // integer ADDP-scalar is fp_addp_scalar above: U=0, size==3,
+    // Rm==17, opc5==0x17.) Sweep words: 0x7e70d8a6 (faddp d6,
+    // v5.2d, libart), 0x7e30d842 (faddp s2, v1.2s).
+    // ------------------------------------------------------------------
+    fn fp_faddp_scalar(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let q = (word >> 30) & 1 == 1;
+        let u = (word >> 29) & 1;
+        let size = (word >> 22) & 0x3;
+        let b21 = (word >> 21) & 1;
+        let rm = (word >> 16) & 0x1F;
+        let opc5 = (word >> 11) & 0x1F;
+        let b10 = (word >> 10) & 1;
+        if !q || u != 1 || size > 1 || b21 != 1 || rm != 0b10000 || opc5 != 0x1B || b10 != 0 {
+            return None;
+        }
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let v = self.q128(rn);
+        if size == 1 {
+            let a = f64::from_bits(v as u64);
+            let b = f64::from_bits((v >> 64) as u64);
+            self.set_q64(rd, (a + b).to_bits());
+        } else {
+            let a = f32::from_bits(v as u32);
+            let b = f32::from_bits((v >> 32) as u32);
+            self.set_q64(rd, (a + b).to_bits() as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1c build #4: FCVTZS / FCVTZU (scalar, integer) —
+    // AdvSIMD scalar copy class (bits[28:24]==11110), Q=1, bit21=1,
+    // Rm==0b00001, opc5==0x17, bit10==0, size==2 (S) / 3 (D)
+    // (bit23==1 is part of the opcode; bit22 selects S/D). Converts
+    // the integer in Vn to FP in Vd: U=0 is FCVTZS (signed source),
+    // U=1 is FCVTZU (unsigned source). (The vector twin is the
+    // UCVTF/SCVTF-vector arm in fp_simd_3reg.) Sweep words:
+    // 0x5ea1b801 (fcvtzs s1, s0), 0x5ee1b801 (fcvtzs d1, d0),
+    // 0x7ea1b801 (fcvtzu s1, s0).
+    // ------------------------------------------------------------------
+    fn fp_scalar_fcvt(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let q = (word >> 30) & 1 == 1;
+        let u = (word >> 29) & 1;
+        let size = (word >> 22) & 0x3;
+        let b21 = (word >> 21) & 1;
+        let rm = (word >> 16) & 0x1F;
+        let opc5 = (word >> 11) & 0x1F;
+        let b10 = (word >> 10) & 1;
+        if !q || b21 != 1 || rm != 1 || opc5 != 0x17 || b10 != 0 || (size != 2 && size != 3) {
+            return None;
+        }
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let v = self.q128(rn);
+        let bits: u64 = if size == 3 {
+            if u == 1 {
+                ((v as u64) as f64).to_bits()
+            } else {
+                ((v as u64 as i64) as f64).to_bits()
+            }
+        } else if u == 1 {
+            ((v as u32) as f32).to_bits() as u64
+        } else {
+            ((v as u32 as i32) as f32).to_bits() as u64
+        };
+        self.set_q64(rd, bits);
         self.advance_pc(pc);
         Some(Ok(()))
     }
@@ -3061,6 +4194,86 @@ impl Orchestrator {
             }
             self.machine.ram[off1..off1 + 8].copy_from_slice(&lo.to_le_bytes());
             self.machine.ram[off2..off2 + 8].copy_from_slice(&hi.to_le_bytes());
+        }
+        if let Some(wbaddr) = wb {
+            self.write_gp(rn, wbaddr, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1c build #4: LDP / STP (S pairs). Mirror of
+    // fp_ldp_stp_d with 4-byte scale. Index modes: (bit24,bit23) =
+    // (1,0) unsigned offset (imm7*4), (1,1) pre-index
+    // (imm7_sext*4, wb), (0,1) post-index (imm7_sext*4, wb),
+    // (0,0) non-temporal (imm7_sext*4, no wb — the D-form returns
+    // None here, but STNP-S is in the residual). Loads fill both
+    // registers only after both halves load (fault-order); stores
+    // translate both halves before writing either. Sweep words:
+    // 0x2d400660 (ldp s0, s1, [x19]), 0x2d4307e0 (ldp s0, s1,
+    // [sp, #24]), 0x2c38764d (stnp s13, s29, [x18, #-64]).
+    // ------------------------------------------------------------------
+    fn fp_ldp_stp_s(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let is_load = (word >> 22) & 1 == 1;
+        let bit24 = (word >> 24) & 1;
+        let bit23 = (word >> 23) & 1;
+        let imm7 = ((word >> 15) & 0x7F) as i64;
+        let imm7_sext = (imm7 << 57) >> 57;
+        let rt2 = ((word >> 10) & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt = (word & 0x1F) as usize;
+        let base = self.read_gp(rn, true);
+        let (addr, wb) = if bit24 == 1 && bit23 == 0 {
+            (base.wrapping_add((imm7 as u64).wrapping_mul(4)), None)
+        } else if bit24 == 1 && bit23 == 1 {
+            let a = base.wrapping_add((imm7_sext as u64).wrapping_mul(4));
+            (a, Some(a))
+        } else if bit24 == 0 && bit23 == 1 {
+            (base, Some(base.wrapping_add((imm7_sext as u64).wrapping_mul(4))))
+        } else {
+            // Non-temporal (STNP-S / LDNP-S): signed offset, no wb.
+            (base.wrapping_add((imm7_sext as u64).wrapping_mul(4)), None)
+        };
+        if is_load {
+            let mut b0 = [0u8; 4];
+            match self.fp_mem_load(addr, &mut b0) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            let mut b1 = [0u8; 4];
+            match self.fp_mem_load(addr.wrapping_add(4), &mut b1) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            self.set_q64(rt, u32::from_le_bytes(b0) as u64);
+            self.set_q64(rt2, u32::from_le_bytes(b1) as u64);
+        } else {
+            let lo = self.machine.cpu[0].qregs[rt][0] as u32;
+            let hi = self.machine.cpu[0].qregs[rt2][0] as u32;
+            let pa1 = match self.translate_data_orch(addr, Access::Write) {
+                Ok(p) => p,
+                Err(r) => return Some(Err(r)),
+            };
+            let pa2 = match self.translate_data_orch(addr.wrapping_add(4), Access::Write) {
+                Ok(p) => p,
+                Err(r) => return Some(Err(r)),
+            };
+            let off1 = match self.ram_offset(pa1, 4) {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+            let off2 = match self.ram_offset(pa2, 4) {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+            if is_kernel_text_va(addr) {
+                self.invalidate_code_cache();
+            }
+            self.machine.ram[off1..off1 + 4].copy_from_slice(&lo.to_le_bytes());
+            self.machine.ram[off2..off2 + 4].copy_from_slice(&hi.to_le_bytes());
         }
         if let Some(wbaddr) = wb {
             self.write_gp(rn, wbaddr, true);

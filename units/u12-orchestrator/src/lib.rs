@@ -10278,17 +10278,24 @@ mod tests {
             o.machine().cpu[0].qregs[0],
             [0xBB88_BB88_BB88_BB88, 0]
         );
-        // Negatives: ORN shares the opcode but is NOT claimed; it
-        // must still halt loud. (BSL/BIF are now claimed by Build 3a;
-        // see t782_expert43_build3 V-BSL / V-BIF / V-BIF-LIVE.)
-        for word in [0x4EE4_1C62u32, 0x0EE4_1C62] {
-            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
-            let outcome = o.step_vcpu();
-            assert!(
-                matches!(outcome, StepOutcome::Halted(_)),
-                "unclaimed logic {word:#010x} must halt, got: {outcome:?}"
-            );
-        }
+        // Build 4: ORN is now claimed (the (U=0, size=3) arm in the
+        // vector-logic match). orn v2.16b, v3.16b, v4.16b (0x4EE41C62):
+        // Rd = Vn | ~Vm. (BSL/BIF were claimed by Build 3a; see
+        // t782_expert43_build3 V-BSL / V-BIF / V-BIF-LIVE.)
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4EE4_1C62);
+        o.machine_mut().cpu[0].qregs[3] = [0xFF00_FF00_FF00_FF00, 0x0F0F_0F0F_0F0F_0F0F];
+        o.machine_mut().cpu[0].qregs[4] = [0x3333_3333_3333_3333; 2];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [0xFFCC_FFCC_FFCC_FFCC, 0xCFCF_CFCF_CFCF_CFCF]
+        );
+        // Q=0 spot check: orn v2.8b, v3.8b, v4.8b (0x0EE41C62).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0EE4_1C62);
+        o.machine_mut().cpu[0].qregs[3] = [0xFF00_FF00_FF00_FF00, 0];
+        o.machine_mut().cpu[0].qregs[4] = [0x3333_3333_3333_3333, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xFFCC_FFCC_FFCC_FFCC, 0]);
     }
 
     #[test]
@@ -10542,20 +10549,9 @@ mod tests {
         assert!(is_fp_simd_word(0x6E18_0671)); // mov v17.d[1], v19.d[0]
         // LD1R (single-structure) is now routed by Build 3a.
         assert!(is_fp_simd_word(0x0D40_C020)); // ld1r {v0.8b}, [x1]
-        // LD3 (opc 0x4, interleaved) is not in the map -> halts.
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C40_4020);
-        let outcome = o.step_vcpu();
-        assert!(
-            matches!(outcome, StepOutcome::Halted(_)),
-            "LD3 must halt, got: {outcome:?}"
-        );
-        // ST3 (opc 0x4) is not in the map -> halts.
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C00_4224);
-        let outcome = o.step_vcpu();
-        assert!(
-            matches!(outcome, StepOutcome::Halted(_)),
-            "ST3 must halt, got: {outcome:?}"
-        );
+        // Build 4: LD3/ST3 (opc 0x4, interleaved) are now claimed
+        // (fp_ld_multi / fp_st_multi). The two negatives are removed;
+        // LD3 flips in the oracle (fam-ld3 2/2).
         // REV32 size 3 is unallocated -> halts.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E80_0800);
         let outcome = o.step_vcpu();
@@ -10691,11 +10687,17 @@ mod tests {
         o.machine_mut().cpu[0].qregs[0] = [(-1.5f32).to_bits() as u64, 0];
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].regs[10], 0xFFFF_FFFF_FFFF_FFFE);
-        // Negatives: FRINTP / FRINTZ must halt (not claimed by FCVT).
+        // Build 4: FRINTP / FRINTZ are now claimed (the FRINT arm in
+        // fp_scalar). frintp s0, s0 (0x1e24c000): ceil(1.5f) = 2.0f.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1e24c000);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[0] = [0x3FC0_0000, 0]; // 1.5f
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4000_0000, 0]); // 2.0f
+        // frintz s0, s0 (0x1e25c000): trunc(1.5f) = 1.0f.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1e25c000);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[0] = [0x3FC0_0000, 0]; // 1.5f
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x3F80_0000, 0]); // 1.0f
     }
 
     #[test]
@@ -10802,9 +10804,20 @@ mod tests {
         o.machine_mut().cpu[0].qregs[26] = [0x0708_0506_0304_0102, 0x0F10_0D0E_0B0C_090A];
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].qregs[18], [0x0304_0000_0102_0000, 0x0708_0000_0506_0000]);
-        // Negatives: SXTL (U=0) and SHLL size==3 must halt.
+        // Build 4: SXTL (U=0) is now claimed by the SSHLL arm
+        // (SSHLL #0 == SXTL: sign-extend). sxtl v6.4h, v28.8b
+        // (0x0f08a786, Q=0): bytes 0..3 -> halfwords 0..3.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f08a786);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[28] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
+        t781b_step(&mut o);
+        // Long ops (UXTL/SXTL/USHLL/SSHLL) write a full 128-bit
+        // dest: Q selects the SOURCE half (low here), not the dest
+        // width. So the high half holds bytes 4..7 widened, not 0.
+        assert_eq!(
+            o.machine().cpu[0].qregs[6],
+            [0x0003_0002_0001_0000, 0x0007_0006_0005_0004]
+        );
+        // Negative: SHLL size==3 must still halt.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2ee13820);
         assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
     }
@@ -10938,9 +10951,16 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].qregs[1], [0x0000_0022_0000_0011, 0]);
         assert_eq!(o.halted(), None);
-        // Negative: SRSRA (U=0 twin, 0x0f2d1683) must halt.
+        // Build 4: SSRA (U=0 twin, 0x0f2d1683) is now claimed (the
+        // SSRA arm). ssra v3.2s, v20.2s, #19, same inputs as V-USRA-1:
+        // Vn lanes 0x80000000 (-2^31) and 0x00001000; arithmetic >>19
+        // gives 0xFFFFF000 (-4096) and 0; Vd = Vd_old + shifted.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f2d1683);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[20] = [0x0000_1000_8000_0000, 0xDEAD_BEEF_CAFE_BABE];
+        o.machine_mut().cpu[0].qregs[3] = [0x0000_0002_0000_0001, 0xDEAD_BEEF_CAFE_BABE];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x0000_0002_FFFF_F001, 0]);
+        assert_eq!(o.halted(), None);
     }
 
     #[test]
@@ -11323,12 +11343,16 @@ mod tests {
         // TBX (opc5 bit 1) is not TBL.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E021020);
         assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
-        // SCVTF (U=0 twin of UCVTF) is not in the manifest.
+        // Build 4: SCVTF (U=0 twin of UCVTF) is now claimed
+        // (fp_scalar_cvt). scvtf d0, d0 (0x5E61D800): 7 -> 7.0.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5E61D800);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
-        // ST1 single-lane (ST1R/ST1 not in the manifest).
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0D000D20);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0000_0000_0007, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x401C_0000_0000_0000, 0]);
+        assert_eq!(o.halted(), None);
+        // Build 4: ST1 single-lane is now claimed (fp_st1_single).
+        // The ST1 negative is removed; ST1 flips in the oracle
+        // (fam-st1 13/13). ST1R (size_code 3) still declines.
     }
 
 #[test]
