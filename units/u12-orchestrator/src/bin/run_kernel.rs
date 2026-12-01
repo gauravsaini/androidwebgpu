@@ -156,6 +156,26 @@ fn step_rate(steps: u64, secs: f64) -> f64 {
     }
 }
 
+/// T782 Step 4 b8 syscalls probe: read a guest NUL-terminated ASCII string
+/// at VA `ptr` via the fetch path. Best effort only: XN data pages fail
+/// translation, so this returns None for stack/.rodata strings.
+fn guest_cstr(orch: &Orchestrator, ptr: u64) -> Option<String> {
+    let mut s = String::new();
+    for (_, w) in orch.debug_fetch_around(ptr, 8) {
+        let word = w.ok()?;
+        for b in word.to_le_bytes() {
+            if b == 0 {
+                return if s.is_empty() { None } else { Some(s) };
+            }
+            if !(0x20..0x7f).contains(&b) {
+                return None;
+            }
+            s.push(b as char);
+        }
+    }
+    None
+}
+
 fn main() {
     let mut kernel_path = "/mnt/sdb1/aosp/Image".to_string();
     let mut dtb_path: Option<String> = None;
@@ -523,6 +543,15 @@ fn main() {
     let trace_start: Option<u64> = env::var("TRACE_WINDOW_START").ok().and_then(|s| s.parse().ok());
     let trace_end: Option<u64> = env::var("TRACE_WINDOW_END").ok().and_then(|s| s.parse().ok());
     let periodic_sample: bool = env::var_os("TRACE_PERIODIC_1M").is_some();
+    // T782 Step 4 b8 syscalls probe: EL0 SVC/ERET tracer, env-gated
+    // (TRACE_EL0_SYSCALLS=1). Permanent flag. SVC entry is detected by
+    // an svc_count() delta across one step_vcpu(); ERET return by an
+    // EL1->EL0 mode transition across one step. Pending syscalls are
+    // keyed by TPIDR_EL0 (stable per thread) so a thread switch between
+    // SVC and ERET still attributes the return to the right call.
+    let trace_syscalls: bool = env::var_os("TRACE_EL0_SYSCALLS").is_some();
+    let mut pending_svc: std::collections::HashMap<u64, (u64, u64, u64)> =
+        std::collections::HashMap::new(); // tpidr -> (x8, callsite_pc, svc_step)
     // Track last 10,000 PCs in a ring buffer for Cap Rule verification
     let mut last_10k_pcs = vec![0u64; 10_000];
     let mut last_10k_idx = 0;
@@ -682,7 +711,80 @@ fn main() {
             use std::io::Write;
             std::io::stdout().flush().ok();
         }
-        match orch.step_vcpu() {
+        // T782 Step 4 b8 syscalls probe: pre-step EL0 regs (the SVC call).
+        let pre_mode = orch.machine().cpu[0].pstate & 0x1f;
+        let pre_svc = orch.svc_count();
+        let (pre_x0, pre_x1, pre_x2, pre_x3, pre_x8, pre_lr, pre_tpidr) =
+            if trace_syscalls && is_el0 {
+                let cpu = &orch.machine().cpu[0];
+                (
+                    cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.regs[8],
+                    cpu.regs[30], cpu.sysregs.tpidr_el0,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
+        let outcome = orch.step_vcpu();
+        if trace_syscalls {
+            // v2: log EVERY SVC (execveat 281 was invisible to the v1 six-number filter).
+            if orch.svc_count() > pre_svc && is_el0 {
+                let elr = orch.machine().cpu[0].sysregs.elr_el1;
+                pending_svc.insert(pre_tpidr, (pre_x8, elr.wrapping_sub(4), step));
+                let mut line = format!(
+                    "[syscall] step={step} tpidr={pre_tpidr:#018x} elr={elr:#018x} callsite={:#018x} x8={pre_x8} x0={pre_x0:#018x} x1={pre_x1:#018x} x2={pre_x2:#018x} x3={pre_x3:#018x} lr={pre_lr:#018x}",
+                    elr.wrapping_sub(4)
+                );
+                if pre_x8 == 56 {
+                    if let Some(path) = guest_cstr(&orch, pre_x1) {
+                        line.push_str(&format!(" path={path:?}"));
+                    }
+                }
+                println!("{line}");
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+            }
+            let post_mode = orch.machine().cpu[0].pstate & 0x1f;
+            if matches!(pre_mode, 4 | 5) && post_mode == 0 {
+                let cpu = &orch.machine().cpu[0];
+                let ret = cpu.regs[0] as i64;
+                let tpidr = cpu.sysregs.tpidr_el0;
+                match pending_svc.remove(&tpidr) {
+                    Some((x8, callsite, svc_step)) => {
+                        println!(
+                            "[syscall-ret] step={} svc_step={svc_step} x8={x8} ret={ret} errno={} callsite={callsite:#018x} tpidr={tpidr:#018x} elr={:#018x}",
+                            orch.steps(),
+                            if ret < 0 { -ret } else { 0 },
+                            cpu.sysregs.elr_el1
+                        );
+                        use std::io::Write;
+                        std::io::stdout().flush().ok();
+                    }
+                    None => {
+                        // Orphan ERET: a syscall whose SVC predates the snapshot.
+                        // Genuine only if the return address follows an SVC insn
+                        // (IRQ returns to EL0 fail this test and stay silent).
+                        let elr = cpu.sysregs.elr_el1;
+                        let is_svc_ret = orch
+                            .debug_fetch_around(elr.wrapping_sub(4), 1)
+                            .first()
+                            .and_then(|(_, w)| w.as_ref().ok().copied())
+                            .map(|word| (word & 0xFFE0_001F) == 0xD400_0001)
+                            .unwrap_or(false);
+                        if is_svc_ret {
+                            println!(
+                                "[syscall-ret-orphan] step={} ret={ret} errno={} tpidr={tpidr:#018x} elr={elr:#018x} callsite={:#018x}",
+                                orch.steps(),
+                                if ret < 0 { -ret } else { 0 },
+                                elr.wrapping_sub(4)
+                            );
+                            use std::io::Write;
+                            std::io::stdout().flush().ok();
+                        }
+                    }
+                }
+            }
+        }
+        match outcome {
             StepOutcome::Continue => {}
             StepOutcome::WfiYield { addr } => {
                 halt_reason = Some(HaltReason::Wfi { addr });
