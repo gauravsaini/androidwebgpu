@@ -122,6 +122,11 @@ fn start_level(granule: Granule, ia_bits: u32) -> Option<u32> {
 pub struct DetailedFault {
     pub va: u64,
     pub is_permission: bool,
+    /// Set for an alignment fault (DFSC 0x21): an unaligned access
+    /// that must fault instead of reading/writing across a page
+    /// boundary (T782 Build 11: unaligned exclusives). `level` is
+    /// meaningless for this kind.
+    pub is_alignment: bool,
     pub level: u8,
 }
 
@@ -130,8 +135,11 @@ impl DetailedFault {
     ///
     /// Translation fault: 0b0001LL (LL = level 0..=3) -> 0x04..=0x07
     /// Permission fault:  0b0011LL (LL = level 0..=3) -> 0x0c..=0x0f
+    /// Alignment fault:   0b100001 -> 0x21
     pub fn dfsc(&self) -> u32 {
-        if self.is_permission {
+        if self.is_alignment {
+            0b100001
+        } else if self.is_permission {
             0b001100 | (self.level as u32 & 3)
         } else {
             0b000100 | (self.level as u32 & 3)
@@ -157,12 +165,12 @@ pub enum El {
 fn read_desc(ram: &[u8], pa: u64, va: u64, ram_base: u64, level: u8) -> Result<u64, DetailedFault> {
     let rebased = pa
         .checked_sub(ram_base)
-        .ok_or(DetailedFault { va, is_permission: false, level })?;
+        .ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level })?;
     let end = rebased
         .checked_add(8)
-        .ok_or(DetailedFault { va, is_permission: false, level })?;
+        .ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level })?;
     if end > ram.len() as u64 {
-        return Err(DetailedFault { va, is_permission: false, level });
+        return Err(DetailedFault { va, is_permission: false, is_alignment: false, level });
     }
     // Bounds proven above; `rebased <= ram.len()` always fits in `usize`
     // because `ram.len()` itself is a `usize`.
@@ -302,28 +310,28 @@ fn translate_impl(
     } else {
         (state.ttbr0, state.tcr & 0x3F, (state.tcr >> 14) & 0x3)
     };
-    let granule = Granule::decode(tg, upper).ok_or(DetailedFault { va, is_permission: false, level: 0 })?;
+    let granule = Granule::decode(tg, upper).ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 })?;
     if !(16..=63).contains(&tsz) {
-        return Err(DetailedFault { va, is_permission: false, level: 0 });
+        return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 });
     }
     let ia_bits = (64 - tsz) as u32;
     if ia_bits > 48 {
-        return Err(DetailedFault { va, is_permission: false, level: 0 });
+        return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 });
     }
 
     // VA must lie inside its region: low region all-zero top bits,
     // high region all-one top bits.
     if upper {
         if cva >> ia_bits != u64::MAX >> ia_bits {
-            return Err(DetailedFault { va, is_permission: false, level: 0 });
+            return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 });
         }
     } else if cva >> ia_bits != 0 {
-        return Err(DetailedFault { va, is_permission: false, level: 0 });
+        return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 });
     }
 
-    let level0 = start_level(granule, ia_bits).ok_or(DetailedFault { va, is_permission: false, level: 0 })?;
+    let level0 = start_level(granule, ia_bits).ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level: 0 })?;
     if ttbr & (granule.bytes() - 1) != 0 {
-        return Err(DetailedFault { va, is_permission: false, level: level0 as u8 });
+        return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: level0 as u8 });
     }
     // Physical address bits only: attribute bits above bit 47 never leak
     // into table bases or output addresses.
@@ -336,20 +344,20 @@ fn translate_impl(
     let mut no_write = false;
 
     for level in level0..=3 {
-        let (hi, lo) = index_range(granule, level).ok_or(DetailedFault { va, is_permission: false, level: level as u8 })?;
+        let (hi, lo) = index_range(granule, level).ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level: level as u8 })?;
         let width = hi - lo + 1;
         let index = (cva >> lo) & ((1u64 << width) - 1);
         let entry_pa = table_base
             .checked_add(index * 8)
-            .ok_or(DetailedFault { va, is_permission: false, level: level as u8 })?;
+            .ok_or(DetailedFault { va, is_permission: false, is_alignment: false, level: level as u8 })?;
         let desc = read_desc(ram, entry_pa, va, ram_base, level as u8)?;
 
         match desc & 0b11 {
-            0b00 | 0b10 => return Err(DetailedFault { va, is_permission: false, level: level as u8 }), // invalid / reserved
+            0b00 | 0b10 => return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: level as u8 }), // invalid / reserved
             0b01 => {
                 // Block descriptor: valid at levels 0..2 only.
                 if level == 3 {
-                    return Err(DetailedFault { va, is_permission: false, level: 3 });
+                    return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 3 });
                 }
                 return finish_block(desc, cva, lo, access, el, no_exec_pxn, no_exec_uxn, no_write, level as u8);
             }
@@ -361,7 +369,7 @@ fn translate_impl(
                 // Table descriptor: descend. Bits [1:0] are the type tag;
                 // the remaining low bits of the base must be zero.
                 if desc & (granule.bytes() - 1) != 0b11 {
-                    return Err(DetailedFault { va, is_permission: false, level: level as u8 });
+                    return Err(DetailedFault { va, is_permission: false, is_alignment: false, level: level as u8 });
                 }
                 // PXNTable (bit 59) denies EL1 execute below; UXNTable/
                 // XNTable (bit 60) denies EL0 execute below (T632).
@@ -373,7 +381,7 @@ fn translate_impl(
         }
     }
     // Unreachable: the level-3 iteration always returns.
-    Err(DetailedFault { va, is_permission: false, level: 3 })
+    Err(DetailedFault { va, is_permission: false, is_alignment: false, level: 3 })
 }
 
 /// Permission check + output-address assembly for a block/page descriptor.
@@ -406,10 +414,10 @@ fn finish_block(
     };
     match access {
         Access::Write if read_only || no_write => {
-            return Err(DetailedFault { va, is_permission: true, level });
+            return Err(DetailedFault { va, is_permission: true, is_alignment: false, level });
         }
         Access::Execute if exec_denied => {
-            return Err(DetailedFault { va, is_permission: true, level });
+            return Err(DetailedFault { va, is_permission: true, is_alignment: false, level });
         }
         _ => {}
     }
@@ -573,7 +581,7 @@ mod tests {
         w64(&mut ram, leaf, page(0x800000, 0b01) | (1u64 << 54)); // UXN
         assert_eq!(
             translate_detailed_el(&st4k(0x1000), &ram, 0, 0x401234, Access::Execute, El::El0),
-            Err(DetailedFault { va: 0x401234, is_permission: true, level: 3 })
+            Err(DetailedFault { va: 0x401234, is_permission: true, is_alignment: false, level: 3 })
         );
     }
 
@@ -584,7 +592,7 @@ mod tests {
         w64(&mut ram, 0x2000, table(0x3000) | (1u64 << 60));
         assert_eq!(
             translate_detailed_el(&st4k(0x1000), &ram, 0, 0x401234, Access::Execute, El::El0),
-            Err(DetailedFault { va: 0x401234, is_permission: true, level: 3 })
+            Err(DetailedFault { va: 0x401234, is_permission: true, is_alignment: false, level: 3 })
         );
     }
 
@@ -924,7 +932,7 @@ mod tests {
             translate_detailed(&st, &ram, 0, 0x0200_0000_0040_1234, Access::Read),
             Err(DetailedFault {
                 va: 0x0200_0000_0040_1234,
-                is_permission: false,
+                is_permission: false, is_alignment: false,
                 level: 0
             })
         );
@@ -951,7 +959,7 @@ mod tests {
             translate_detailed_el(&st, &ram, 0, 0x02FFFF8000401234, Access::Execute, El::El1),
             Err(DetailedFault {
                 va: 0x02FFFF8000401234,
-                is_permission: false,
+                is_permission: false, is_alignment: false,
                 level: 0
             })
         );

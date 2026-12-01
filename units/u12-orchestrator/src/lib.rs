@@ -1776,6 +1776,30 @@ impl Orchestrator {
         }
     }
 
+    /// T782 Build 11: record an alignment fault for `va` and return the
+    /// Err the fast-path contract needs. `step_vcpu` takes
+    /// `last_mmu_fault` and delivers the data abort (VBAR+0x200/0x400,
+    /// FAR=va, DFSC 0x21) instead of halting. Unaligned exclusives
+    /// (LDXR/STXR/LDLR/STLR/LDXP/STXP) fault on real ARM; the old code
+    /// translated once and read/wrote flat, silently taking bytes from
+    /// the physically-adjacent page when the access straddled a 4K
+    /// boundary. An aligned access can never straddle (size <= 8
+    /// divides 4096; pair elements are translated separately), so the
+    /// alignment check closes the whole class.
+    fn alignment_fault(&mut self, va: u64, access: Access) -> HaltReason {
+        let df = DetailedFault {
+            va,
+            is_permission: false,
+            is_alignment: true,
+            level: 0,
+        };
+        self.last_mmu_fault = Some((va, access, df));
+        HaltReason::WasmTrap {
+            addr: va,
+            message: format!("mmu_fault: AlignmentFault {{ va: {va} }}"),
+        }
+    }
+
     /// Shared VA->PA translation. MMU off (SCTLR_EL1.M == 0): identity.
     fn translate_va(&self, va: u64, access: Access) -> Result<u64, MemFault> {
         self.translate_va_detailed(va, access).map_err(|df| {
@@ -3445,6 +3469,16 @@ fn t768_classify(word: u32) -> usize {
             } else {
                 self.machine.cpu[0].regs[rn]
             };
+            // T782 Build 11: unaligned exclusives fault on real ARM
+            // (DFSC 0x21); the old code translated once and read/wrote
+            // flat, spilling across a page boundary. An aligned access
+            // cannot straddle (nbytes <= 8 divides 4096).
+            if va % nbytes != 0 {
+                return Some(Err(self.alignment_fault(
+                    va,
+                    if is_load { Access::Read } else { Access::Write },
+                )));
+            }
             if is_load {
                 // Rs must be 11111 for loads; otherwise fall through.
                 if (word >> 16) & 0x1F != 0b11111 {
@@ -3545,6 +3579,16 @@ fn t768_classify(word: u32) -> usize {
                 } else {
                     self.machine.cpu[0].regs[rn]
                 };
+                // T782 Build 11: same alignment fault as §6c. The
+                // pair-boundary straddle is safe (each element is
+                // translated separately); only an unaligned
+                // within-element straddle can spill.
+                if va % elem_bytes != 0 {
+                    return Some(Err(self.alignment_fault(
+                        va,
+                        if is_load { Access::Read } else { Access::Write },
+                    )));
+                }
                 if is_load {
                     if (word >> 16) & 0x1F != 0b11111 {
                         return None;
@@ -3674,6 +3718,11 @@ fn t768_classify(word: u32) -> usize {
                 self.machine.cpu[0].regs[rn]
             };
             let access = if is_load { Access::Read } else { Access::Write };
+            // T782 Build 11: unaligned load-acquire/store-release
+            // faults (same rule as §6c exclusives).
+            if va % nbytes != 0 {
+                return Some(Err(self.alignment_fault(va, access)));
+            }
             let pa = match self.translate_data_orch(va, access) {
                 Ok(pa) => pa,
                 Err(reason) => return Some(Err(reason)),
@@ -4830,8 +4879,12 @@ fn t768_classify(word: u32) -> usize {
         // base = Xn (Rn != 31). opc = bits[31:30] (00=32-bit pair,
         // 01=LDPSW load-only, 10=64-bit pair); bit26 V=0 (integer regs);
         // idx = bits[24:23] (00/10 signed offset, 01 post-index,
-        // 11 pre-index); L = bit22. ram_offset failure returns None
-        // (MMIO pairs belong to the WASM path).
+        // 11 pre-index); L = bit22. T782 Build 11: both halves are
+        // pre-validated (validate_va_range) before either is written
+        // or any register is touched; a fault returns Err (data abort
+        // via last_mmu_fault) and an outside-RAM half returns Err too
+        // (a pair straddling into MMIO has no fast-path home, and the
+        // interpreter has no LoadPair/StorePair IrOp to fall back to).
         if (word >> 25) & 0x1F == 0b10100 && (word >> 26) & 1 == 0 {
             let opc = (word >> 30) & 0x3;
             let is_load = (word >> 22) & 1 == 1;
@@ -4858,6 +4911,23 @@ fn t768_classify(word: u32) -> usize {
                         Access::Read
                     };
                     let va2 = va.wrapping_add(scale as u64);
+                    // T782 Build 11: pre-validate BOTH halves (translate
+                    // + bounds-check every covered page) before writing
+                    // either half or any register. The old code wrote the
+                    // first half, then faulted on the second (partial
+                    // commit); on a second-half None it fell through to
+                    // the interpreter, which re-executed the first half
+                    // (no LoadPair/StorePair IrOp exists).
+                    match self.validate_va_range(va, access, (2 * scale) as u64) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "pair access outside RAM".to_string(),
+                            }));
+                        }
+                    }
                     if is_store {
                         let v1 = if rt1 == 31 {
                             0
@@ -5168,85 +5238,111 @@ fn t768_classify(word: u32) -> usize {
         // 23. T768: LDR/STR (register offset), W/X sizes. Valley profile:
         // 86,957 fall-throughs (4.3% of 50M-52M): LDR X8,[X19,X8] and
         // STR X9,[X8,X10] (option 011, S=0). Semantics mirror U2's
-        // register-offset lift exactly (u2-ir-lift ~2131-2260): Rn==31
-        // traps in U2 (R_LS_SP) so it is NOT claimed here; opc 10 with
-        // size 3 is PRFM (true no-op); shift_amt = size_bits if S else 0;
-        // option 011/111 = Rm << shift, 010 = (u32)Rm << shift,
+        // register-offset lift exactly (u2-ir-lift ~2131-2260).
+        // T782 Build 11: Rn==31 (SP base) is claimed here too — the
+        // Build 10 forward-run wall (step 3,729,989,988):
+        // `ldr x25, [sp, x28]` (0xf87c6bf9) trapped R_LS_SP because
+        // the Wave-4 register file has no SP. The fast path reads
+        // cpu.sp as the base (like §7/§8); opc 10 with size 3 is PRFM
+        // (true no-op, SP base included). shift_amt = size_bits if S
+        // else 0; option 011/111 = Rm << shift, 010 = (u32)Rm << shift,
         // 110 = sign-extended Wm << shift; opc 00=STR, 01=LDR,
         // 10 (size<=2)=LDRS sign-extended to 64, 11 (size<=1)=LDRS to 32.
         // (ARM/U2: opc 10 is the 64-bit sign-extend, opc 11 the 32-bit
         // one. NOTE: pre-existing S7 had these two swapped for B/H sizes
         // in its comment and body ("10=LDRS->W, 11=LDRS->X"); fixed in
         // T782 Build 8: the S7/S8/S9 arms now follow ARM/U2, like S23.)
+        // SP-relative addresses outside RAM return Err (mirror §7: U2
+        // would trap them anyway); non-SP keeps the MMIO fall-through.
         if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 {
             let size_bits = (word >> 30) & 0x3;
             let opc = (word >> 22) & 0x3;
             let rn = ((word >> 5) & 0x1F) as usize;
-            if rn != 31 {
-                if opc == 0b10 && size_bits == 3 {
-                    // PRFM (register): true no-op in U2.
-                    self.machine.cpu[0].pc = pc.wrapping_add(4);
-                    return Some(Ok(()));
-                }
-                let option = (word >> 13) & 0x7;
-                if option == 0b011 || option == 0b010 || option == 0b110 || option == 0b111 {
-                    let rm = ((word >> 16) & 0x1F) as usize;
-                    let s = (word >> 12) & 1;
-                    let rt = (word & 0x1F) as usize;
-                    let shift_amt: u32 = if s == 1 { size_bits } else { 0 };
-                    let rm_val = if rm == 31 { 0 } else { self.machine.cpu[0].regs[rm] };
-                    let offset: u64 = match option {
-                        0b010 => ((rm_val as u32) as u64) << shift_amt,
-                        0b110 => (((rm_val as u32) as i32) as i64 as u64) << shift_amt,
-                        _ => rm_val << shift_amt,
-                    };
-                    let base = self.machine.cpu[0].regs[rn];
-                    let va = base.wrapping_add(offset);
-                    let is_store = opc == 0b00;
-                    let is_load = opc == 0b01
-                        || (opc == 0b10 && size_bits <= 2)
-                        || (opc == 0b11 && size_bits <= 1);
-                    if is_store || is_load {
-                        let nbytes: u64 = 1 << size_bits;
-                        let access = if is_store { Access::Write } else { Access::Read };
-                        // T782 Build 6: paged access (same rationale as §7:
-                        // split a straddling access at the 4K boundary). The
-                        // None mapping keeps the old MMIO fall-through
-                        // (return None; the WASM path knows device addresses).
-                        if is_store {
-                            let val = if rt == 31 { 0 } else { self.machine.cpu[0].regs[rt] };
-                            if is_kernel_text_va(va) {
-                                self.invalidate_code_cache();
-                            }
-                            match self.write_va_paged(va, access, nbytes, val) {
-                                Some(Ok(())) => {}
-                                Some(Err(reason)) => return Some(Err(reason)),
-                                None => return None,
-                            }
-                        } else {
-                            let raw = match self.read_va_paged(va, access, nbytes) {
-                                Some(Ok(v)) => v,
-                                Some(Err(reason)) => return Some(Err(reason)),
-                                None => return None,
-                            };
-                            let val = match (size_bits, opc) {
-                                (0, 0b01) => raw & 0xFF, // LDRB
-                                (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
-                                (0, 0b11) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
-                                (1, 0b01) => raw & 0xFFFF, // LDRH
-                                (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
-                                (1, 0b11) => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
-                                (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
-                                (2, _) => raw & 0xFFFF_FFFF, // LDR W
-                                _ => raw, // LDR X
-                            };
-                            if rt != 31 {
-                                self.machine.cpu[0].regs[rt] = val;
+            if opc == 0b10 && size_bits == 3 {
+                // PRFM (register): true no-op in U2.
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+            let option = (word >> 13) & 0x7;
+            if option == 0b011 || option == 0b010 || option == 0b110 || option == 0b111 {
+                let rm = ((word >> 16) & 0x1F) as usize;
+                let s = (word >> 12) & 1;
+                let rt = (word & 0x1F) as usize;
+                let shift_amt: u32 = if s == 1 { size_bits } else { 0 };
+                let rm_val = if rm == 31 { 0 } else { self.machine.cpu[0].regs[rm] };
+                let offset: u64 = match option {
+                    0b010 => ((rm_val as u32) as u64) << shift_amt,
+                    0b110 => (((rm_val as u32) as i32) as i64 as u64) << shift_amt,
+                    _ => rm_val << shift_amt,
+                };
+                let base = if rn == 31 {
+                    self.machine.cpu[0].sp
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                let va = base.wrapping_add(offset);
+                let is_store = opc == 0b00;
+                let is_load = opc == 0b01
+                    || (opc == 0b10 && size_bits <= 2)
+                    || (opc == 0b11 && size_bits <= 1);
+                if is_store || is_load {
+                    let nbytes: u64 = 1 << size_bits;
+                    let access = if is_store { Access::Write } else { Access::Read };
+                    // T782 Build 6: paged access (same rationale as §7:
+                    // split a straddling access at the 4K boundary). The
+                    // None mapping keeps the old MMIO fall-through
+                    // (return None; the WASM path knows device addresses)
+                    // for non-SP bases; SP-relative keeps the §7 trap
+                    // (U2 cannot express it either).
+                    if is_store {
+                        let val = if rt == 31 { 0 } else { self.machine.cpu[0].regs[rt] };
+                        if is_kernel_text_va(va) {
+                            self.invalidate_code_cache();
+                        }
+                        match self.write_va_paged(va, access, nbytes, val) {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => {
+                                if rn == 31 {
+                                    return Some(Err(HaltReason::WasmTrap {
+                                        addr: va,
+                                        message: "sp-relative access outside RAM".to_string(),
+                                    }));
+                                }
+                                return None;
                             }
                         }
-                        self.machine.cpu[0].pc = pc.wrapping_add(4);
-                        return Some(Ok(()));
+                    } else {
+                        let raw = match self.read_va_paged(va, access, nbytes) {
+                            Some(Ok(v)) => v,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => {
+                                if rn == 31 {
+                                    return Some(Err(HaltReason::WasmTrap {
+                                        addr: va,
+                                        message: "sp-relative access outside RAM".to_string(),
+                                    }));
+                                }
+                                return None;
+                            }
+                        };
+                        let val = match (size_bits, opc) {
+                            (0, 0b01) => raw & 0xFF, // LDRB
+                            (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                            (0, 0b11) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
+                            (1, 0b01) => raw & 0xFFFF, // LDRH
+                            (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                            (1, 0b11) => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
+                            (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
+                            (2, _) => raw & 0xFFFF_FFFF, // LDR W
+                            _ => raw, // LDR X
+                        };
+                        if rt != 31 {
+                            self.machine.cpu[0].regs[rt] = val;
+                        }
                     }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
                 }
             }
         }
@@ -5360,7 +5456,9 @@ fn t768_classify(word: u32) -> usize {
                 Some(Err(reason)) => return Some(Err(reason)),
                 None => return None,
             }
-            if is_kernel_text_va(va) {
+            // T782 Build 11: invalidate on either half of the
+            // 16-byte store (the old check covered va only).
+            if is_kernel_text_va(va) || is_kernel_text_va(va.wrapping_add(8)) {
                 self.invalidate_code_cache();
             }
             match self.write_va_paged(va, Access::Write, 8, lo) {
@@ -6348,7 +6446,18 @@ fn t768_classify(word: u32) -> usize {
                     self.t777_interp_q += 1;
                     t776_only = false;
                     let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    // T782 Build 11: load BOTH halves before writing
+                    // the destination. The old code wrote the low half
+                    // (q_set_lo) and then faulted on the high half,
+                    // leaving the register half-updated.
                     let lo = match host.mem_load(addr as i64, 8) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            ret = Some(mem_err(host.last_mmu_fault, m));
+                            break 'ops;
+                        }
+                    };
+                    let hi = match host.mem_load(addr.wrapping_add(8) as i64, 8) {
                         Ok(v) => v,
                         Err(m) => {
                             ret = Some(mem_err(host.last_mmu_fault, m));
@@ -6359,13 +6468,6 @@ fn t768_classify(word: u32) -> usize {
                         ret = Some(mem_err(host.last_mmu_fault, m));
                         break 'ops;
                     }
-                    let hi = match host.mem_load(addr.wrapping_add(8) as i64, 8) {
-                        Ok(v) => v,
-                        Err(m) => {
-                            ret = Some(mem_err(host.last_mmu_fault, m));
-                            break 'ops;
-                        }
-                    };
                     if let Err(m) = host.q_set_hi(*dst, hi) {
                         ret = Some(mem_err(host.last_mmu_fault, m));
                         break 'ops;
@@ -6375,6 +6477,11 @@ fn t768_classify(word: u32) -> usize {
                     self.t777_interp_q += 1;
                     t776_only = false;
                     let addr = r(regs, scratch, *base).wrapping_add(*off);
+                    // T782 Build 11: read both halves and pre-validate
+                    // both stores (mem_probe: translate + bounds-check,
+                    // no side effects) before writing either. The old
+                    // code stored the low half and then faulted on the
+                    // high half, leaving a partial commit in memory.
                     let lo = match host.q_get_lo(*src) {
                         Ok(v) => v,
                         Err(m) => {
@@ -6382,10 +6489,6 @@ fn t768_classify(word: u32) -> usize {
                             break 'ops;
                         }
                     };
-                    if let Err(m) = host.mem_store(addr as i64, 8, lo) {
-                        ret = Some(mem_err(host.last_mmu_fault, m));
-                        break 'ops;
-                    }
                     let hi = match host.q_get_hi(*src) {
                         Ok(v) => v,
                         Err(m) => {
@@ -6393,6 +6496,18 @@ fn t768_classify(word: u32) -> usize {
                             break 'ops;
                         }
                     };
+                    if let Err(m) = host.mem_probe(addr as i64, 8, true) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                    if let Err(m) = host.mem_probe(addr.wrapping_add(8) as i64, 8, true) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
+                    if let Err(m) = host.mem_store(addr as i64, 8, lo) {
+                        ret = Some(mem_err(host.last_mmu_fault, m));
+                        break 'ops;
+                    }
                     if let Err(m) = host.mem_store(addr.wrapping_add(8) as i64, 8, hi) {
                         ret = Some(mem_err(host.last_mmu_fault, m));
                         break 'ops;
@@ -7581,6 +7696,47 @@ impl WasmHost<'_> {
                 ))
             }
         }
+    }
+
+    /// T782 Build 11: probe whether a `size`-byte access at `addr`
+    /// would succeed, without side effects: no bytes are read or
+    /// written and no device register is touched. Mirrors the
+    /// mem_load/mem_store dispatch — each covered page is translated
+    /// (a fault records `last_mmu_fault`, so the interpreter maps it
+    /// to a data abort), a known MMIO window is accepted, and a RAM
+    /// page must be in bounds. The interpreter's StoreQ arm probes
+    /// both 8-byte halves before writing either, so a faulting second
+    /// half cannot leave the first half committed. The probe is
+    /// deliberately no stricter than the real access: a window that
+    /// would reject the size at store time still probes Ok, and the
+    /// store then fails having written nothing.
+    fn mem_probe(&mut self, addr: i64, size: i64, write: bool) -> Result<(), String> {
+        let access = if write { Access::Write } else { Access::Read };
+        let va = addr as u64;
+        let mut off = 0u64;
+        while off < size as u64 {
+            let cva = va.wrapping_add(off);
+            let page_rem = 0x1000u64 - (cva & 0xFFF);
+            let chunk = page_rem.min(size as u64 - off);
+            let pa = self.translate_data(cva, access)?;
+            if (CONSOLE_BASE..CONSOLE_BASE + CONSOLE_SIZE).contains(&pa)
+                || (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa)
+                || (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa)
+                || (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&pa)
+                || self
+                    .blks
+                    .iter()
+                    .any(|d| (d.base..d.base + virtio_blk::MMIO_SIZE).contains(&pa))
+            {
+                // Known MMIO window: the real access dispatches to the
+                // device model, which validates the size itself.
+            } else {
+                let _ = ram_offset_in(self.ram, pa, chunk)
+                    .map_err(|f| format!("mem_probe fault: {f:?}"))?;
+            }
+            off += chunk;
+        }
+        Ok(())
     }
 }
 
@@ -9545,7 +9701,7 @@ mod tests {
         let fault_va: u64 = 0x0000_0000_5000_0000;
         let df = DetailedFault {
             va: fault_va,
-            is_permission: false,
+            is_permission: false, is_alignment: false,
             level: 3,
         };
         // sctlr=1 defeats the MMU-off entry heuristic (see V2 note).
@@ -14602,6 +14758,83 @@ mod tests {
     }
 
     #[test]
+    fn b11_stp_d_second_page_readonly_writes_nothing() {
+        // T782 Build 11 (cross-page audit, CoW analogue): `stp d0, d1,
+        // [x1, #-8]!` at x1=0x401000 (VA 0x400FF8) with page B remapped
+        // READ-ONLY (AP=0b10). This is the permission-fault shape of a
+        // copy-on-write page: the guest kernel would copy the page and
+        // retry. fp_mem_store phase 1 must fault on the second page
+        // before writing the first, so the data abort is delivered with
+        // FAR=0x401000 and the first half stays unwritten.
+        let mut o = b6_mmu_on_orchestrator();
+        // Remap L3d[1] (VA 0x401000) read-only BEFORE any access to B,
+        // so no stale TLB entry can survive the rewrite.
+        b6_write_pa(
+            &mut o,
+            RAM_BASE + 0x13000 + 1 * 8,
+            (RAM_BASE + 0x300000) | (0b10 << 6) | 0b11,
+        );
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x6DBF_8420]); // stp d0, d1, [x1, #-8]!
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x5555_6666_7777_8888, 0];
+        o.machine_mut().cpu[0].regs[1] = 0x401000;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pc, 0x200);
+        assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x401000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0);
+        assert_eq!(o.machine().cpu[0].regs[1], 0x401000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_interp_storeq_second_half_fault_writes_nothing() {
+        // T782 Build 11 (cross-page audit, SUSPECT interpreter
+        // StoreQ): `stp q0, q1, [x1, #16]` with a NON-SP base, so the
+        // fp pair arm declines and U2 lifts it to two StoreQ ops. The
+        // first StoreQ writes its low half and then faults on its high
+        // half (second page device-mapped), leaving a partial commit:
+        // 8 bytes of q0 in page B with the instruction faulted. The
+        // Build 11 fix must pre-validate both StoreQs (or make StoreQ
+        // fault-atomic) so nothing is written. This test FAILS until
+        // that fix lands.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xAD00_0420]); // stp q0, q1, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        o.machine_mut().cpu[0].qregs[1] = [0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0000];
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300FF8), 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_interp_loadq_second_half_fault_preserves_dst() {
+        // T782 Build 11 (cross-page audit, SUSPECT interpreter
+        // LoadQ): `ldp q0, q1, [x1, #16]` with a NON-SP base, so U2
+        // lifts it to two LoadQ ops. The first LoadQ writes the low
+        // half of q0 and then faults on its high half (second page
+        // device-mapped), leaving q0 half-updated when the instruction
+        // faults. The Build 11 fix must load both halves before
+        // writing the destination (or pre-validate). This test FAILS
+        // until that fix lands.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xAD40_0420]); // ldp q0, q1, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0x1111_2222_3333_4444);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(o.machine().cpu[0].qregs[0], [0, 0]);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0, 0]);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
     fn b6_crosspage_str_d() {
         // T782 Build 6: `str d0, [x1]` (§24d), same geometry as the
         // ldr_d test.
@@ -14612,6 +14845,100 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_00000000);
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x00000000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_stur_x_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `stur x0, [x1]` (§20,
+        // unscaled) at x1=0x400FFC: 4 bytes in A, 4 in B, via
+        // write_va_paged.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF800_0020]); // stur x0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        o.machine_mut().cpu[0].regs[0] = 0xAAAA_BBBB_CCCC_DDDD;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x0000_0000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_str_x_regoffset_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `str x0, [x1, x2]` (§23,
+        // register offset) with x1=0x400000 + x2=0xFFC = 0x400FFC:
+        // 4 bytes in A, 4 in B, via write_va_paged.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF822_6820]); // str x0, [x1, x2]
+        o.machine_mut().cpu[0].regs[1] = 0x400000;
+        o.machine_mut().cpu[0].regs[2] = 0xFFC;
+        o.machine_mut().cpu[0].regs[0] = 0xAAAA_BBBB_CCCC_DDDD;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x0000_0000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_ldr_x_sp_regoffset_crosspage() {
+        // T782 Build 11 (the Build 10 forward-run wall): `ldr x25,
+        // [sp, x28]` (0xf87c6bf9, register offset, SP base) at step
+        // 3,729,989,988 in BORINGSSL_integrity_test. §23 used to
+        // decline Rn==31 and U2 trapped R_LS_SP; the fast path now
+        // reads cpu.sp as the base. sp=0x400FF8 + x28=4, so the load
+        // straddles A/B (4 bytes each) via read_va_paged.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF87C_6BF9]); // ldr x25, [sp, x28]
+        o.machine_mut().cpu[0].sp = 0x400FF8;
+        o.machine_mut().cpu[0].regs[28] = 4;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[25], 0x2222_2222_1111_1111);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_str_x_sp_regoffset_crosspage_no_spill() {
+        // T782 Build 11 (STR form of the same class): `str x25,
+        // [sp, x28]` (0xf83c6bf9, register offset, SP base) at
+        // sp=0x400FF8 + x28=4: 4 bytes in A, 4 in B, via
+        // write_va_paged; the sentinel must stay untouched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF83C_6BF9]); // str x25, [sp, x28]
+        o.machine_mut().cpu[0].sp = 0x400FF8;
+        o.machine_mut().cpu[0].regs[28] = 4;
+        o.machine_mut().cpu[0].regs[25] = 0xAAAA_BBBB_CCCC_DDDD;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x0000_0000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_ldur_x_preindex_writeback_straddle() {
+        // T782 Build 11 (cross-page audit): `ldur x0, [x1, #-4]!`
+        // (§20, pre-index) at x1=0x401000, so the load straddles at
+        // 0x400FFC and the writeback moves x1 to 0x400FFC.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF85F_CC20]); // ldur x0, [x1, #-4]!
+        o.machine_mut().cpu[0].regs[1] = 0x401000;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111);
+        assert_eq!(o.machine().cpu[0].regs[1], 0x400FFC);
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
@@ -14659,6 +14986,94 @@ mod tests {
         );
     }
 
+    /// T782 Build 11 (cross-page audit): WasmHost parts with the same
+    /// b6 page tables (VA 0x400000 -> PA +0x200000, VA 0x401000 -> PA
+    /// +0x300000, sentinel at +0x201000), so a straddling WasmHost
+    /// access can be tested directly. Build 10 noted there was no
+    /// lib-test host harness for a straddling WasmHost access; this
+    /// helper closes that gap.
+    fn b11_wasmhost_parts() -> HostParts {
+        let sysregs = SysRegs {
+            sctlr_el1: 1,
+            tcr_el1: 0x8019_0019,
+            ttbr0_el1: RAM_BASE + 0x10000,
+            ..Default::default()
+        };
+        let mut p = host_parts(sysregs);
+        let w = |ram: &mut Vec<u8>, pa: u64, v: u64| {
+            let s = (pa - RAM_BASE) as usize;
+            ram[s..s + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let table = |pa: u64| (pa & !0xFFF) | 0b11;
+        let page = |pa: u64| (pa & !0xFFF) | 0b11;
+        w(&mut p.ram, RAM_BASE + 0x10000, table(RAM_BASE + 0x11000)); // L1[0] -> L2
+        w(&mut p.ram, RAM_BASE + 0x11000 + 2 * 8, table(RAM_BASE + 0x13000)); // L2[2] -> L3d
+        w(&mut p.ram, RAM_BASE + 0x13000, page(RAM_BASE + 0x200000)); // L3d[0] = A
+        w(&mut p.ram, RAM_BASE + 0x13000 + 8, page(RAM_BASE + 0x300000)); // L3d[1] = B
+        w(&mut p.ram, RAM_BASE + 0x201000, 0xDEAD_BEEF_DEAD_BEEF);
+        p
+    }
+
+    fn b11_host_read_pa(p: &HostParts, pa: u64) -> u64 {
+        let s = (pa - RAM_BASE) as usize;
+        u64::from_le_bytes(p.ram[s..s + 8].try_into().unwrap())
+    }
+
+    fn b11_host_write_pa(p: &mut HostParts, pa: u64, v: u64) {
+        let s = (pa - RAM_BASE) as usize;
+        p.ram[s..s + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn b11_wasmhost_mem_store_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): WasmHost::mem_store of 8
+        // bytes at VA 0x400FFC (Build 10 split logic): 4 bytes in A,
+        // 4 in B, sentinel untouched.
+        let mut p = b11_wasmhost_parts();
+        b11_host_write_pa(&mut p, RAM_BASE + 0x200FF8, 0);
+        b11_host_write_pa(&mut p, RAM_BASE + 0x300000, 0);
+        let r = with_host(&mut p, |h| {
+            h.mem_store(0x400FFC, 8, 0xAAAA_BBBB_CCCC_DDDDu64 as i64)
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_0000_0000);
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x300000), 0x0000_0000_AAAA_BBBB);
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_wasmhost_mem_load_crosspage() {
+        // T782 Build 11 (cross-page audit): WasmHost::mem_load of 8
+        // bytes at VA 0x400FFC (Build 10 split logic): low 4 bytes
+        // from A, high 4 from B.
+        let mut p = b11_wasmhost_parts();
+        b11_host_write_pa(&mut p, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b11_host_write_pa(&mut p, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        let r = with_host(&mut p, |h| h.mem_load(0x400FFC, 8));
+        assert_eq!(r, Ok(0x2222_2222_1111_1111u64 as i64));
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_wasmhost_crosspage_into_device_faults_atomic() {
+        // T782 Build 11 (cross-page audit): WasmHost access at VA
+        // 0x401FFC whose second page is device-mapped (PA 0x10000000).
+        // The split path must fault instead of touching RAM, and the
+        // store must write nothing (both pages are bounds-checked
+        // before either byte is written).
+        let mut p = b11_wasmhost_parts();
+        b11_host_write_pa(&mut p, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b11_host_write_pa(&mut p, RAM_BASE + 0x300FF8, 0);
+        let r = with_host(&mut p, |h| {
+            h.mem_store(0x401FFC, 8, 0xAAAA_BBBB_CCCC_DDDDu64 as i64)
+        });
+        assert!(r.is_err());
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x300FF8), 0);
+        let r = with_host(&mut p, |h| h.mem_load(0x401FFC, 8));
+        assert!(r.is_err());
+        assert_eq!(b11_host_read_pa(&p, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
     #[test]
     fn b10_stur_q_crosspage_no_spill() {
         // T782 Build 10 (expert #55): STUR Q at VA 0x400FFC straddles
@@ -14686,6 +15101,154 @@ mod tests {
     }
 
     #[test]
+    fn b11_ld1_4reg_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `ld1 {v0.16b-v3.16b}, [x1]`
+        // (fp_ld_multi, 64 bytes via fp_mem_load) at x1=0x400FF0:
+        // 16 bytes from the tail of page A, 48 from page B. Each
+        // 8-byte chunk is translated separately (Build 10), so no byte
+        // comes from the physical page after A (sentinel).
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x4C40_2020]); // ld1 {v0.16b-v3.16b}, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FF0;
+        // Memory bytes 01..40 (hex) across the boundary.
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF0, 0x0807_0605_0403_0201);
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x100F_0E0D_0C0B_0A09);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x1817_1615_1413_1211);
+        b6_write_pa(&mut o, RAM_BASE + 0x300008, 0x201F_1E1D_1C1B_1A19);
+        b6_write_pa(&mut o, RAM_BASE + 0x300010, 0x2827_2625_2423_2221);
+        b6_write_pa(&mut o, RAM_BASE + 0x300018, 0x302F_2E2D_2C2B_2A29);
+        b6_write_pa(&mut o, RAM_BASE + 0x300020, 0x3837_3635_3433_3231);
+        b6_write_pa(&mut o, RAM_BASE + 0x300028, 0x403F_3E3D_3C3B_3A39);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x1817_1615_1413_1211, 0x201F_1E1D_1C1B_1A19]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [0x2827_2625_2423_2221, 0x302F_2E2D_2C2B_2A29]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[3],
+            [0x3837_3635_3433_3231, 0x403F_3E3D_3C3B_3A39]
+        );
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_st1_4reg_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `st1 {v0.16b-v3.16b}, [x1]`
+        // (fp_st_multi, 64 bytes via one fault-atomic fp_mem_store) at
+        // x1=0x400FF0. The same 01..40 pattern as the LD1 test, written
+        // out; the sentinel must stay untouched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x4C00_2020]); // st1 {v0.16b-v3.16b}, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FF0;
+        o.machine_mut().cpu[0].qregs[0] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        o.machine_mut().cpu[0].qregs[1] = [0x1817_1615_1413_1211, 0x201F_1E1D_1C1B_1A19];
+        o.machine_mut().cpu[0].qregs[2] = [0x2827_2625_2423_2221, 0x302F_2E2D_2C2B_2A29];
+        o.machine_mut().cpu[0].qregs[3] = [0x3837_3635_3433_3231, 0x403F_3E3D_3C3B_3A39];
+        for off in [0x200FF0u64, 0x200FF8, 0x300000, 0x300008, 0x300010, 0x300018, 0x300020, 0x300028] {
+            b6_write_pa(&mut o, RAM_BASE + off, 0xFFFF_FFFF_FFFF_FFFF);
+        }
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF0), 0x0807_0605_0403_0201);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x100F_0E0D_0C0B_0A09);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x1817_1615_1413_1211);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300008), 0x201F_1E1D_1C1B_1A19);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300010), 0x2827_2625_2423_2221);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300018), 0x302F_2E2D_2C2B_2A29);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300020), 0x3837_3635_3433_3231);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300028), 0x403F_3E3D_3C3B_3A39);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_ld2_interleaved_crosspage() {
+        // T782 Build 11 (cross-page audit): `ld2 {v0.8b-v1.8b}, [x14],
+        // #16` (fp_ld_multi, interleaved) at x14=0x400FF8: 8 bytes from
+        // the tail of A, 8 from B. Even memory bytes land in v0, odd in
+        // v1; post-index writeback x14 += 16 happens only on success.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x0CDF_81C0]); // ld2 {v0.8b-v1.8b}, [x14], #16
+        o.machine_mut().cpu[0].regs[14] = 0x400FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x0807_0605_0403_0201);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x100F_0E0D_0C0B_0A09);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0F0D_0B09_0705_0301, 0]);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x100E_0C0A_0806_0402, 0]);
+        assert_eq!(o.machine().cpu[0].regs[14], 0x401008);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_st2_interleaved_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `st2 {v1.8b-v2.8b}, [x13],
+        // #16` (fp_st_multi, interleaved) at x13=0x400FF8, the mirror
+        // of the LD2 test: v1 holds the even bytes, v2 the odd bytes.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x0C9F_81A1]); // st2 {v1.8b-v2.8b}, [x13], #16
+        o.machine_mut().cpu[0].regs[13] = 0x400FF8;
+        o.machine_mut().cpu[0].qregs[1] = [0x0F0D_0B09_0705_0301, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x100E_0C0A_0806_0402, 0];
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0xFFFF_FFFF_FFFF_FFFF);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0xFFFF_FFFF_FFFF_FFFF);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x0807_0605_0403_0201);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x100F_0E0D_0C0B_0A09);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].regs[13], 0x401008);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_ld1r_crosspage() {
+        // T782 Build 11 (cross-page audit): `ld1r {v3.4s}, [x9], #4`
+        // (fp_ld1r, one 4-byte element via fp_mem_load) at x9=0x400FFE:
+        // 2 bytes from the tail of A, 2 from B, replicated to all four
+        // S lanes of v3.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x4DDF_C923]); // ld1r {v3.4s}, [x9], #4
+        o.machine_mut().cpu[0].regs[9] = 0x400FFE;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0xDDCC_0000_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_0000_BBAA);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[3],
+            [0xBBAA_DDCC_BBAA_DDCC, 0xBBAA_DDCC_BBAA_DDCC]
+        );
+        assert_eq!(o.machine().cpu[0].regs[9], 0x401002);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_st1_single_crosspage() {
+        // T782 Build 11 (cross-page audit): `st1 {v4.d}[1], [x17]`
+        // (fp_st1_single, one 8-byte lane via fp_mem_store) at
+        // x17=0x400FFC: 4 bytes in A, 4 in B. Single-lane, so the one
+        // fp_mem_store call is atomic by construction.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x4D00_8624]); // st1 {v4.d}[1], [x17]
+        o.machine_mut().cpu[0].regs[17] = 0x400FFC;
+        o.machine_mut().cpu[0].qregs[4] = [0x1111_1111_1111_1111, 0x2222_2222_3333_4444];
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x3333_4444_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x0000_0000_2222_2222);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
     fn b10_ldur_q_crosspage() {
         // T782 Build 10 (expert #55): LDUR Q at VA 0x400FFC reads the
         // low 4 bytes from page A and the remaining 12 from page B.
@@ -14700,6 +15263,132 @@ mod tests {
             o.machine().cpu[0].qregs[0],
             [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]
         );
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_st1_multi_lane_second_lane_fault_writes_nothing() {
+        // T782 Build 11 (cross-page audit, SUSPECT fp_st1_single):
+        // `st1 {v4.d, v5.d}[1], [x17]` (2 lanes) at x17=0x401FF8,
+        // second lane in the device-mapped page. The old per-lane
+        // stores committed lane 0 before lane 1 faulted; the fix
+        // pre-validates the whole lane range first.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x4D20_8624]); // st1 {v4.d, v5.d}[1], [x17]
+        o.machine_mut().cpu[0].regs[17] = 0x401FF8;
+        o.machine_mut().cpu[0].qregs[4] = [0x1111_1111_1111_1111, 0x2222_2222_3333_4444];
+        o.machine_mut().cpu[0].qregs[5] = [0x5555_5555_5555_5555, 0x6666_7777_8888_9999];
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300FF8), 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_stp_q_sp_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `stp q0, q1, [sp, #16]`
+        // (fp_ldp_stp_q_sp, 32 bytes via one fault-atomic fp_mem_store)
+        // at sp+16 = 0x400FF8: q0 straddles A/B, q1 sits in B.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xAD00_87E0]); // stp q0, q1, [sp, #16]
+        o.machine_mut().cpu[0].sp = 0x400FE8;
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        o.machine_mut().cpu[0].qregs[1] = [0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0000];
+        for off in [0x200FF8u64, 0x300000, 0x300008, 0x300010] {
+            b6_write_pa(&mut o, RAM_BASE + off, 0xFFFF_FFFF_FFFF_FFFF);
+        }
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x1111_2222_3333_4444);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x5555_6666_7777_8888);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300008), 0x9999_AAAA_BBBB_CCCC);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300010), 0xDDDD_EEEE_FFFF_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].sp, 0x400FE8);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_ldp_q_sp_crosspage() {
+        // T782 Build 11 (cross-page audit): `ldp q0, q1, [sp, #16]`
+        // (fp_ldp_stp_q_sp, two fp_mem_loads into a buffer before
+        // either register is written) at sp+16 = 0x400FF8.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xAD40_87E0]); // ldp q0, q1, [sp, #16]
+        o.machine_mut().cpu[0].sp = 0x400FE8;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_2222_3333_4444);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x5555_6666_7777_8888);
+        b6_write_pa(&mut o, RAM_BASE + 0x300008, 0x9999_AAAA_BBBB_CCCC);
+        b6_write_pa(&mut o, RAM_BASE + 0x300010, 0xDDDD_EEEE_FFFF_0000);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0000]
+        );
+        assert_eq!(o.machine().cpu[0].sp, 0x400FE8);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_str_q_second_page_unmapped_writes_nothing() {
+        // T782 Build 11 (cross-page audit): `str q0, [x1]` (§24b) at
+        // x1=0x401FF8, second page UNMAPPED (not device-mapped, so
+        // validate_va_range returns Err and the step delivers a data
+        // abort instead of falling through). No byte of the first half
+        // may be written; FAR must name the second page.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x3D80_0020]); // str q0, [x1]
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pc, 0x200);
+        assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x402000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300FF8), 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_ldr_q_second_page_unmapped_reads_nothing() {
+        // T782 Build 11 (cross-page audit): `ldr q0, [x1]` (§24d) at
+        // x1=0x401FF8, second page UNMAPPED. The §24d pre-translation
+        // of va+8 faults before any register is written; the step
+        // delivers a data abort and q0 stays zero.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x3DC0_0020]); // ldr q0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0x1111_2222_3333_4444);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pc, 0x200);
+        assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x402000);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0, 0]);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_stur_h_crosspage_no_spill() {
+        // T782 Build 11 (cross-page audit): `stur h0, [x1, #-1]`
+        // (§24d, 2 bytes via write_va_paged) at x1=0x401000, so the
+        // store straddles at 0x400FFF: low byte at the end of A, high
+        // byte at the start of B.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x7C1F_F020]); // stur h0, [x1, #-1]
+        o.machine_mut().cpu[0].qregs[0] = [0xCCDD, 0];
+        o.machine_mut().cpu[0].regs[1] = 0x401000;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0);
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xDD00_0000_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x0000_0000_0000_00CC);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
 
@@ -14721,6 +15410,72 @@ mod tests {
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         // Pre-index writeback: x1 = 0x400FF8.
         assert_eq!(o.machine().cpu[0].regs[1], 0x400FF8);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_stp_x_nonsp_second_page_fault_writes_nothing() {
+        // T782 Build 11 (cross-page audit, SUSPECT §18): `stp x2, x3,
+        // [x1]` (§18, non-SP integer pair) at x1=0x401FF8, second page
+        // mapped to a device PA. The §18 store writes the first half
+        // before translating the second, so today the first half IS
+        // committed when the step faults (partial commit). The Build 11
+        // fix must pre-validate both halves AND return Err (trap) on
+        // failure, not fall through: the interpreter would otherwise
+        // re-execute the first store on its own. This test FAILS until
+        // that fix lands.
+        let mut o = b6_mmu_on_orchestrator();
+        // Map L3d[2] (VA 0x402000) to PA 0x10000000 (a device address),
+        // as in b6_paged_helpers_straddle.
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xA900_0C22]); // stp x2, x3, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        o.machine_mut().cpu[0].regs[2] = 0x1111_1111_1111_1111;
+        o.machine_mut().cpu[0].regs[3] = 0x2222_2222_2222_2222;
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300FF8), 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_ldp_x_nonsp_second_page_fault_reads_nothing() {
+        // T782 Build 11 (cross-page audit, SUSPECT §18): `ldp x2, x3,
+        // [x1]` (§18, non-SP integer pair) at x1=0x401FF8, second page
+        // device-mapped. The §18 fast path reads both halves before
+        // writing either register, but on a second-half fault it falls
+        // through to the interpreter, which writes the first register
+        // and then faults. This test FAILS until the Build 11 fix
+        // pre-validates both halves and returns Err (trap) instead of
+        // falling through.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xA940_0C22]); // ldp x2, x3, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x401FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x300FF8, 0x1111_2222_3333_4444);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(o.machine().cpu[0].regs[2], 0);
+        assert_eq!(o.machine().cpu[0].regs[3], 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_ldpsw_crosspage() {
+        // T782 Build 11 (cross-page audit): `ldpsw x2, x3, [x1]` (§18,
+        // non-SP pair, load-only) at x1=0x400FFC: the first 32-bit word
+        // straddles (bytes 0xFFC-0xFFF in A), the second sits in B.
+        // Each word is sign-extended to 64 bits.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x6940_0C22]); // ldpsw x2, x3, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x8000_0000_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_7FFF_FFFF);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[2], 0xFFFF_FFFF_8000_0000);
+        assert_eq!(o.machine().cpu[0].regs[3], 0x0000_0000_7FFF_FFFF);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
 
@@ -14748,6 +15503,133 @@ mod tests {
     }
 
     #[test]
+    fn b11_ldxr_x_unaligned_straddle_no_silent_spill() {
+        // T782 Build 11 (cross-page audit, SUSPECT §6c): `ldxr x0,
+        // [x1]` at x1=0x400FFC. The address is 8-byte unaligned, so
+        // real ARM faults (Alignment fault); the emulator has no
+        // alignment check and instead translates once and reads 8 bytes
+        // flat, taking the top 4 bytes from the physical page after A
+        // (the sentinel) instead of from page B. Either outcome is
+        // acceptable after the Build 11 fix: a split-correct load, or
+        // an alignment fault delivered to the guest (pc 0x200, FAR
+        // 0x400FFC). A silent Continue with the sentinel bytes in x0
+        // is not. This test FAILS until the fix lands.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC85F_7C20]); // ldxr x0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        let _outcome = o.step_vcpu();
+        if o.machine().cpu[0].pc == 0x1004 {
+            assert_eq!(
+                o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111,
+                "unaligned LDXR must not read the physically-adjacent page"
+            );
+        } else {
+            assert_eq!(o.machine().cpu[0].pc, 0x200);
+            assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x400FFC);
+            assert_eq!(o.machine().cpu[0].regs[0], 0);
+        }
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_stxr_x_unaligned_straddle_no_spill() {
+        // T782 Build 11 (cross-page audit, SUSPECT §6c): `stxr w1, x0,
+        // [x1]` at x1=0x400FFC. Same gap as the LDXR test: an unaligned
+        // 8-byte exclusive store is written flat today, spilling its
+        // top 4 bytes onto the physical page after A. The LDXR first
+        // arms the monitor (into x5, so x0 keeps the store value);
+        // without it STXR fails closed with Ws==1 and writes nothing,
+        // hiding the spill. After the fix the
+        // store either lands split-correct (Ws==0) or lands nowhere
+        // (alignment fault, or Ws==1); the sentinel must survive in
+        // every case. This test FAILS until the fix lands.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC85F_7C25, 0xC801_7C20]);
+        // ldxr x5, [x1]; stxr w1, x0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        o.machine_mut().cpu[0].regs[0] = 0xAAAA_BBBB_CCCC_DDDD;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        t781b_step(&mut o); // ldxr: arms the monitor (flat read today)
+        let _outcome = o.step_vcpu(); // stxr
+        let a = b6_read_pa(&o, RAM_BASE + 0x200FF8);
+        let b = b6_read_pa(&o, RAM_BASE + 0x300000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        // The A-tail slot holds the LDXR source pattern in its low half;
+        // a split-correct store overwrites only the top half of it.
+        let split_ok = a == 0xCCCC_DDDD_0000_0000 && b == 0x0000_0000_AAAA_BBBB;
+        let nothing_ok = a == 0x1111_1111_0000_0000 && b == 0x0000_0000_2222_2222;
+        assert!(split_ok || nothing_ok, "stxr wrote a flat spill: a={a:#018x} b={b:#018x}");
+    }
+
+    #[test]
+    fn b11_ldxp_pair_boundary_straddle() {
+        // T782 Build 11 (cross-page audit): `ldxp x17, x16, [x4]`
+        // (§6c3) at x4=0x400FF8. The pair boundary straddles A/B, but
+        // each 8-byte element is translated separately, so the load is
+        // correct today; this pins that behaviour.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091]); // ldxp x17, x16, [x4]
+        o.machine_mut().cpu[0].regs[4] = 0x400FF8;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_1111_1111);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x2222_2222_2222_2222);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[17], 0x1111_1111_1111_1111);
+        assert_eq!(o.machine().cpu[0].regs[16], 0x2222_2222_2222_2222);
+        assert_eq!(o.exclusive, Some((0x400FF8, 16)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_stxp_pair_boundary_straddle_no_spill() {
+        // T782 Build 11 (cross-page audit): `ldxp` then `stxp w17, x2,
+        // x3, [x4]` (§6c3) at x4=0x400FF8. Both elements are translated
+        // and bounds-checked before either is written, so the pair
+        // store is fault-atomic and spill-free today; this pins it.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091, 0xC831_0C82]);
+        o.machine_mut().cpu[0].regs[4] = 0x400FF8;
+        o.machine_mut().cpu[0].regs[2] = 0xAAAA_AAAA_AAAA_AAAA;
+        o.machine_mut().cpu[0].regs[3] = 0xBBBB_BBBB_BBBB_BBBB;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_1111_1111);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x2222_2222_2222_2222);
+        t781b_step(&mut o); // ldxp: sets the monitor
+        t781b_step(&mut o); // stxp: commits, Ws=0
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xAAAA_AAAA_AAAA_AAAA);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0xBBBB_BBBB_BBBB_BBBB);
+        assert_eq!(o.machine().cpu[0].regs[17], 0);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1008);
+    }
+
+    #[test]
+    fn b11_stxp_second_element_fault_writes_nothing() {
+        // T782 Build 11 (cross-page audit): `ldxp` at 0x400FF8 sets
+        // the monitor; the L3d[1] entry is then remapped to a device PA
+        // (with a TLB invalidate, so no stale entry survives) and
+        // `stxp` is stepped. Both elements are translated before
+        // either is written, so the first element must stay untouched
+        // and the step must halt on the second element.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091, 0xC831_0C82]);
+        o.machine_mut().cpu[0].regs[4] = 0x400FF8;
+        o.machine_mut().cpu[0].regs[2] = 0xAAAA_AAAA_AAAA_AAAA;
+        o.machine_mut().cpu[0].regs[3] = 0xBBBB_BBBB_BBBB_BBBB;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_1111_1111);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x2222_2222_2222_2222);
+        t781b_step(&mut o); // ldxp: sets the monitor
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 1 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        o.invalidate_tlb();
+        let outcome = o.step_vcpu(); // stxp: second element outside RAM
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x1111_1111_1111_1111);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
     fn b10_chs_methods_set_profile_and_current_el() {
         // T782 Build 10: the two methods the CHS consumer patch
         // (`chs-counter-exports-t782.patch`) calls.
@@ -14758,6 +15640,104 @@ mod tests {
         o.machine_mut().cpu[0].pstate = 0x3C5; // EL1h
         assert_eq!(o.current_el(), 1);
         o.set_t768_profile(false);
+    }
+
+    #[test]
+    fn b11_ldxp_unaligned_within_element_faults() {
+        // T782 Build 11 (cross-page audit, SUSPECT LDXP/STXP
+        // within-element straddle): `ldxp x17, x16, [x4]` at
+        // x4=0x400FFC. The address is 8-byte unaligned, so real ARM
+        // faults; the old code translated each element separately but
+        // read the first element flat, taking its top 4 bytes from
+        // the physically-adjacent page. The fix delivers an alignment
+        // fault (pc 0x200, FAR 0x400FFC) before any register write
+        // or monitor update.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091]); // ldxp x17, x16, [x4]
+        o.machine_mut().cpu[0].regs[4] = 0x400FFC;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x0000_0000_2222_2222);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pc, 0x200);
+        assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x400FFC);
+        assert_eq!(o.machine().cpu[0].regs[17], 0);
+        assert_eq!(o.machine().cpu[0].regs[16], 0);
+        assert_eq!(o.exclusive, None);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_stxp_unaligned_within_element_faults() {
+        // T782 Build 11 (cross-page audit, SUSPECT LDXP/STXP
+        // within-element straddle): `ldxp` at 0x400FF8 arms the
+        // monitor; `stxp w17, x2, x3, [x4]` is then stepped with
+        // x4=0x400FFC (unaligned). The fix faults before the monitor
+        // comparison, so nothing is written, Ws is untouched, and the
+        // monitor survives the faulted instruction.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091, 0xC831_0C82]);
+        o.machine_mut().cpu[0].regs[4] = 0x400FF8;
+        o.machine_mut().cpu[0].regs[2] = 0xAAAA_AAAA_AAAA_AAAA;
+        o.machine_mut().cpu[0].regs[3] = 0xBBBB_BBBB_BBBB_BBBB;
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x1111_1111_1111_1111);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x2222_2222_2222_2222);
+        t781b_step(&mut o); // ldxp: sets the monitor
+        o.machine_mut().cpu[0].regs[4] = 0x400FFC;
+        let outcome = o.step_vcpu(); // stxp: unaligned -> alignment fault
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pc, 0x200);
+        assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x400FFC);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x1111_1111_1111_1111);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x2222_2222_2222_2222);
+        assert_eq!(o.exclusive, Some((0x400FF8, 16)));
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b11_dc_zva_block_at_page_end() {
+        // T782 Build 11 (cross-page audit): `dc zva, x8` (§15) with
+        // x8=0x400FC0. The 64-byte block is [0x400FC0, 0x401000): it
+        // ends exactly at the page boundary, so it cannot straddle
+        // (64 divides 4096 and the address is 64-aligned). All 64
+        // bytes in A must zero; page B and the sentinel must be
+        // untouched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xD50B_7428]); // dc zva, x8
+        o.machine_mut().cpu[0].regs[8] = 0x400FC0;
+        for off in [0x200FC0u64, 0x200FC8, 0x200FD0, 0x200FD8, 0x200FE0, 0x200FE8, 0x200FF0, 0x200FF8] {
+            b6_write_pa(&mut o, RAM_BASE + off, 0xFFFF_FFFF_FFFF_FFFF);
+        }
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0xFFFF_FFFF_FFFF_FFFF);
+        t781b_step(&mut o);
+        for off in [0x200FC0u64, 0x200FC8, 0x200FD0, 0x200FD8, 0x200FE0, 0x200FE8, 0x200FF0, 0x200FF8] {
+            assert_eq!(b6_read_pa(&o, RAM_BASE + off), 0);
+        }
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0xFFFF_FFFF_FFFF_FFFF);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b11_dc_zva_unaligned_base_aligns_down() {
+        // T782 Build 11 (cross-page audit): `dc zva, x8` (§15) with
+        // x8=0x400FFF. The address aligns DOWN to 0x400FC0, so the
+        // same 64-byte block as the page-end test is zeroed; nothing
+        // past the boundary is touched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xD50B_7428]); // dc zva, x8
+        o.machine_mut().cpu[0].regs[8] = 0x400FFF;
+        for off in [0x200FC0u64, 0x200FC8, 0x200FD0, 0x200FD8, 0x200FE0, 0x200FE8, 0x200FF0, 0x200FF8] {
+            b6_write_pa(&mut o, RAM_BASE + off, 0xFFFF_FFFF_FFFF_FFFF);
+        }
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0xFFFF_FFFF_FFFF_FFFF);
+        t781b_step(&mut o);
+        for off in [0x200FC0u64, 0x200FC8, 0x200FD0, 0x200FD8, 0x200FE0, 0x200FE8, 0x200FF0, 0x200FF8] {
+            assert_eq!(b6_read_pa(&o, RAM_BASE + off), 0);
+        }
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0xFFFF_FFFF_FFFF_FFFF);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
 
     #[test]

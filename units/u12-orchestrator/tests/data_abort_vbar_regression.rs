@@ -216,7 +216,7 @@ fn qemu_vector_4_fault_status_code_levels_0_to_3() {
     for (level, expected_esr) in read_cases {
         let df = DetailedFault {
             va: 0x1000,
-            is_permission: false,
+            is_permission: false, is_alignment: false,
             level,
         };
         let esr = Orchestrator::compute_data_abort_esr(true, false, df.dfsc());
@@ -235,7 +235,7 @@ fn qemu_vector_4_fault_status_code_levels_0_to_3() {
     for (level, expected_esr) in write_cases {
         let df = DetailedFault {
             va: 0x1000,
-            is_permission: false,
+            is_permission: false, is_alignment: false,
             level,
         };
         let esr = Orchestrator::compute_data_abort_esr(true, true, df.dfsc());
@@ -253,7 +253,7 @@ fn qemu_vector_5_permission_fault_read_only_page() {
     // ESR_EL1 = 0x9600004f
     let df = DetailedFault {
         va: 0x4000_1000,
-        is_permission: true,
+        is_permission: true, is_alignment: false,
         level: 3,
     };
     assert_eq!(df.dfsc(), 0x0f, "Level 3 Permission fault DFSC must be 0x0f");

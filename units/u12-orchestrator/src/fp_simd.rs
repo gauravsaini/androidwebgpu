@@ -3796,10 +3796,12 @@ impl Orchestrator {
     // of each of 1-4 registers. Mirror of fp_ld1_single: same
     // size_code / index decode, same nregs = 1 + bit21 + 2*bit13,
     // same post-index writeback (immediate amount = nregs *
-    // esz_bytes). size_code==3 (ST1R) declines. The stores run
-    // after all lanes are read, so a fault mid-transfer leaves no
-    // partial memory state. Sweep words: 0x0d0091c0 (st1 {v0.s}[1],
-    // [x14], libart), 0x4d008624 (st1 {v4.d}[1], [x17], libart),
+    // esz_bytes). size_code==3 (ST1R) declines. The lanes are read
+    // first and the whole range is pre-validated (Build 11), so a
+    // fault mid-transfer leaves no partial memory state — the old
+    // per-lane stores committed lane 0 before a later lane faulted.
+    // Sweep words: 0x0d0091c0 (st1 {v0.s}[1], [x14], libart),
+    // 0x4d008624 (st1 {v4.d}[1], [x17], libart),
     // 0x4d207972 (st4 {v18.h-v21.h}[7], [x11], libcrypto).
     // ------------------------------------------------------------------
     fn fp_st1_single(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
@@ -3844,6 +3846,14 @@ impl Orchestrator {
         for j in 0..nregs {
             let rj = (rt + j) % 32;
             vals[j] = lane(self.q128(rj), esz, index);
+        }
+        // T782 Build 11: pre-validate the whole contiguous lane range
+        // before storing any lane (nregs > 1 used to commit lane 0
+        // before a later lane faulted).
+        match self.validate_va_range(base, Access::Write, (nregs * esz_bytes) as u64) {
+            Some(Ok(())) => {}
+            Some(Err(r)) => return Some(Err(r)),
+            None => return None,
         }
         for j in 0..nregs {
             let addr = base.wrapping_add((j * esz_bytes) as u64);
