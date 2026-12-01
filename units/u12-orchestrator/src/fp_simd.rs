@@ -91,8 +91,20 @@ pub fn is_fp_simd_word(word: u32) -> bool {
     if (word & 0x8000_0000) == 0 && (word >> 24) & 0x1F == 0x0F {
         return true;
     }
-    // LD1/LD4 (multiple-structure): (word & 0xBFFF0000) == 0x0C400000.
-    if (word & 0xBFFF_0000) == 0x0C40_0000 {
+    // LD1/LD4 (multiple-structure): T782 EL1 lane widens the mask to
+    // the whole class, (word & 0xBF200000) == 0x0C000000 (bit31==0,
+    // bits[29:24]==001100, bit21==0). The old mask required bit23==0
+    // AND Rm==0, so it routed only no-post-index loads: all three PFR0
+    // post-index words missed it, and ST1 could never reach fp_ld_multi
+    // (no fp_st_multi existed). Single-structure (bits[29:24]==001101,
+    // LD1R) is excluded by the class bits (assembler-verified).
+    if (word & 0xBF20_0000) == 0x0C00_0000 {
+        return true;
+    }
+    // AdvSIMD scalar copy class (DUP scalar element): bits[28:24] ==
+    // 11110. The word never reaches fp_simd_3reg (class 0x0E), so it
+    // needs its own dispatch site; see fp_scalar_dup.
+    if (word & 0x8000_0000) == 0 && (word >> 24) & 0x1F == 0x1E {
         return true;
     }
     // LDP/STP D pairs: top byte 0x6C/0x6D (bits[31:30]==01, V==1).
@@ -339,9 +351,20 @@ impl Orchestrator {
                 return Some(r);
             }
         }
-        // LD1 / LD4 multiple-structure.
-        if (word & 0xBFFF_0000) == 0x0C40_0000 {
-            if let Some(r) = self.fp_ld_multi(word, pc) {
+        // LD1 / LD4 multiple-structure (T782 EL1: widened mask; bit22
+        // is L, so loads go to fp_ld_multi and stores to fp_st_multi).
+        if (word & 0xBF20_0000) == 0x0C00_0000 {
+            if (word >> 22) & 1 == 1 {
+                if let Some(r) = self.fp_ld_multi(word, pc) {
+                    return Some(r);
+                }
+            } else if let Some(r) = self.fp_st_multi(word, pc) {
+                return Some(r);
+            }
+        }
+        // AdvSIMD scalar copy (DUP scalar element, class 0x1E).
+        if (word & 0x8000_0000) == 0 && (word >> 24) & 0x1F == 0x1E {
+            if let Some(r) = self.fp_scalar_dup(word, pc) {
                 return Some(r);
             }
         }
@@ -717,6 +740,26 @@ impl Orchestrator {
 // ---------------------------------------------------------------------------
 
 impl Orchestrator {
+    // DUP/INS imm5 one-hot decode: the lowest set bit of imm5 selects
+    // the element size (bit0->8, bit1->16, bit2->32, bit3->64) and the
+    // bits above it are the element index. Returns None for imm5==0 and
+    // for values that are not a one-hot size encoding (e.g. imm5==0b10000,
+    // the DUP/INS-general form, which this module declines).
+    #[inline]
+    fn imm5_esz_idx(imm5: u32) -> Option<(u32, usize)> {
+        if imm5 & 0x1 == 1 {
+            Some((8, (imm5 >> 1) as usize))
+        } else if imm5 & 0x3 == 0x2 {
+            Some((16, (imm5 >> 2) as usize))
+        } else if imm5 & 0x7 == 0x4 {
+            Some((32, (imm5 >> 3) as usize))
+        } else if imm5 & 0xF == 0x8 {
+            Some((64, (imm5 >> 4) as usize))
+        } else {
+            None
+        }
+    }
+
     fn fp_simd_3reg(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
         let q = (word >> 30) & 1 == 1;
         let u = (word >> 29) & 1;
@@ -770,16 +813,9 @@ impl Orchestrator {
             let imm5 = (word >> 16) & 0x1F;
             // One-hot in the low bits: bit0->8-bit, bit1->16, bit2->32,
             // bit3->64. Anything else (incl. imm5==0) is not DUP-element.
-            let (esz, idx) = if imm5 & 0x1 == 1 {
-                (8u32, (imm5 >> 1) as usize)
-            } else if imm5 & 0x3 == 0x2 {
-                (16, (imm5 >> 2) as usize)
-            } else if imm5 & 0x7 == 0x4 {
-                (32, (imm5 >> 3) as usize)
-            } else if imm5 & 0xF == 0x8 {
-                (64, (imm5 >> 4) as usize)
-            } else {
-                return None;
+            let (esz, idx) = match Self::imm5_esz_idx(imm5) {
+                Some(v) => v,
+                None => return None,
             };
             let val = lane(self.q128(rn), esz, idx);
             let nlanes = datasize / esz as usize;
@@ -796,6 +832,108 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // ADD (vector): U=0, bit21=1, opc5=0x10, bit10=1. Per-lane
+        // wrapping add, no flags. (SUB is U=1 and stays unclaimed.)
+        if u == 0 && b21 == 1 && opc5 == 0x10 && b10 == 1 {
+            let esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                3 => 64,
+                _ => return None,
+            };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let bv = lane(b, esz, i);
+                res = set_lane(res, esz, i, av.wrapping_add(bv) & lmask);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+        // REV32: U=1, bit21=1, opc5=0x01, bit10=0, Rm==0. Reverses the
+        // order of the elements within each 32-bit word: size 0 swaps
+        // the 4 bytes, size 1 swaps the 2 halfwords, size 2 is the
+        // identity (one 32-bit element per word), size 3 is unallocated.
+        // The vectors pre-draft's .8h expectation is a REV16 result
+        // (byte-swap within lanes); the ARM ARM order-swap is used here
+        // (its .16b case corroborates the definition).
+        if u == 1 && b21 == 1 && opc5 == 0x01 && b10 == 0 && rm == 0 {
+            if size == 3 {
+                return None;
+            }
+            let src = self.q128(rn) & dmask;
+            let nwords = datasize / 32;
+            let mut res: u128 = 0;
+            for w in 0..nwords {
+                let word32 = ((src >> (w * 32)) & 0xFFFF_FFFF) as u32;
+                let rev = match size {
+                    0 => word32.swap_bytes(),
+                    1 => ((word32 & 0xFFFF) << 16) | (word32 >> 16),
+                    _ => word32,
+                };
+                res |= (rev as u128) << (w * 32);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+        // INS (element): U=1, bit21=0, bit10=1. Inserts one lane of
+        // Vn into Vd. Dest index/size come from imm5 (one-hot, as DUP);
+        // source index is bits[15:11], left-aligned: src =
+        // S >> (4 - nbits) where nbits = log2(128/esz), and the low
+        // bits of S must be zero (assembler-verified on 17 words,
+        // incl. the b[12]/b[13] disambiguation pair). NOTE: bits[15:11]
+        // are the SOURCE index here, not an opcode — an earlier draft
+        // required opc5==0x00, which only matches S==0 (the d-form) and
+        // wrongly declined every S!=0 form (caught by the b[12] test).
+        // (U=1, bit21=0, bit10=1) is exclusive to INS in this function:
+        // EXT needs bit10==0, every three-register-same arm needs
+        // bit21==1, DUP/UZP/ZIP need U==0. INS (general) is U==0 with
+        // imm5==0b10000 and declines via the one-hot check below.
+        if u == 1 && b21 == 0 && b10 == 1 {
+            let imm5 = (word >> 16) & 0x1F;
+            let (esz, idx) = match Self::imm5_esz_idx(imm5) {
+                Some(v) => v,
+                None => return None,
+            };
+            let nbits: u32 = match esz {
+                8 => 4,
+                16 => 3,
+                32 => 2,
+                64 => 1,
+                _ => return None,
+            };
+            let shift = 4 - nbits;
+            let sfield = (word >> 11) & 0x1F;
+            if sfield & ((1u32 << shift) - 1) != 0 {
+                return None;
+            }
+            let sidx = (sfield >> shift) as usize;
+            let val = lane(self.q128(rn), esz, sidx);
+            let mut res = self.q128(rd) & dmask;
+            res = set_lane(res, esz, idx, val);
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
         // CNT: U=0, bit21=1, opc5=0x0B, bit10=0, bits[20:16]==0.
         if u == 0 && b21 == 1 && opc5 == 0x0B && b10 == 0 && rm == 0 {
             let esz = match size {
@@ -1043,12 +1181,23 @@ impl Orchestrator {
         let datasize: usize = if q { 128 } else { 64 };
         // SHRN dest esize must be 8/16/32 (source esize is 2x dest).
         let is_shrn = u == 0 && opc5 == 0x10;
+    let is_sli = u == 1 && opc5 == 0x0A;
         if is_shrn && esz > 32 {
             return None;
         }
         let shift: u32 = match (u, opc5) {
             (0, 0x0A) => {
                 // SHL: shift = imm - esize.
+                let s = imm - esz as i32;
+                if s < 0 || s as u32 >= esz {
+                    return None;
+                }
+                s as u32
+            }
+            (1, 0x0A) => {
+                // SLI: shift = imm - esize (same imm decoding as SHL).
+                // The low `shift` bits of the destination are preserved
+                // by the caller (see the is_sli branch below).
                 let s = imm - esz as i32;
                 if s < 0 || s as u32 >= esz {
                     return None;
@@ -1095,6 +1244,7 @@ impl Orchestrator {
         } else {
             let nlanes = datasize / esz as usize;
             let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
             // Lane mask; (1<<64) would overflow a u64 shift.
             let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
             let mut res: u128 = 0;
@@ -1102,6 +1252,8 @@ impl Orchestrator {
                 let v = lane(src, esz, i);
                 let out = if u == 0 {
                     (v << shift) & lmask
+                } else if is_sli {
+                    ((v << shift) & lmask) | (lane(dst, esz, i) & ((1u64 << shift) - 1))
                 } else {
                     v >> shift
                 };
@@ -1121,10 +1273,17 @@ impl Orchestrator {
     // LD1 (1-4 registers) / LD4 (multiple structure, no post-index).
     // ------------------------------------------------------------------
     fn fp_ld_multi(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        // T782 EL1: loads only (bit22==1 is L); stores go to fp_st_multi.
+        if (word >> 22) & 1 == 0 {
+            return None;
+        }
         let q = (word >> 30) & 1 == 1;
         let rm = (word >> 16) & 0x1F;
-        if rm != 0 {
-            return None; // post-index forms stay on the U2 trap path.
+        // bit23==1 iff a post-index form is present. No post-index with
+        // a nonzero Rm is an unallocated form (declines, loud halt).
+        let post_index = (word >> 23) & 1 == 1;
+        if !post_index && rm != 0 {
+            return None;
         }
         let opc = (word >> 12) & 0xF;
         let size = (word >> 10) & 0x3; // element size: 0=8,1=16,2=32,3=64 bits
@@ -1182,6 +1341,122 @@ impl Orchestrator {
                 }
             }
         }
+        // Post-index writeback, only after a successful transfer:
+        // Rm==31 is the immediate form (amount = bytes transferred),
+        // otherwise Rn += Xm (pre-writeback Rn, already in `base`).
+        if post_index {
+            let wb = if rm == 31 {
+                base.wrapping_add(total as u64)
+            } else {
+                base.wrapping_add(self.read_gp(rm as usize, true))
+            };
+            self.write_gp(rn, wb, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 EL1: ST1/ST2/ST3/ST4 (multiple-structure stores). Mirror of
+    // fp_ld_multi: same opc -> nregs map (0x0 = ST4 interleaved,
+    // 0x7/0xA/0x6/0x2 = ST1 with 1/2/3/4 registers, contiguous),
+    // same post-index writeback (Rm==31 immediate = bytes transferred,
+    // else Rn += Xm). LD2/ST2/LD3/ST3 (opc 0x8/0x4, interleaved 2/3-reg)
+    // stay unimplemented and decline, exactly as the load side does.
+    // Fault order: the buffer is built first, the store runs, and the
+    // writeback + PC advance happen only on success.
+    // ------------------------------------------------------------------
+    fn fp_st_multi(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        // Stores only (bit22==0 is L==0); loads go to fp_ld_multi.
+        if (word >> 22) & 1 == 1 {
+            return None;
+        }
+        let q = (word >> 30) & 1 == 1;
+        let rm = (word >> 16) & 0x1F;
+        let post_index = (word >> 23) & 1 == 1;
+        if !post_index && rm != 0 {
+            return None;
+        }
+        let opc = (word >> 12) & 0xF;
+        let size = (word >> 10) & 0x3;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt = (word & 0x1F) as usize;
+        let (is_st4, nregs) = match opc {
+            0x0 => (true, 4usize),
+            0x7 => (false, 1),
+            0xA => (false, 2),
+            0x6 => (false, 3),
+            0x2 => (false, 4),
+            _ => return None,
+        };
+        let regbytes = if q { 16usize } else { 8usize };
+        let total = nregs * regbytes;
+        let base = self.read_gp(rn, true);
+        let mut buf = [0u8; 64];
+        if is_st4 {
+            let esz_bytes = 1usize << size;
+            let lanes = regbytes / esz_bytes;
+            let esz = (esz_bytes * 8) as u32;
+            for j in 0..4 {
+                let v = self.q128((rt + j) % 32);
+                for e in 0..lanes {
+                    let off = (4 * e + j) * esz_bytes;
+                    let lv = lane(v, esz, e);
+                    buf[off..off + esz_bytes].copy_from_slice(&lv.to_le_bytes()[..esz_bytes]);
+                }
+            }
+        } else {
+            for j in 0..nregs {
+                let v = self.q128((rt + j) % 32);
+                buf[j * regbytes..(j + 1) * regbytes]
+                    .copy_from_slice(&v.to_le_bytes()[..regbytes]);
+            }
+        }
+        match self.fp_mem_store(base, &buf[..total]) {
+            Some(Ok(())) => {}
+            Some(Err(r)) => return Some(Err(r)),
+            None => return None,
+        }
+        if post_index {
+            let wb = if rm == 31 {
+                base.wrapping_add(total as u64)
+            } else {
+                base.wrapping_add(self.read_gp(rm as usize, true))
+            };
+            self.write_gp(rn, wb, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 EL1: DUP (scalar, element) — AdvSIMD scalar copy class
+    // (bits[28:24]==11110). Copies one lane of Vn into the scalar Vd,
+    // zero-extended to 64 bits (set_q64). The word never reaches
+    // fp_simd_3reg (class 0x0E), so it needs this own dispatch site.
+    // imm5 uses the same one-hot decode as vector DUP; bits[22:21] do
+    // NOT carry the size here (0x5e180413 has them 00), so they are not
+    // checked. Q must be 1 (all assembler forms have top byte 0x5E);
+    // U must be 0 (the U=1 scalar-copy forms, e.g. SMOV/UMOV, stay traps).
+    // ------------------------------------------------------------------
+    fn fp_scalar_dup(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let q = (word >> 30) & 1 == 1;
+        let u = (word >> 29) & 1;
+        let b21 = (word >> 21) & 1;
+        let imm5 = (word >> 16) & 0x1F;
+        let opc5 = (word >> 11) & 0x1F;
+        let b10 = (word >> 10) & 1;
+        if !q || u != 0 || b21 != 0 || opc5 != 0x00 || b10 != 1 {
+            return None;
+        }
+        let (esz, idx) = match Self::imm5_esz_idx(imm5) {
+            Some(v) => v,
+            None => return None,
+        };
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let val = lane(self.q128(rn), esz, idx);
+        self.set_q64(rd, val);
         self.advance_pc(pc);
         Some(Ok(()))
     }
