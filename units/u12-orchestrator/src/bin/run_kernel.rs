@@ -877,6 +877,30 @@ fn main() {
         );
     }
 
+    // T782 Build 9 (CHS §7): emulator-side counter exports for the
+    // Step 6 re-run. Env-gated so normal runs print nothing extra;
+    // t768 fields are 0 unless T768_PROFILE was also set.
+    if std::env::var_os("CHS_COUNTERS").is_some() {
+        let c = orch.chs_counters();
+        println!(
+            "[chs-counters] steps={} el0_steps={} el1_steps={} tlb_lookups={} tlb_hits={} t768_fast_hit={} t768_miss={} t768_miss_buckets={:?} svc={} data_abort={} prefetch_abort={} brk={} irq_entry={} irq_return={}",
+            c.steps,
+            c.el0_steps,
+            c.el1_steps,
+            c.tlb_lookups,
+            c.tlb_hits,
+            c.t768_fast_hit,
+            c.t768_miss,
+            c.t768_miss_buckets,
+            c.svc_count,
+            c.data_abort_count,
+            c.prefetch_abort_count,
+            c.brk_count,
+            c.irq_entry_count,
+            c.irq_return_count
+        );
+    }
+
     orch.flush_trace();
 
     let futex_verdict = if futex_exact_occurrences == 1

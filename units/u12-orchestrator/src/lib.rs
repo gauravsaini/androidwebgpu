@@ -315,6 +315,32 @@ pub enum StepOutcome {
     },
 }
 
+/// T782 Build 9 (CHS §7): emulator-side counter exports for the Step 6
+/// CHS re-run. Field names are the contract for the bench-lib consumer
+/// patch (parallel lane); do not rename without coordinating that lane.
+/// TLB + t768 fields mirror the existing `tlb_stats()` /
+/// `t768_top_words()` sources; EL split uses the T632 PSTATE rule.
+/// Counters are since construction or the last snapshot restore (which
+/// replaces the whole Orchestrator), like `tlb_stats()`. t768 fields are
+/// 0 unless T768_PROFILE was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChsCounters {
+    pub steps: u64,
+    pub el0_steps: u64,
+    pub el1_steps: u64,
+    pub tlb_lookups: u64,
+    pub tlb_hits: u64,
+    pub t768_fast_hit: u64,
+    pub t768_miss: u64,
+    pub t768_miss_buckets: [u64; 16],
+    pub svc_count: u64,
+    pub data_abort_count: u64,
+    pub prefetch_abort_count: u64,
+    pub brk_count: u64,
+    pub irq_entry_count: u64,
+    pub irq_return_count: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Console device — explicit state, PLATFORM.md §Console MMIO
 // ---------------------------------------------------------------------------
@@ -795,6 +821,11 @@ pub struct Orchestrator {
     /// Injected cycle counter — the only "clock". Never wall time.
     pub clock_cycles: u64,
     pub steps: u64,
+    /// T782 Build 9 (CHS §7): steps split by current EL (T632 rule:
+    /// PSTATE mode 0x00 = EL0t, else EL1). el0_steps + el1_steps ==
+    /// steps: every step_vcpu step is attributed exactly once.
+    pub el0_steps: u64,
+    pub el1_steps: u64,
     pub halted: Option<HaltReason>,
     /// Optional trace writer for per-step tracing.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1069,6 +1100,8 @@ impl Orchestrator {
             gic: GicV2State::default(),
             clock_cycles: 0,
             steps: 0,
+            el0_steps: 0,
+            el1_steps: 0,
             halted: None,
             #[cfg(not(target_arch = "wasm32"))]
             trace_writer: None,
@@ -1256,7 +1289,7 @@ impl Orchestrator {
             });
         }
         self.machine.cpu[0].pc = pc.wrapping_add(4);
-        self.steps += 1;
+        self.count_step();
         self.tick_clock(TIMER_CYCLES_PER_STEP);
         StepOutcome::Continue
     }
@@ -1285,6 +1318,47 @@ impl Orchestrator {
     /// Number of vCPU blocks executed.
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// T782 Build 9 (CHS §7): count one executed vCPU step, split by
+    /// current EL (T632 rule: PSTATE mode 0x00 = EL0t, else EL1).
+    /// Replaces every `self.steps += 1` in step_vcpu (and the survey
+    /// step path) so el0_steps + el1_steps == steps() always holds.
+    fn count_step(&mut self) {
+        self.steps += 1;
+        if self.machine.cpu[0].pstate & 0x1F == 0 {
+            self.el0_steps += 1;
+        } else {
+            self.el1_steps += 1;
+        }
+    }
+
+    /// Steps executed at EL0 (T782 Build 9 CHS §7).
+    pub fn el0_steps(&self) -> u64 {
+        self.el0_steps
+    }
+
+    /// Steps executed at EL1 (T782 Build 9 CHS §7).
+    pub fn el1_steps(&self) -> u64 {
+        self.el1_steps
+    }
+
+    /// T768 fast-path hits (T782 Build 9 CHS §7). Only populated when
+    /// T768_PROFILE is set in the environment; otherwise 0.
+    pub fn t768_fast_hit(&self) -> u64 {
+        self.t768_fast_hit
+    }
+
+    /// T768 fast-path misses (T782 Build 9 CHS §7). Only populated when
+    /// T768_PROFILE is set in the environment; otherwise 0.
+    pub fn t768_miss(&self) -> u64 {
+        self.t768_miss
+    }
+
+    /// T768 fast-path miss buckets by fall-through class (T782 Build 9
+    /// CHS §7). Only populated when T768_PROFILE is set; otherwise 0.
+    pub fn t768_miss_buckets(&self) -> [u64; 16] {
+        self.t768_miss_buckets
     }
 
     /// Total asynchronous IRQ entries since construction or snapshot load.
@@ -1577,6 +1651,29 @@ impl Orchestrator {
     pub fn tlb_stats(&self) -> (u64, u64) {
         let tlb = self.tlb.borrow();
         (tlb.lookups, tlb.hits)
+    }
+
+    /// T782 Build 9 (CHS §7): one-shot snapshot of every counter the
+    /// Step 6 CHS re-run exports. See `ChsCounters` for the field-name
+    /// contract with the bench-lib consumer patch.
+    pub fn chs_counters(&self) -> ChsCounters {
+        let (tlb_lookups, tlb_hits) = self.tlb_stats();
+        ChsCounters {
+            steps: self.steps,
+            el0_steps: self.el0_steps,
+            el1_steps: self.el1_steps,
+            tlb_lookups,
+            tlb_hits,
+            t768_fast_hit: self.t768_fast_hit,
+            t768_miss: self.t768_miss,
+            t768_miss_buckets: self.t768_miss_buckets,
+            svc_count: self.svc_count,
+            data_abort_count: self.data_abort_count,
+            prefetch_abort_count: self.prefetch_abort_count,
+            brk_count: self.brk_count,
+            irq_entry_count: self.irq_entry_count,
+            irq_return_count: self.irq_return_count,
+        }
     }
 
     /// Translate a data-access VA to a guest-physical address with detailed fault tracking.
@@ -2112,6 +2209,33 @@ fn t768_classify(word: u32) -> usize {
         out.sort_by(|a, b| b.1.cmp(&a.1));
         out.truncate(20);
         out
+    }
+
+    /// T782 Build 9 (Step 7 audit 5.4b): true when `word` is a branch
+    /// whose target is its own PC — a deliberate guest park, not a broken
+    /// handler. Covers B/BL #0 (arm 13), B.cond #0 (arm 1), TBZ/TBNZ #0
+    /// (arm 2) and CBZ/CBNZ #0 (arm 17); each test mirrors the arm's own
+    /// decode guard with the immediate == 0 (offset 0). Only consulted
+    /// when the fast-path handler left PC unchanged, so a not-taken
+    /// conditional (PC advanced to pc+4) never reaches here.
+    fn is_self_branch(word: u32) -> bool {
+        // B / BL immediate: bits[30:26] == 0b00101, imm26 == 0.
+        if (word >> 26) & 0x1F == 0b00101 && (word & 0x3FF_FFFF) == 0 {
+            return true;
+        }
+        // B.cond: (word >> 24) == 0x54, bit4 == 0, imm19 == 0.
+        if (word >> 24) == 0x54 && (word & 0x10) == 0 && ((word >> 5) & 0x7FFFF) == 0 {
+            return true;
+        }
+        // TBZ / TBNZ: (word >> 25) & 0x3F == 0b011011, imm14 == 0.
+        if (word >> 25) & 0x3F == 0b011011 && ((word >> 5) & 0x3FFF) == 0 {
+            return true;
+        }
+        // CBZ / CBNZ: (word >> 25) & 0x3F == 0b011010, imm19 == 0.
+        if (word >> 25) & 0x3F == 0b011010 && ((word >> 5) & 0x7FFFF) == 0 {
+            return true;
+        }
+        false
     }
 
     pub fn execute_arm64(&mut self, insn: &Instruction) -> Option<Result<(), HaltReason>> {
@@ -3621,19 +3745,25 @@ fn t768_classify(word: u32) -> usize {
                 // REV 32-bit: reverse 4 bytes, zero-extend.
                 (0, 0b000010) => (rn_val as u32).swap_bytes() as u64,
                 // REV16 64-bit: reverse bytes in each 16-bit halfword.
+                // T782 Build 9 (expert #54): swap_bytes() on the u16
+                // halfword, NOT the full-width integer — the old code
+                // swapped 8 bytes and corrupted libpcre2 jump offsets
+                // (0x2f00 became a +3.08 MB jump instead of +47 B).
                 (1, 0b000001) => {
                     let mut r = 0u64;
                     for i in 0..4 {
-                        let h = ((rn_val >> (i * 16)) & 0xFFFF) as u64;
-                        r |= h.swap_bytes() << (i * 16);
+                        let h = ((rn_val >> (i * 16)) as u16).swap_bytes() as u64;
+                        r |= h << (i * 16);
                     }
                     r
                 }
                 // REV16 32-bit: reverse bytes in each 16-bit halfword.
+                // T782 Build 9 (expert #54): same u16-halfword fix as the
+                // 64-bit arm — the old code swapped 4 bytes per halfword.
                 (0, 0b000001) => {
                     let v = rn_val as u32;
-                    let lo = (v & 0xFFFF).swap_bytes() as u64;
-                    let hi = ((v >> 16) & 0xFFFF).swap_bytes() as u64;
+                    let lo = (v as u16).swap_bytes() as u64;
+                    let hi = ((v >> 16) as u16).swap_bytes() as u64;
                     lo | (hi << 16)
                 }
                 // RBIT 64-bit: reverse all 64 bits.
@@ -6329,7 +6459,7 @@ fn t768_classify(word: u32) -> usize {
                         self.halted = Some(err.clone());
                         return StepOutcome::Halted(err);
                     }
-                    self.steps += 1;
+                    self.count_step();
                     self.tick_clock(TIMER_CYCLES_PER_STEP);
                     return StepOutcome::Continue;
                 }
@@ -6379,7 +6509,16 @@ fn t768_classify(word: u32) -> usize {
                     Ok(()) => {
                         // LIVELOCK GUARD: fast-path handlers must advance PC.
                         // If PC didn't change, halt honestly instead of spinning.
+                        // T782 Build 9 (Step 7 audit 5.4b): a branch whose
+                        // target IS the PC (B ., B.cond/CBZ/CBNZ/TBZ/TBNZ
+                        // to self) is a deliberate guest park (e.g. the
+                        // kernel's machine_halt tail), not a broken
+                        // handler — park it as WfiYield instead of halting.
+                        // Any other non-advancing handler still halts.
                         if self.machine.cpu[0].pc == pc {
+                            if Self::is_self_branch(word) {
+                                return StepOutcome::WfiYield { addr: pc };
+                            }
                             let halt = HaltReason::Unsupported {
                                 addr: pc,
                                 reason: "livelock: fast-path did not advance PC",
@@ -6387,7 +6526,7 @@ fn t768_classify(word: u32) -> usize {
                             self.halted = Some(halt.clone());
                             return StepOutcome::Halted(halt);
                         }
-                        self.steps += 1;
+                        self.count_step();
                         self.tick_clock(TIMER_CYCLES_PER_STEP);
                         return StepOutcome::Continue;
                     }
@@ -6413,7 +6552,7 @@ fn t768_classify(word: u32) -> usize {
                                 self.halted = Some(err.clone());
                                 return StepOutcome::Halted(err);
                             }
-                            self.steps += 1;
+                            self.count_step();
                             self.tick_clock(TIMER_CYCLES_PER_STEP);
                             return StepOutcome::Continue;
                         }
@@ -6452,7 +6591,7 @@ fn t768_classify(word: u32) -> usize {
                     self.halted = Some(err.clone());
                     return StepOutcome::Halted(err);
                 }
-                self.steps += 1;
+                self.count_step();
                 self.tick_clock(TIMER_CYCLES_PER_STEP);
                 return StepOutcome::Continue;
             }
@@ -6475,7 +6614,7 @@ fn t768_classify(word: u32) -> usize {
                     self.halted = Some(err.clone());
                     return StepOutcome::Halted(err);
                 }
-                self.steps += 1;
+                self.count_step();
                 self.tick_clock(TIMER_CYCLES_PER_STEP);
                 return StepOutcome::Continue;
             }
@@ -6493,7 +6632,7 @@ fn t768_classify(word: u32) -> usize {
         // contract-violating encodings U3 lowers to unreachable.
         match self.interpret_miss_ops(pc, &ops) {
             InterpOutcome::Handled { wfi } => {
-                self.steps += 1;
+                self.count_step();
                 self.tick_clock(TIMER_CYCLES_PER_STEP);
                 // WFI waits for the next virtual-timer compare when one is
                 // armed (same tail as the WASM path below).
@@ -6517,7 +6656,7 @@ fn t768_classify(word: u32) -> usize {
                     self.halted = Some(err.clone());
                     return StepOutcome::Halted(err);
                 }
-                self.steps += 1;
+                self.count_step();
                 self.tick_clock(TIMER_CYCLES_PER_STEP);
                 return StepOutcome::Continue;
             }
@@ -6597,7 +6736,7 @@ fn t768_classify(word: u32) -> usize {
                         self.halted = Some(err.clone());
                         return StepOutcome::Halted(err);
                     }
-                    self.steps += 1;
+                    self.count_step();
                     self.tick_clock(TIMER_CYCLES_PER_STEP);
                     return StepOutcome::Continue;
                 }
@@ -6642,7 +6781,7 @@ fn t768_classify(word: u32) -> usize {
         }
         self.machine.cpu[0].pc = new_pc;
 
-        self.steps += 1;
+        self.count_step();
         // Injected clock: the timer advances only here, never wall time.
         self.tick_clock(TIMER_CYCLES_PER_STEP);
         // WFI waits for the next virtual-timer compare when one is armed.
@@ -12849,6 +12988,129 @@ mod tests {
         o.machine_mut().cpu[0].regs[14] = 0;
         assert_eq!(o.step_vcpu(), StepOutcome::Continue);
         assert_eq!(o.machine().cpu[0].regs[13], 32);
+    }
+
+    #[test]
+    fn t782_build9_rev16_64bit_pcre2() {
+        // T782 Build 9: REV16 X6, X6 (0xDAC004C6) — the pcre2_compile_8
+        // regression (expert #54). The old code called swap_bytes() on
+        // the full u64 halfword, so 0x2f00 became 0x002f000000000000; the
+        // fix swaps the u16 halfword: 0x2f00 -> 0x002f (+47 B, the
+        // correct jump offset).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_04C6);
+        o.machine_mut().cpu[0].regs[6] = 0x2f00;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x002f);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // 64-bit halfword case: every halfword byte-swapped in place.
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_04C6);
+        o.machine_mut().cpu[0].regs[6] = 0x0102_0304_0506_0708;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0201_0403_0605_0807);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782_build9_rev16_32bit() {
+        // REV16 W6, W6 (0x5AC004C6): reverse bytes in each 16-bit
+        // halfword of the low 32 bits, zero-extend. Upper 32 bits of
+        // the source register are ignored.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x5AC0_04C6);
+        o.machine_mut().cpu[0].regs[6] = 0xAABB_CCDD_0102_0304;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0201_0403);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782_build9_rev_family() {
+        // REV32 / REV / RBIT / CLZ coverage for the Build 9 REV arm
+        // (same match block as the REV16 fix — one test per sibling so
+        // a future edit to the block cannot silently break one op).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        // REV32 X6, X6 (0xDAC008C6): reverse bytes in each 32-bit word.
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_08C6);
+        o.machine_mut().cpu[0].regs[6] = 0x0102_0304_0506_0708;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0403_0201_0807_0605);
+        // REV W6, W6 (0x5AC008C6): reverse 4 bytes, zero-extend.
+        let mut o = sp_test_orchestrator(pc, sp, 0x5AC0_08C6);
+        o.machine_mut().cpu[0].regs[6] = 0xAABB_CCDD_0102_0304;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0x0403_0201);
+        // RBIT X6, X6 (0xDAC000C6): reverse all 64 bits.
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_00C6);
+        o.machine_mut().cpu[0].regs[6] = 0x0000_0000_0000_0003;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 0xC000_0000_0000_0000);
+        // CLZ X6, X6 (0xDAC010C6): count leading zeros, 64-bit.
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_10C6);
+        o.machine_mut().cpu[0].regs[6] = 0x0001_0000;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 47);
+        // CLZ of zero is 64.
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_10C6);
+        o.machine_mut().cpu[0].regs[6] = 0;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[6], 64);
+    }
+
+    #[test]
+    fn t782_build9_self_branch_parks_not_livelock() {
+        // T782 Build 9 (Step 7 audit 5.4b): B . (0x14000000) is the
+        // kernel's machine_halt tail — a deliberate park, not a broken
+        // handler. step_vcpu must return WfiYield, not a livelock halt,
+        // and must not latch `halted`.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x1400_0000);
+        assert_eq!(o.step_vcpu(), StepOutcome::WfiYield { addr: pc });
+        assert_eq!(o.machine().cpu[0].pc, pc);
+        assert_eq!(o.halted(), None);
+        // CBZ X0, #0 (0x34000000) with X0 == 0 is also a self-branch park.
+        let mut o = sp_test_orchestrator(pc, sp, 0x3400_0000);
+        o.machine_mut().cpu[0].regs[0] = 0;
+        assert_eq!(o.step_vcpu(), StepOutcome::WfiYield { addr: pc });
+        // B.cond #0, always-taken (B.AL, 0x5400000E) parks as well.
+        let mut o = sp_test_orchestrator(pc, sp, 0x5400_000E);
+        assert_eq!(o.step_vcpu(), StepOutcome::WfiYield { addr: pc });
+        // A plain forward branch still advances normally (guard intact).
+        let mut o = sp_test_orchestrator(pc, sp, 0x1400_0002); // B #8
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].pc, pc + 8);
+    }
+
+    #[test]
+    fn t782_build9_chs_counters_el_split() {
+        // T782 Build 9 (CHS §7): el0_steps + el1_steps == steps() after
+        // every step_vcpu step, and chs_counters() agrees with the
+        // individual getters. EL is the T632 PSTATE rule (mode 0x00 =
+        // EL0t, else EL1).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_04C6);
+        o.machine_mut().cpu[0].pstate = 0x05; // EL1h
+        o.machine_mut().cpu[0].regs[6] = 0x2f00;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.steps(), 1);
+        assert_eq!(o.el1_steps(), 1);
+        assert_eq!(o.el0_steps(), 0);
+        let c = o.chs_counters();
+        assert_eq!(c.steps, 1);
+        assert_eq!((c.el0_steps, c.el1_steps), (0, 1));
+        assert_eq!((c.tlb_lookups, c.tlb_hits), o.tlb_stats());
+        assert_eq!(c.svc_count, o.svc_count());
+        let mut o = sp_test_orchestrator(pc, sp, 0xDAC0_04C6);
+        o.machine_mut().cpu[0].pstate = 0x00; // EL0t
+        o.machine_mut().cpu[0].regs[6] = 0x2f00;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!((o.el0_steps(), o.el1_steps()), (1, 0));
+        assert_eq!(o.chs_counters().el0_steps, 1);
     }
 
     #[test]

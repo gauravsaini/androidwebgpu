@@ -59,6 +59,7 @@ fn find_in_ram(ram: &[u8], needle: &[u8]) -> Option<usize> {
 #[test]
 fn test_vmemmap_l1_gap_demand_population_allocates_tables() {
     let mut orch = Orchestrator::new();
+    orch.set_guest_quirks_enabled(true);
     let sysregs = SysRegs {
         sctlr_el1: 0x34f5_d91d, // MMU on
         tcr_el1: 0x0040_0030_b559_3519, // 39-bit VA (T1SZ=25)
@@ -168,6 +169,7 @@ fn test_boot_past_vmemmap_l1_gap_halt_no_panic() {
     let dtb_bytes = fs::read(&dtb_path).expect("failed to read DTB");
 
     let mut orch = Orchestrator::new();
+    orch.set_guest_quirks_enabled(true);
     {
         let k_off = (KERNEL_LOAD_PA - RAM_BASE) as usize;
         orch.machine_mut().ram[k_off..k_off + kernel_bytes.len()].copy_from_slice(&kernel_bytes);

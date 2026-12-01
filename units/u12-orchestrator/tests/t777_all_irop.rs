@@ -1238,21 +1238,24 @@ fn t777_translate_data_host_path_uses_tlb() {
     setup_mmu_tables(&mut orch, data_desc);
     write_u64_mmu(&mut orch, data1_pa, 0xAAAA_AAAA_AAAA_AAAA);
     write_u64_mmu(&mut orch, data2_pa, 0xBBBB_BBBB_BBBB_BBBB);
-    // Code: LDTR X0,[X1] ; LDTR X0,[X1] ; TLBI VAE1,X1 ; LDTR X0,[X1].
+    // Code: LDTR X0,[X1] ; LDTR X0,[X1] ; TLBI VAE1,X2 ; LDTR X0,[X1].
     // LDTR (idx 0b10, unprivileged) MISSES the fast path (arm 20 excludes
     // it) so it reaches the interpreter and its WasmHost::translate_data
     // — the path under test. (Register-offset loads are fast-path-claimed
-    // by arm S23 and never reach the interpreter.) TLBI VAE1,X1 =
-    // 0xd508_8721 (assembler-verified; same shape as the lib TLB test's
+    // by arm S23 and never reach the interpreter.) TLBI VAE1,X2 =
+    // 0xd508_8722 (assembler-verified; same shape as the lib TLB test's
     // VAE1 x5 = 0xd508_8725). Code lives at the code PAGE PA (CODE_PA),
     // not at the VA (0x1000 - RAM_BASE underflows a u64 offset).
     write_word_mmu(&mut orch, CODE_PA, 0xf840_0820);
     write_word_mmu(&mut orch, CODE_PA + 4, 0xf840_0820);
-    write_word_mmu(&mut orch, CODE_PA + 8, 0xd508_8721);
+    write_word_mmu(&mut orch, CODE_PA + 8, 0xd508_8722);
     write_word_mmu(&mut orch, CODE_PA + 12, 0xf840_0820);
     let cpu = &mut orch.machine.cpu[0];
     cpu.pc = CODE_VA;
     cpu.regs[1] = DATA_VA;
+    // T782 Build 9 (Step 7 audit 5.3): the TLBI operand is the VA page
+    // number (T780 decode), not the raw VA — X2 = DATA_VA >> 12.
+    cpu.regs[2] = DATA_VA >> 12;
     // First load walks and caches DATA_VA -> data1.
     assert_eq!(orch.step_vcpu(), StepOutcome::Continue);
     assert_eq!(orch.machine.cpu[0].regs[0], 0xAAAA_AAAA_AAAA_AAAA);
@@ -1268,7 +1271,7 @@ fn t777_translate_data_host_path_uses_tlb() {
         orch.machine.cpu[0].regs[0], 0xAAAA_AAAA_AAAA_AAAA,
         "host path must hit the cached (stale) translation before TLBI"
     );
-    // TLBI VAE1,X1 invalidates the entry; the next load sees data2.
+    // TLBI VAE1,X2 invalidates the entry; the next load sees data2.
     assert_eq!(orch.step_vcpu(), StepOutcome::Continue);
     assert_eq!(orch.machine.cpu[0].pc, CODE_VA + 12);
     assert_eq!(orch.step_vcpu(), StepOutcome::Continue);
