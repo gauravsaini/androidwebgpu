@@ -540,6 +540,14 @@ fn main() {
     // and ends when the stepping loop exits, BEFORE any ram-search runs.
     let step_base = orch.steps();
     let step_start = Instant::now();
+    // Lane C hotloop (T782 Step 1c build #3): countdown to the next
+    // progress line instead of one u64 modulo per step (~10% of step
+    // cost). Fires at exactly the same absolute step counts as the
+    // old `s % 2_000_000 == 0` test (2M, 4M, 6M, ...), including
+    // across a snapshot resume (step_base is the resume count). The
+    // --save-every modulo below is untouched (only active when that
+    // flag is passed).
+    let mut next_progress: u64 = (step_base / 2_000_000 + 1) * 2_000_000;
     for _ in 0..max_steps {
         let step = orch.steps();
         let is_el0 = (orch.machine().cpu[0].pstate & 0x1f) == 0;
@@ -706,7 +714,8 @@ fn main() {
             );
             reported_data_abort_count = data_abort_count;
         }
-        if s > 0 && s % 2_000_000 == 0 {
+        if s >= next_progress {
+            next_progress += 2_000_000;
             let pc = orch.machine().cpu[0].pc;
             let c_bytes = orch.console().tx_bytes.len();
             let irq_in = orch.irq_entry_count();

@@ -96,6 +96,13 @@ use u15_exec_wasmi::WasmiExecutor;
 pub const RAM_BASE: u64 = 0x4000_0000;
 /// Guest RAM size: 1 GiB, matches QEMU -m 1024 (required for initrd at 0x48000000, DTB at 0x48200000).
 pub const RAM_SIZE: u64 = 0x4000_0000;
+/// Per-event GIC MMIO read/write eprintln! lines (T782 Step 1c
+/// build #3, expert #44 redirect). `false`: the 5B slim boot
+/// logged 147,980 lines / 10.6 MB of them (Build 2c: 16.17 MB),
+/// and a Step 4/5 boot would breach the 50 MiB kill cap. Flip to
+/// `true` only for a GIC debugging run. The "unhandled GIC MMIO"
+/// lines (rare diagnostics) stay ungated.
+pub const GIC_MMIO_LOG: bool = false;
 /// vmemmap backing pool: 32MB above guest RAM (PAs 0x80000000-0x82000000).
 /// The kernel's memblock only knows about [RAM_BASE, RAM_BASE+RAM_SIZE),
 /// so it can never allocate these PAs — unlike the old top-of-RAM bump
@@ -7346,9 +7353,11 @@ impl HostOps for WasmHost<'_> {
                     0
                 }
             };
-            eprintln!(
-                "GIC MMIO read: GICD PA={pa:#010x} offset={offset:#06x} size={size} value={value:#010x}"
-            );
+            if GIC_MMIO_LOG {
+                eprintln!(
+                    "GIC MMIO read: GICD PA={pa:#010x} offset={offset:#06x} size={size} value={value:#010x}"
+                );
+            }
             let shifted = value >> shift;
             let ret = match size {
                 1 => (shifted & 0xff) as i64,
@@ -7381,9 +7390,11 @@ impl HostOps for WasmHost<'_> {
                     0
                 }
             };
-            eprintln!(
-                "GIC MMIO read: GICC PA={pa:#010x} offset={offset:#06x} size={size} value={value:#010x}"
-            );
+            if GIC_MMIO_LOG {
+                eprintln!(
+                    "GIC MMIO read: GICC PA={pa:#010x} offset={offset:#06x} size={size} value={value:#010x}"
+                );
+            }
             let shifted = value >> shift;
             let ret = match size {
                 1 => (shifted & 0xff) as i64,
@@ -7474,9 +7485,11 @@ impl HostOps for WasmHost<'_> {
         if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa) {
             let offset = pa - GICD_BASE;
             let val_u32 = val as u32;
-            eprintln!(
-                "GIC MMIO write: GICD PA={pa:#010x} offset={offset:#06x} size={size} value={val_u32:#010x}"
-            );
+            if GIC_MMIO_LOG {
+                eprintln!(
+                    "GIC MMIO write: GICD PA={pa:#010x} offset={offset:#06x} size={size} value={val_u32:#010x}"
+                );
+            }
             if offset == 0x000 {
                 self.gic.gicd_ctlr = val_u32;
             } else if offset == 0x080 {
@@ -7501,9 +7514,11 @@ impl HostOps for WasmHost<'_> {
         if (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&pa) {
             let offset = pa - GICC_BASE;
             let val_u32 = val as u32;
-            eprintln!(
-                "GIC MMIO write: GICC PA={pa:#010x} offset={offset:#06x} size={size} value={val_u32:#010x}"
-            );
+            if GIC_MMIO_LOG {
+                eprintln!(
+                    "GIC MMIO write: GICC PA={pa:#010x} offset={offset:#06x} size={size} value={val_u32:#010x}"
+                );
+            }
             match offset {
                 0x000 => self.gic.gicc_ctlr = val_u32,
                 0x004 => self.gic.gicc_pmr = val_u32,
@@ -10263,9 +10278,10 @@ mod tests {
             o.machine().cpu[0].qregs[0],
             [0xBB88_BB88_BB88_BB88, 0]
         );
-        // Negatives: BSL / BIF / ORN share the opcode but are NOT
-        // claimed; they must still halt loud.
-        for word in [0x6E64_1C62u32, 0x6EE4_1C62, 0x4EE4_1C62] {
+        // Negatives: ORN shares the opcode but is NOT claimed; it
+        // must still halt loud. (BSL/BIF are now claimed by Build 3a;
+        // see t782_expert43_build3 V-BSL / V-BIF / V-BIF-LIVE.)
+        for word in [0x4EE4_1C62u32, 0x0EE4_1C62] {
             let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
             let outcome = o.step_vcpu();
             assert!(
@@ -10311,14 +10327,13 @@ mod tests {
             o.machine().cpu[0].qregs[0],
             [0x0307_0B0F_0F0B_0703, 0]
         );
-        // Negative: scalar ADDP (top 0x5E) is a different class and is
-        // not claimed here; it must halt.
+        // Scalar ADDP (top 0x5E) is now claimed by Build 3a
+        // (fp_addp_scalar); addp d0, v1.2d (0x5EF1_B820): 3 + 5 = 8.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5EF1_B820);
-        let outcome = o.step_vcpu();
-        assert!(
-            matches!(outcome, StepOutcome::Halted(_)),
-            "scalar addp must halt, got: {outcome:?}"
-        );
+        o.machine_mut().cpu[0].qregs[1] = [3, 5];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [8, 0]);
+        assert_eq!(o.halted(), None);
     }
 
     #[test]
@@ -10525,21 +10540,21 @@ mod tests {
         assert!(is_fp_simd_word(0x6E20_0800)); // rev32 v0.16b, v0.16b
         assert!(is_fp_simd_word(0x5E18_0413)); // mov d19, v0.d[1]
         assert!(is_fp_simd_word(0x6E18_0671)); // mov v17.d[1], v19.d[0]
-        // LD1R (single-structure) is excluded by the class bits.
-        assert!(!is_fp_simd_word(0x0D40_C020)); // ld1r {v0.8b}, [x1]
-        // LD2 (opc 0x8, interleaved) is routed but declines -> halts.
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C40_8020);
+        // LD1R (single-structure) is now routed by Build 3a.
+        assert!(is_fp_simd_word(0x0D40_C020)); // ld1r {v0.8b}, [x1]
+        // LD3 (opc 0x4, interleaved) is not in the map -> halts.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C40_4020);
         let outcome = o.step_vcpu();
         assert!(
             matches!(outcome, StepOutcome::Halted(_)),
-            "LD2 must halt, got: {outcome:?}"
+            "LD3 must halt, got: {outcome:?}"
         );
-        // ST2 (opc 0x8) declines -> halts.
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C00_8224);
+        // ST3 (opc 0x4) is not in the map -> halts.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C00_4224);
         let outcome = o.step_vcpu();
         assert!(
             matches!(outcome, StepOutcome::Halted(_)),
-            "ST2 must halt, got: {outcome:?}"
+            "ST3 must halt, got: {outcome:?}"
         );
         // REV32 size 3 is unallocated -> halts.
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E80_0800);
@@ -10562,9 +10577,11 @@ mod tests {
             matches!(outcome, StepOutcome::Halted(_)),
             "scalar DUP Q=0 must halt, got: {outcome:?}"
         );
-        // INS (general): mov v19.d[0], x0 (0x4e081c13) is not INS
-        // (element) -> declines and halts.
-        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E08_1C13);
+        // INS (general) with an out-of-range index (Q=0, imm5=0x11
+        // -> idx 8 >= 8) declines and halts. (In-range INS-general
+        // is now claimed by Build 3a; see t782_expert43_build3 V-INS.
+        // The old word 0x4e081c13, mov v19.d[0], x0, now executes.)
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0E11_1C13);
         let outcome = o.step_vcpu();
         assert!(
             matches!(outcome, StepOutcome::Halted(_)),
@@ -11014,6 +11031,306 @@ mod tests {
         assert_eq!(o.halted(), None);
     }
 
+    #[test]
+    fn t782_expert43_build3() {
+        // T782 Step 1c build #3 (expert #43): the 299-word / 727-site
+        // Bionic+init manifest (findings-t782-expert42-linker64.md §8,
+        // Build 3a scope per the expert #44 redirect) + the expert #43
+        // USHL bug (item #0) + Lane C piggybacks (countdown + GIC
+        // eprintln gate; both live outside this test — the countdown
+        // in run_kernel.rs, the gate as const GIC_MMIO_LOG in lib.rs —
+        // and are verified by inspection, not here). The cold
+        // deflate/strtod tail (PMULL, UMLAL, FNMUL/FMAX, FCCMP,
+        // FRINT*, STP-S) is DEFERRED to Build 3b.
+        // Every vector below is oracle-computed (build3-vectors.py,
+        // build3-vectors2.py) from a manifest word; every word was
+        // assembler round-tripped 299/299 on the box.
+
+        // V-U0: USHL fix (#0). ushl v5.2s, v4.2s, v5.2s (0x2EA54485):
+        // Vm lane 0xFC is -4 (bottom byte only), so 0x12345678 >> 4.
+        // The old code sign-extended the full lane (+252) and gave 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2EA54485);
+        o.machine_mut().cpu[0].qregs[4] = [0x0000000012345678, 0];
+        o.machine_mut().cpu[0].qregs[5] = [0x00000004000000FC, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0x0000000001234567, 0]);
+        assert_eq!(o.halted(), None);
+        // V-U0b: ushl v16.2d, v2.2d, v5.2d (0x6EE54450): -4 / +3.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EE54450);
+        o.machine_mut().cpu[0].qregs[2] = [0x00000000000000FF, 0x8000000000000000];
+        o.machine_mut().cpu[0].qregs[5] = [0x00000000000000FC, 0x0000000000000003];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[16], [0x000000000000000F, 0]);
+        assert_eq!(o.halted(), None);
+        // V-CMHI: cmhi v0.4s, v2.4s, v0.4s (0x6EA03440).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EA03440);
+        o.machine_mut().cpu[0].qregs[2] = [0x0000000100000003, 0x00000002FFFFFFFF];
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000100000002, 0x0000000300000001];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00000000FFFFFFFF, 0x00000000FFFFFFFF]);
+        assert_eq!(o.halted(), None);
+        // V-CMLT: cmlt v0.2s, v0.2s, #0 (0x0EA0A800): -1 < 0, 0 not < 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0EA0A800);
+        o.machine_mut().cpu[0].qregs[0] = [0x00000000FFFFFFFF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00000000FFFFFFFF, 0]);
+        assert_eq!(o.halted(), None);
+        // V-CMTST: cmtst v0.16b, v0.16b, v0.16b (0x4E208C00). Rn==Rm==Rd,
+        // so qregs[0] is set ONCE (a==b: mask byte 0xFF iff byte != 0).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E208C00);
+        o.machine_mut().cpu[0].qregs[0] = [0x00FF55AA00F00FFF, 0x000000FF00800001];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00FFFFFF00FFFFFF, 0x000000FF00FF00FF]);
+        assert_eq!(o.halted(), None);
+        // V-MUL: mul v2.4s, v2.4s, v4.4s (0x4EA49C42).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4EA49C42);
+        o.machine_mut().cpu[0].qregs[2] = [0xFFFFFFFF00000003, 0x0000000700000002];
+        o.machine_mut().cpu[0].qregs[4] = [0x0000000300000004, 0x0000000080000000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xFFFFFFFD0000000C, 0]);
+        assert_eq!(o.halted(), None);
+        // V-SUB: sub v2.16b, v0.16b, v2.16b (0x6E228402).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E228402);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000010FF0005, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000000020010103, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x00000000F0FEFF02, 0]);
+        assert_eq!(o.halted(), None);
+        // V-UMIN: umin v1.4s, v0.4s, v4.4s (0x6EA46C01).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EA46C01);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000900000003, 0x0000000700000001];
+        o.machine_mut().cpu[0].qregs[4] = [0x0000000200000004, 0x0000000600000008];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0000000200000003, 0x0000000600000001]);
+        assert_eq!(o.halted(), None);
+        // V-UMAX: umax v0.4s, v2.4s, v0.4s (0x6EA06440).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EA06440);
+        o.machine_mut().cpu[0].qregs[2] = [0x0000000900000003, 0x0000000700000001];
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000200000004, 0x0000000600000008];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000000900000004, 0x0000000700000008]);
+        assert_eq!(o.halted(), None);
+        // V-UQSUB: uqsub v2.8h, v2.8h, v1.8h (0x6E612C42): saturates.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E612C42);
+        o.machine_mut().cpu[0].qregs[2] = [0x0000FFFF00020005, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x0001000100090003, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x0000FFFE00000002, 0]);
+        assert_eq!(o.halted(), None);
+        // V-MLA: mla v2.4s, v3.4s, v5.4s (0x4EA59462): Rd_old + Rn*Rm.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4EA59462);
+        o.machine_mut().cpu[0].qregs[3] = [0x0000000300000002, 0x0000000500000004];
+        o.machine_mut().cpu[0].qregs[5] = [0x000000140000000A, 0x000000280000001E];
+        o.machine_mut().cpu[0].qregs[2] = [0x000000C800000064, 0x000001900000012C];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x0000010400000078, 0x00000258000001A4]);
+        assert_eq!(o.halted(), None);
+        // V-NEG: neg v20.2d, v20.2d (0x6EE0BA94).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EE0BA94);
+        o.machine_mut().cpu[0].qregs[20] = [0x0000000000000005, 0xFFFFFFFFFFFFFFFD];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[20], [0xFFFFFFFFFFFFFFFB, 0x0000000000000003]);
+        assert_eq!(o.halted(), None);
+        // V-MVN: mvn v0.16b, v0.16b (0x6E205800).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E205800);
+        o.machine_mut().cpu[0].qregs[0] = [0xFF00FF00FF00FF00, 0xFF00FF00FF00FF00];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF]);
+        assert_eq!(o.halted(), None);
+        // V-REV64: rev64 v3.8b, v5.8b (0x0E2008A3).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0E2008A3);
+        o.machine_mut().cpu[0].qregs[5] = [0x0706050403020100, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x0001020304050607, 0]);
+        assert_eq!(o.halted(), None);
+        // V-BIF: bif v2.16b, v16.16b, v5.16b (0x6EE51E02).
+        // (Vn & ~Vm) | (Vd_old & Vm).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EE51E02);
+        o.machine_mut().cpu[0].qregs[16] = [0xFF00FF00FF00FF00, 0xFF00FF00FF00FF00];
+        o.machine_mut().cpu[0].qregs[5] = [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F];
+        o.machine_mut().cpu[0].qregs[2] = [0xAAAAAAAAAAAAAAAA, 0xAAAAAAAAAAAAAAAA];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xFA0AFA0AFA0AFA0A, 0xFA0AFA0AFA0AFA0A]);
+        assert_eq!(o.halted(), None);
+        // V-BSL: bsl v0.8b, v2.8b, v1.8b (0x2E611C40). ARM ARM BSL:
+        // (Vn & Vd_old) | (Vm & ~Vd_old) — selects on the OLD
+        // destination, not on Vm (BSL != BIT). Same inputs as V-BIF
+        // give a different result (0xAF05... vs 0xFA0A...).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2E611C40);
+        o.machine_mut().cpu[0].qregs[2] = [0xFF00FF00FF00FF00, 0xFF00FF00FF00FF00];
+        o.machine_mut().cpu[0].qregs[1] = [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F];
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAAAAAAAAAAAAAA, 0xAAAAAAAAAAAAAAAA];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xAF05AF05AF05AF05, 0]);
+        assert_eq!(o.halted(), None);
+        // V-BIF-LIVE: bif v3.16b, v5.16b, v7.16b (0x6EE71CA3) — the
+        // exact live-wall word from lane G smoke-2 (PC 0x7f9440bb3c,
+        // __dl___strchr_aarch64). Same inputs as V-BIF.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EE71CA3);
+        o.machine_mut().cpu[0].qregs[5] = [0xFF00FF00FF00FF00, 0xFF00FF00FF00FF00];
+        o.machine_mut().cpu[0].qregs[7] = [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F];
+        o.machine_mut().cpu[0].qregs[3] = [0xAAAAAAAAAAAAAAAA, 0xAAAAAAAAAAAAAAAA];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0xFA0AFA0AFA0AFA0A, 0xFA0AFA0AFA0AFA0A]);
+        assert_eq!(o.halted(), None);
+        // V-UADDW: uaddw v7.4s, v2.4s, v5.4h (0x2E651047). Lane 0 uses
+        // 0xFFFFFFF0 (wrapping: 0xFFFFFFF0 + 7 = 0xFFFFFFF7).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2E651047);
+        o.machine_mut().cpu[0].qregs[2] = [0x00000002FFFFFFF0, 0x0000000400000003];
+        o.machine_mut().cpu[0].qregs[5] = [0x000A000900080007, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[7], [0x0000000AFFFFFFF7, 0x0000000E0000000C]);
+        assert_eq!(o.halted(), None);
+        // V-UADDW2: uaddw2 v5.4s, v2.4s, v5.8h (0x6E651045). Narrow
+        // half is the HIGH 64 bits of Vm; Rd==Rm, read before write.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E651045);
+        o.machine_mut().cpu[0].qregs[2] = [0x00000002FFFFFFF0, 0x0000000400000003];
+        o.machine_mut().cpu[0].qregs[5] = [0, 0x000A000900080007];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0x0000000AFFFFFFF7, 0x0000000E0000000C]);
+        assert_eq!(o.halted(), None);
+        // V-UADDLP: uaddlp v2.8h, v2.16b (0x6E202842): pairwise sums.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E202842);
+        o.machine_mut().cpu[0].qregs[2] = [0x0807060504030201, 0x100F0E0D0C0B0A09];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x000F000B00070003, 0x001F001B00170013]);
+        assert_eq!(o.halted(), None);
+        // V-UADALP: uadalp v24.8h, v23.16b (0x6E206AF8): accumulate.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6E206AF8);
+        o.machine_mut().cpu[0].qregs[23] = [0x0807060504030201, 0x100F0E0D0C0B0A09];
+        o.machine_mut().cpu[0].qregs[24] = [0x0190012C00C80064, 0x032002BC025801F4];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[24], [0x019F013700CF0067, 0x033F02D7026F0207]);
+        assert_eq!(o.halted(), None);
+        // V-TBL: tbl v6.16b, {v4.16b}, v3.16b (0x4E030086). Index bytes
+        // 0,1,15 hit the table; 16..255 (except 2..5) give 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E030086);
+        o.machine_mut().cpu[0].qregs[4] = [0x0706050403020100, 0x0F0E0D0C0B0A0908];
+        o.machine_mut().cpu[0].qregs[3] = [0x2F201F11100F0100, 0x05040302FF403F30];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[6], [0x00000000000F0100, 0x0504030200000000]);
+        assert_eq!(o.halted(), None);
+        // V-UXTL-2D: uxtl v0.2d, v0.2s (0x2F20A400): low half widened.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2F20A400);
+        o.machine_mut().cpu[0].qregs[0] = [0x2222222211111111, 0x4444444433333333];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000000011111111, 0x0000000022222222]);
+        assert_eq!(o.halted(), None);
+        // V-UXTL2-2D: uxtl2 v22.2d, v20.4s (0x6F20A696): high half.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6F20A696);
+        o.machine_mut().cpu[0].qregs[20] = [0x2222222211111111, 0x4444444433333333];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[22], [0x0000000033333333, 0x0000000044444444]);
+        assert_eq!(o.halted(), None);
+        // V-INS: mov v2.d[1], x12 (0x4E181D82): lane 1 replaced.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E181D82);
+        o.machine_mut().cpu[0].regs[12] = 0x1122334455667788;
+        o.machine_mut().cpu[0].qregs[2] = [0xAAAAAAAAAAAAAAAA, 0xBBBBBBBBBBBBBBBB];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xAAAAAAAAAAAAAAAA, 0x1122334455667788]);
+        assert_eq!(o.halted(), None);
+        // V-DUP: dup v0.2s, w8 (0x0E040D00): the §24 gap (Q=0 only;
+        // Q=1 stays with the §24 arm in lib.rs).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0E040D00);
+        o.machine_mut().cpu[0].regs[8] = 0xDEADBEEF;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xDEADBEEFDEADBEEF, 0]);
+        assert_eq!(o.halted(), None);
+        // V-ADDP: addp d0, v0.2d (0x5EF1B800): 3 + 5.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5EF1B800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000000000003, 0x0000000000000005];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000000000000008, 0]);
+        assert_eq!(o.halted(), None);
+        // V-UCVTF-D: ucvtf d0, d0 (0x7E61D800): 7 -> 7.0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7E61D800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000000000007, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x401C000000000000, 0]);
+        assert_eq!(o.halted(), None);
+        // V-UCVTF-S: ucvtf s1, s1 (0x7E21D821): 5 -> 5.0f.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7E21D821);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000000000000005, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x40A00000, 0]);
+        assert_eq!(o.halted(), None);
+        // V-LD1R: ld1r {v3.4s}, [x9], #4 (0x4DDFC923): replicate.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4DDFC923);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[3],
+            [0xDEADBEEFDEADBEEF, 0xDEADBEEFDEADBEEF]
+        );
+        assert_eq!(o.machine().cpu[0].regs[9], dst + 4);
+        assert_eq!(o.halted(), None);
+        // V-LD1S: ld1 {v0.s}[0], [x9] (0x0D408120): lane 0 replaced,
+        // lane 1 preserved, upper half zeroed (Q=0).
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0D408120);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].qregs[0] = [0xBBBBBBBBAAAAAAAA, 0];
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&0x11223344u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xBBBBBBBB11223344, 0]);
+        assert_eq!(o.machine().cpu[0].regs[9], dst);
+        assert_eq!(o.halted(), None);
+        // V-LD2: ld2 {v0.8b-v1.8b}, [x14], #16 (0x0CDF81C0): interleave.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0CDF81C0);
+        o.machine_mut().cpu[0].regs[14] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            let bytes: [u8; 16] = [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            ];
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&bytes);
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0E0C0A0806040200, 0]);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0F0D0B0907050301, 0]);
+        assert_eq!(o.machine().cpu[0].regs[14], dst + 16);
+        assert_eq!(o.halted(), None);
+        // V-ST2: st2 {v1.8b-v2.8b}, [x13], #16 (0x0C9F81A1): deinterleave.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0C9F81A1);
+        o.machine_mut().cpu[0].regs[13] = dst;
+        o.machine_mut().cpu[0].qregs[1] = [0x0807060504030201, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x100F0E0D0C0B0A09, 0];
+        t781b_step(&mut o);
+        {
+            let s = (dst - RAM_BASE) as usize;
+            assert_eq!(
+                &o.machine().ram[s..s + 16],
+                &[1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 8, 16]
+            );
+        }
+        assert_eq!(o.machine().cpu[0].regs[13], dst + 16);
+        assert_eq!(o.halted(), None);
+        // Negatives: each must halt (loud IllegalInstruction).
+        // USHL .1d (Q=0, size=3) is UNDEFINED: gas rejects the
+        // spelling and objdump prints `.inst ...; undefined`.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2EE24420);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        // TBX (opc5 bit 1) is not TBL.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E021020);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        // SCVTF (U=0 twin of UCVTF) is not in the manifest.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5E61D800);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        // ST1 single-lane (ST1R/ST1 not in the manifest).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0D000D20);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
 #[test]
     fn t781c_v15_scalar_fp_arithmetic() {
         // V15: scalar FP arithmetic (spec §7 vectors). NZCV is read
@@ -11128,10 +11445,11 @@ mod tests {
         );
         assert!(o.halted().is_some());
         // Gap ops (second pass, survey-driven) also halt today:
-        // TBL, LD1R, LD2 are not claimed as real arms. UMOV was
-        // removed from this list: build #2 implements it
-        // (as-verified: umov w0, v1.b[0] assembles to 0x0e013c20).
-        for word in [0x4E02_0020u32, 0x4D40_C803, 0x4C40_8000] {
+        // TBX, ST1R, LD3 are not claimed as real arms. (TBL, LD1R,
+        // LD2 were removed from this list: Build 3a implements them;
+        // UMOV was removed earlier: build #2 implements it
+        // (as-verified: umov w0, v1.b[0] assembles to 0x0e013c20).)
+        for word in [0x4E02_1020u32, 0x0D00_C020, 0x4C40_4000] {
             let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
             let outcome = o.step_vcpu();
             assert!(
