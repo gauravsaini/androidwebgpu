@@ -10926,6 +10926,94 @@ mod tests {
         assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
     }
 
+    #[test]
+    fn t782_step1c_b2c_ushl() {
+        // V-USHL-1: ushl v7.2s, v7.2s, v26.2s (live wall word 0x2eba44e7).
+        // Shifts +4 / -4: 0x11<<4=0x110, 0x80000010>>4=0x08000001.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba44e7);
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFFC_00000004, 0];
+        o.machine_mut().cpu[0].qregs[7] = [0x80000010_00000011, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[7], [0x08000001_00000110, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-2: ushl v6.2s, v6.2s, v26.2s. Shifts 0 / 0: unchanged.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba44c6);
+        o.machine_mut().cpu[0].qregs[26] = [0x00000000_00000000, 0];
+        o.machine_mut().cpu[0].qregs[6] = [0x12345678_DEADBEEF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[6], [0x12345678_DEADBEEF, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-3: ushl v5.2s, v5.2s, v26.2s. Shifts +32 / -32 (== esize): 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba44a5);
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFE0_00000020, 0];
+        o.machine_mut().cpu[0].qregs[5] = [0xFFFFFFFF_FFFFFFFF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-4: ushl v23.2s, v23.2s, v26.2s. Shifts +33 / -33 (> esize): 0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba46f7);
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFDF_00000021, 0];
+        o.machine_mut().cpu[0].qregs[23] = [0x80000000_00000001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[23], [0, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-5: ushl v4.2s, v4.2s, v26.2s. Shifts +31 / -31:
+        // 1<<31=0x80000000, 0x80000001>>31=1.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba4484);
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFE1_0000001F, 0];
+        o.machine_mut().cpu[0].qregs[4] = [0x80000001_00000001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[4], [0x00000001_80000000, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-6: ushl v3.2s, v3.2s, v26.2s. Shifts +8 / -8:
+        // 0x00FF00FF<<8=0xFF00FF00, 0xFF00FF00>>8=0x00FF00FF.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba4463);
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFF8_00000008, 0];
+        o.machine_mut().cpu[0].qregs[3] = [0xFF00FF00_00FF00FF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x00FF00FF_FF00FF00, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-7: ushl v2.2s, v2.2s, v26.2s. Shifts +1 / +7:
+        // 0x40000000<<1=0x80000000, 2<<7=0x100.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba4442);
+        o.machine_mut().cpu[0].qregs[26] = [0x00000007_00000001, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x00000002_40000000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x00000100_80000000, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USHL-8: ushl v27.2s, v27.2s, v26.2s. Shifts -1 / +2:
+        // 3>>1=1, 0xFFFFFFF0<<2=0xFFFFFFC0.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2eba477b);
+        o.machine_mut().cpu[0].qregs[26] = [0x00000002_FFFFFFFF, 0];
+        o.machine_mut().cpu[0].qregs[27] = [0xFFFFFFF0_00000003, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[27], [0xFFFFFFC0_00000001, 0]);
+        assert_eq!(o.halted(), None);
+        // Negative: SSHL (U=0 twin, 0x0eba44e7) must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0eba44e7);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        // V-SHIFT64-1: USRA shift-64 (Build 2c fix, oracle #42 §5).
+        // usra v1.2d, v0.2d, #64 (0x6f401401): Vn>>64 must be 0, so Vd
+        // is unchanged: lane1 0x0000000000000001, NOT the buggy
+        // 0x8000000000000001 (u64>>64 masks to >>0 in release mode).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f401401);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000000000000000, 0x8000000000000000];
+        o.machine_mut().cpu[0].qregs[1] = [0xFFFFFFFFFFFFFFFF, 0x0000000000000001];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0xFFFFFFFFFFFFFFFF, 0x0000000000000001]);
+        assert_eq!(o.halted(), None);
+        // V-SHIFT64-2: USHR shift-64 (Build 2c fix, oracle #42 §5).
+        // ushr v1.2d, v0.2d, #64 (0x6f400401): Vn lanes
+        // [0x8000000000000000, 0xFFFFFFFFFFFFFFFF] (oracle probe inputs,
+        // reconstructed from the buggy pass-through output) must give
+        // [0, 0].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f400401);
+        o.machine_mut().cpu[0].qregs[0] = [0x8000000000000000, 0xFFFFFFFFFFFFFFFF];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0, 0]);
+        assert_eq!(o.halted(), None);
+    }
+
 #[test]
     fn t781c_v15_scalar_fp_arithmetic() {
         // V15: scalar FP arithmetic (spec §7 vectors). NZCV is read

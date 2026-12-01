@@ -1079,6 +1079,67 @@ impl Orchestrator {
             self.advance_pc(pc);
             return Some(Ok(()));
         }
+
+        // USHL (T782 Step 1c build #2c): U=1, bit21=1, opc5=0x08,
+        // bit10=1. Unsigned shift-left by register: per lane, the
+        // signed shift count comes from the Vm lane; a non-negative
+        // count shifts left, a negative count shifts right (logical),
+        // and a magnitude >= esize yields zero. General over esize
+        // like ADD; Q selects 64/128-bit datasize. SSHL (U=0) stays
+        // unclaimed. Guard mask (word & 0xBF20FC00) == 0x2E204400
+        // (collision-checked: all 8 tail words MATCH, the SSHL twin
+        // 0x0eba44e7 excluded). Live wall: 0x2eba44e7 (ushl v7.2s,
+        // v7.2s, v26.2s) at 0x401150 in the sha256_file hex-encode
+        // tail (5B slim boot, build #2b runner).
+        if u == 1 && b21 == 1 && opc5 == 0x08 && b10 == 1 {
+            let esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                3 => 64,
+                _ => return None,
+            };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let bv = lane(b, esz, i);
+                // Signed shift count from the full Vm lane.
+                let shift: i64 = match esz {
+                    8 => (bv as u8 as i8) as i64,
+                    16 => (bv as u16 as i16) as i64,
+                    32 => (bv as u32 as i32) as i64,
+                    _ => bv as i64,
+                };
+                let out: u64 = if shift >= 0 {
+                    let m = shift as u64;
+                    if m >= esz as u64 {
+                        0
+                    } else {
+                        (av << (m as u32)) & lmask
+                    }
+                } else {
+                    let m = shift.unsigned_abs();
+                    if m >= esz as u64 {
+                        0
+                    } else {
+                        av >> (m as u32)
+                    }
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // REV32: U=1, bit21=1, opc5=0x01, bit10=0, Rm==0. Reverses the
         // order of the elements within each 32-bit word: size 0 swaps
         // the 4 bytes, size 1 swaps the 2 halfwords, size 2 is the
@@ -1660,7 +1721,8 @@ impl Orchestrator {
             let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
             let mut res: u128 = 0;
             for i in 0..nlanes {
-                let shifted = lane(src, esz, i) >> shift;
+                // Shift-64 guard (Build 2c, oracle #42 §5): u64 >> 64 masks to >> 0 in release mode, so shift == esize must yield 0.
+                let shifted = if shift == esz { 0 } else { lane(src, esz, i) >> shift };
                 let out = lane(dst, esz, i).wrapping_add(shifted) & lmask;
                 res = set_lane(res, esz, i, out);
             }
@@ -1743,7 +1805,8 @@ impl Orchestrator {
                 } else if is_sli {
                     ((v << shift) & lmask) | (lane(dst, esz, i) & ((1u64 << shift) - 1))
                 } else {
-                    v >> shift
+                    // Shift-64 guard (Build 2c, oracle #42 §5): see USRA arm above.
+                    if shift == esz { 0 } else { v >> shift }
                 };
                 res = set_lane(res, esz, i, out);
             }
