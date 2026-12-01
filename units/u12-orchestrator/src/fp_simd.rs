@@ -1584,7 +1584,7 @@ impl Orchestrator {
     }
 
     // ------------------------------------------------------------------
-    // AdvSIMD shift by immediate (§6): SHL, USHR, SHRN/SHRN2.
+    // AdvSIMD shift by immediate (§6): SHL, USHR, SHRN/SHRN2, USRA.
     // esize from immh's highest set bit (1->8, 2-3->16, 4-7->32, 8-15->64).
     // ------------------------------------------------------------------
     fn fp_shift_imm(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
@@ -1636,6 +1636,39 @@ impl Orchestrator {
                 res = set_lane(res, dst_esz, i, v);
             }
             self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // USRA (T782 Step 1c build #2b): U=1, opc5=0x02, b10==1.
+        // Unsigned shift-right-and-accumulate: Vd = Vd + (Vn >> shift)
+        // per lane, wrapping add, no flags; shift = 2*esize - imm (same
+        // imm decode as USHR). SRSRA (U=0) stays unclaimed. Live wall:
+        // 0x2f2d1683 (usra v3.2s, v20.2s, #19) at 0x400dbc in glibc
+        // sha256_block (build #2 boot 15:44). The 4 audit words are all
+        // .2s (immh 5/5/5/7, shifts 19/17/18/7); the arm is general over
+        // esize like USHR.
+        if u == 1 && opc5 == 0x02 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let shifted = lane(src, esz, i) >> shift;
+                let out = lane(dst, esz, i).wrapping_add(shifted) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
             self.advance_pc(pc);
             return Some(Ok(()));
         }

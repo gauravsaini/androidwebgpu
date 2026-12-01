@@ -10891,6 +10891,41 @@ mod tests {
         assert_eq!(o.machine().cpu[0].qregs[17], [0xDC9C_6424_DC9C_6424, 0x7666_5646_3A2A_1A0A]);
     }
 
+    #[test]
+    fn t782_step1c_b2b_usra() {
+        // V-USRA-1: usra v3.2s, v20.2s, #19 (live wall word 0x2f2d1683).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f2d1683);
+        o.machine_mut().cpu[0].qregs[20] = [0x0000_1000_8000_0000, 0xDEAD_BEEF_CAFE_BABE];
+        o.machine_mut().cpu[0].qregs[3] = [0x0000_0002_0000_0001, 0xDEAD_BEEF_CAFE_BABE];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x0000_0002_0000_1001, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USRA-2: usra v2.2s, v20.2s, #17.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f2f1682);
+        o.machine_mut().cpu[0].qregs[20] = [0xFFFF_0000_0002_0000, 0xDEAD_BEEF_CAFE_BABE];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0003_0000_0005, 0xDEAD_BEEF_CAFE_BABE];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x0000_8002_0000_0006, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USRA-3: usra v25.2s, v0.2s, #18 (wrapping accumulate).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f2e1419);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0004_0004_0000, 0xDEAD_BEEF_CAFE_BABE];
+        o.machine_mut().cpu[0].qregs[25] = [0x0000_0001_FFFF_FFFF, 0xDEAD_BEEF_CAFE_BABE];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[25], [0x0000_0001_0000_0000, 0]);
+        assert_eq!(o.halted(), None);
+        // V-USRA-4: usra v1.2s, v0.2s, #7.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f391401);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0100_0000_0080, 0xDEAD_BEEF_CAFE_BABE];
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0020_0000_0010, 0xDEAD_BEEF_CAFE_BABE];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x0000_0022_0000_0011, 0]);
+        assert_eq!(o.halted(), None);
+        // Negative: SRSRA (U=0 twin, 0x0f2d1683) must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f2d1683);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
 #[test]
     fn t781c_v15_scalar_fp_arithmetic() {
         // V15: scalar FP arithmetic (spec §7 vectors). NZCV is read
