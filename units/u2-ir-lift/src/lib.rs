@@ -93,6 +93,10 @@ const R_ADC_CARRY: &str =
     "DataProc: ADC/SBC/ADCS/SBCS need NZCV carry flag, not expressible in IrOp";
 const R_CSEL_COND: &str =
     "DataProc: CSEL/CSINC/CSINV/CSNEG need NZCV condition, not expressible in IrOp";
+const R_MRS_NZCV: &str =
+    "System: MRS NZCV reads the live PSTATE flags, not expressible in IrOp";
+const R_MSR_NZCV: &str =
+    "System: MSR NZCV writes the live PSTATE flags, not expressible in IrOp";
 const R_LS_UNSUPPORTED: &str = "LoadStore: unsupported encoding";
 const R_LS_SUBWORD: &str = "LoadStore: sub-word access width is not expressible in IrOp";
 const R_BR_UNSUPPORTED: &str = "Branch: only B/BL/RET/CBZ/CBNZ are lifted";
@@ -532,8 +536,13 @@ fn lift_system(word: u32) -> Vec<IrOp> {
                         // The earlier L1Ip=0b11 value made the guest's first
                         // post-reset state diverge after MRS X3, CTR_EL0.
                         (3, 3, 0, 0, 1) => 0x8444_8004,
-                        // NZCV: stays in GB-2 live pstate flag path
-                        (3, 3, 4, 2, 0) => 0,
+                        // NZCV (T782 Build 12, expert #59): returning 0
+                        // here silently corrupted carry save/restore in
+                        // bn_mul_comba8. The flags live in PSTATE, not a
+                        // stored register, so the lifter traps honestly;
+                        // the u12 fast path (arm 21c) executes it from
+                        // live pstate.
+                        (3, 3, 4, 2, 0) => return trap(R_MRS_NZCV),
                         // ID_AA64PFR0_EL1: EL0/EL1 AArch64 supported; AdvSIMD=0xF (Not Implemented, Track T607)
                         (3, 0, 0, 4, 0) => 0x00f0_0011,
                         // ID_AA64PFR1_EL1 (2026-10-02): minimal Cortex-A53 =
@@ -908,8 +917,13 @@ fn lift_system(word: u32) -> Vec<IrOp> {
             _ => {
                 return {
                     match (op0, op1, crn, crm, op2) {
-                        // NZCV: GB-2 live flag path (flags, not a stored register)
-                        (3, 3, 4, 2, 0) => vec![],
+                        // NZCV (T782 Build 12, expert #59): the old
+                        // no-op dropped the flags write and corrupted
+                        // carry save/restore in bn_mul_comba8. The flags
+                        // live in PSTATE, not a stored register, so the
+                        // lifter traps honestly; the u12 fast path
+                        // (arm 21c) executes it from live pstate.
+                        (3, 3, 4, 2, 0) => return trap(R_MSR_NZCV),
                         // SPSel: accepted no-op (GB-3). DAIFSet/DAIFClr are real
                         // read-modify-write ops now (GB-11); see the arms above.
                         (0, 0, 4, 1, 5) => vec![],
@@ -4394,10 +4408,15 @@ mod tests {
                 reg: SysReg::SpEl0
             }]
         );
-        // NZCV -> 0 (stays in GB-2 live pstate flag path)
+        // NZCV (T782 Build 12, expert #59): honest trap -- the flags
+        // live in PSTATE, not a stored register; returning 0 corrupted
+        // carry save/restore in bn_mul_comba8. The u12 fast path
+        // executes it.
         assert_eq!(
             lift(&insn(0x4000, 0xD53B_4200, InsnKind::System)),
-            vec![IrOp::Mov { dst: 0, imm: 0 }]
+            vec![IrOp::Trap {
+                reason: R_MRS_NZCV
+            }]
         );
         // TPIDR_EL1 -> persistent (GB-sysreg2)
         assert_eq!(
@@ -4566,14 +4585,23 @@ mod tests {
                 "msr {op0} {op1} {crn} {crm} {op2}"
             );
         }
-        // Carve-outs keep GB-3 behavior: NZCV/MSR no-op, ID constants
-        // still Mov. (DAIFSet/DAIFClr graduated to real RMW ops in GB-11.)
+        // Carve-outs (T782 Build 12, expert #59): NZCV now traps honestly
+        // in both directions -- the GB-3 no-op / Mov-0 carve-out corrupted
+        // carry save/restore in bn_mul_comba8. ID constants still Mov.
+        // (DAIFSet/DAIFClr graduated to real RMW ops in GB-11.)
         let w = sys_word(3, 3, 4, 2, 0, 5, false);
-        assert_eq!(lift(&insn(0x4000, w, InsnKind::System)), vec![]);
+        assert_eq!(
+            lift(&insn(0x4000, w, InsnKind::System)),
+            vec![IrOp::Trap {
+                reason: R_MSR_NZCV
+            }]
+        );
         let w = sys_word(3, 3, 4, 2, 0, 0, true);
         assert_eq!(
             lift(&insn(0x4000, w, InsnKind::System)),
-            vec![IrOp::Mov { dst: 0, imm: 0 }]
+            vec![IrOp::Trap {
+                reason: R_MRS_NZCV
+            }]
         );
         let w = sys_word(3, 0, 0, 4, 0, 2, true);
         assert_eq!(
@@ -4992,8 +5020,15 @@ mod tests {
                 reg: SysReg::Daif
             }]
         );
-        // MSR NZCV, X0 -> still accepted no-op (GB-2 live flag path)
-        assert_eq!(lift(&insn(0x4000, 0xD51B_4200, InsnKind::System)), vec![]);
+        // MSR NZCV, X0 (T782 Build 12, expert #59): honest trap --
+        // the old no-op dropped the flags write and corrupted carry
+        // save/restore in bn_mul_comba8. The u12 fast path executes it.
+        assert_eq!(
+            lift(&insn(0x4000, 0xD51B_4200, InsnKind::System)),
+            vec![IrOp::Trap {
+                reason: R_MSR_NZCV
+            }]
+        );
         // MSR TPIDR_EL1, X0 -> persistent store (GB-sysreg2)
         assert_eq!(
             lift(&insn(0x4000, 0xD518_D080, InsnKind::System)),

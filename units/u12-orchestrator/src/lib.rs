@@ -5175,6 +5175,39 @@ fn t768_classify(word: u32) -> usize {
             return Some(Ok(()));
         }
 
+        // 21c. T782 Build 12: MRS/MSR NZCV fast path (expert #59 root
+        // cause). MRS Xt, NZCV (0xD53B_4200) silently returned 0 and MSR
+        // NZCV, Xt (0xD51B_4200) was a silent no-op in u2-ir-lift, which
+        // corrupted carry save/restore in bn_mul_comba8 and failed
+        // BoringSSL's RSA CRT fault-check. NZCV is bits [31:28] of
+        // PSTATE (FLAGS_NZCV_MASK); RES0 bits [63:32] and [27:0] are
+        // ignored on write and read as 0. Rt==31: MRS discards (XZR),
+        // MSR writes 0. Claimed here, BEFORE arm 22, whose guard also
+        // matches these words and would return None to the WASM path.
+        if (word & 0xFFFF_FFE0) == 0xD53B_4200 {
+            // MRS Xt, NZCV.
+            let rt = (word & 0x1F) as usize;
+            if rt != 31 {
+                self.machine.cpu[0].regs[rt] =
+                    self.machine.cpu[0].pstate & FLAGS_NZCV_MASK;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFFFF_FFE0) == 0xD51B_4200 {
+            // MSR NZCV, Xt.
+            let rt = (word & 0x1F) as usize;
+            let val = if rt == 31 {
+                0
+            } else {
+                self.machine.cpu[0].regs[rt]
+            };
+            self.machine.cpu[0].pstate = (self.machine.cpu[0].pstate & !FLAGS_NZCV_MASK)
+                | (val & FLAGS_NZCV_MASK);
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
         // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
         // The valley's five system words split 3 MRS / 2 MSR (bit21 is
         // the direction: 1 = MRS read, 0 = MSR write). MRS: TPIDR_EL0 /
@@ -9247,6 +9280,137 @@ mod tests {
         assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
         assert_eq!(o.machine().cpu[0].regs[5], 0x1234_5678_9ABC_DEF0);
         assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    // ---- T782 Build 12: MRS/MSR NZCV fast path (expert #59) ----
+    //
+    // MRS Xt, NZCV (0xD53B_4200) silently returned 0 and MSR NZCV, Xt
+    // (0xD51B_4200) was a silent no-op in u2-ir-lift, corrupting carry
+    // save/restore in bn_mul_comba8 (libcrypto.so +0xfbf58) and failing
+    // BoringSSL's RSA CRT fault-check. The fast path (arm 21c) reads /
+    // writes the live PSTATE flags instead.
+
+    #[test]
+    fn t782b12_mrs_nzcv_reads_live_flags() {
+        // N=1, Z=0, C=1, V=0 -> 0xA000_0000. Low pstate bits (mode/DAIF)
+        // must not leak into the read: only FLAGS_NZCV_MASK survives.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD53B_420A); // MRS x10, NZCV
+        o.machine_mut().cpu[0].pstate = FLAG_N | FLAG_C | 0x0FFF_FFFF;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[10], 0xA000_0000);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // Z-only: 0x4000_0000.
+        let mut o = sp_test_orchestrator(pc, sp, 0xD53B_420A);
+        o.machine_mut().cpu[0].pstate = FLAG_Z;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[10], 0x4000_0000);
+    }
+
+    #[test]
+    fn t782b12_mrs_nzcv_xzr_discards() {
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD53B_421F); // MRS XZR, NZCV
+        o.machine_mut().cpu[0].pstate = FLAGS_NZCV_MASK;
+        o.machine_mut().cpu[0].regs[10] = 0xDEAD_BEEF_DEAD_BEEF;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[10], 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b12_msr_nzcv_writes_masked_flags() {
+        // RES0 bits [63:32] and [27:0] in the source register are
+        // ignored: only N/Z/C/V land in pstate.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD51B_420A); // MSR NZCV, x10
+        o.machine_mut().cpu[0].regs[10] = 0xFFFF_FFFF_FFFF_FFFF;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pstate & FLAGS_NZCV_MASK, 0xF000_0000);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // Partial flags overwrite the old value: N=0, Z=1, C=0, V=1.
+        let mut o = sp_test_orchestrator(pc, sp, 0xD51B_420A);
+        o.machine_mut().cpu[0].pstate = FLAGS_NZCV_MASK;
+        o.machine_mut().cpu[0].regs[10] = 0x5000_0000;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pstate & FLAGS_NZCV_MASK, 0x5000_0000);
+    }
+
+    #[test]
+    fn t782b12_msr_nzcv_xzr_discards() {
+        // MSR NZCV, XZR writes 0: all flags clear.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD51B_421F); // MSR NZCV, XZR
+        o.machine_mut().cpu[0].pstate = FLAGS_NZCV_MASK;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].pstate & FLAGS_NZCV_MASK, 0);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
+        // The bn_mul_comba8 pattern (libcrypto.so +0xfbf58, offsets
+        // 0xfc08c..0xfc0ac): MRS saves the flags, an ADDS clobbers
+        // them, MSR restores them, and the restored carry feeds CINC /
+        // ADCS. Without the restore, CINC takes Xn (0x10) and ADCS adds
+        // carry 0; with it, CINC takes Xn+1 (0x11) and ADCS adds carry 1.
+        // 0x4000_0000: MRS x10, NZCV        (0xD53B_420A)
+        // 0x4000_0004: ADDS x11, x1, x2    (0xAB02_002B) -> 0+0: Z=1, C=0
+        // 0x4000_0008: MSR NZCV, x10        (0xD51B_420A) -> restores C=1
+        // 0x4000_000C: CINC x5, x6, HS      (0x9A86_34C5) -> C=1: x5 = x6+1
+        //   (CINC Xd, Xn, cond is CSINC Xd, Xn, Xn, ~cond: Rm = Rn = x6,
+        //   cond CC; the Rm=XZR form yields 1, not Xn+1.)
+        // 0x4000_0010: ADCS x7, x8, x9      (0xBA09_0107) -> x7 = 5+7+1
+        // 0x4000_0014: WFI
+        let words = [
+            0xD53B_420A,
+            0xAB02_002B,
+            0xD51B_420A,
+            0x9A86_34C5,
+            0xBA09_0107,
+            0xD503_207F,
+        ];
+        let mut o = Orchestrator::new();
+        o.load_image(&minimal_image(0x4000_0000, &words)).unwrap();
+        o.machine_mut().cpu[0].pstate = FLAG_C; // saved flags: C=1 only
+        o.machine_mut().cpu[0].regs[1] = 0;
+        o.machine_mut().cpu[0].regs[2] = 0;
+        o.machine_mut().cpu[0].regs[6] = 0x10;
+        o.machine_mut().cpu[0].regs[8] = 5;
+        o.machine_mut().cpu[0].regs[9] = 7;
+        let halt = o.run_until_halt(100);
+        assert_eq!(halt, HaltReason::Wfi { addr: 0x4000_0014 });
+        assert_eq!(o.machine().cpu[0].regs[10], FLAG_C); // saved value
+        assert_eq!(o.machine().cpu[0].regs[11], 0); // ADDS result
+        assert_eq!(o.machine().cpu[0].regs[5], 0x11); // CINC: restored C=1
+        assert_eq!(o.machine().cpu[0].regs[7], 13); // ADCS: 5 + 7 + carry 1
+    }
+
+    #[test]
+    fn t782b12_nzcv_round_trip_at_el0() {
+        // The boringssl self-test runs at EL0: MRS/MSR NZCV are
+        // unprivileged, so the fast path must execute them with the
+        // mode bits at EL0t (0x0), not only at EL1h.
+        // 0x4000_0000: MSR NZCV, x10 (0xD51B_420A)
+        // 0x4000_0004: MRS x11, NZCV (0xD53B_420B)
+        // 0x4000_0008: WFI
+        let words = [0xD51B_420A, 0xD53B_420B, 0xD503_207F];
+        let mut o = Orchestrator::new();
+        o.load_image(&minimal_image(0x4000_0000, &words)).unwrap();
+        o.machine_mut().cpu[0].pstate = 0; // EL0t, flags clear
+        o.machine_mut().cpu[0].regs[10] = FLAG_N | FLAG_C;
+        let halt = o.run_until_halt(100);
+        assert_eq!(halt, HaltReason::Wfi { addr: 0x4000_0008 });
+        assert_eq!(o.machine().cpu[0].regs[11], FLAG_N | FLAG_C);
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            FLAG_N | FLAG_C
+        );
+        assert_eq!(o.machine().cpu[0].pstate & 0x1F, 0); // still EL0t
     }
 
     // ---- GB-20: MMU data-access translation in WasmHost ----
