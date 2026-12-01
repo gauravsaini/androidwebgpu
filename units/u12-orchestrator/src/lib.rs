@@ -6377,12 +6377,14 @@ fn t768_classify(word: u32) -> usize {
         // Trap check BEFORE compiling: U2's trap strings are the exact,
         // honest reason. Compiling a trap would only produce `unreachable`.
         if let Some(reason) = first_trap_reason(&ops) {
-            if self.survey_mode {
-                return self.survey_skip_instruction(pc, word, Some(kind));
-            }
             // T632b: SVC is delivered to the guest sync handler
             // (VBAR+0x400 from EL0), not halted: /init prints the
             // marker with write() syscalls.
+            // T782 Step 1: the SVC branch runs BEFORE the survey-mode
+            // skip — /init's first syscalls are SVC #0, and skipping
+            // them in survey mode halted boot on a false ENGINE-SVC
+            // wall (T781c findings 591f871c; expert #36). All other
+            // trap reasons are still skipped in survey mode below.
             if reason == u2_ir_lift::R_SVC_UNIMPL {
                 let imm = ((word >> 5) & 0xFFFF) as u16;
                 if let Err(err) = self.take_svc_exception(pc, imm) {
@@ -6392,6 +6394,9 @@ fn t768_classify(word: u32) -> usize {
                 self.steps += 1;
                 self.tick_clock(TIMER_CYCLES_PER_STEP);
                 return StepOutcome::Continue;
+            }
+            if self.survey_mode {
+                return self.survey_skip_instruction(pc, word, Some(kind));
             }
             let halt = HaltReason::Unsupported { addr: pc, reason };
             self.halted = Some(halt.clone());
@@ -11474,6 +11479,62 @@ mod tests {
         assert_eq!(outcome2, StepOutcome::Continue);
         assert_eq!(o_survey.steps(), 2);
         assert_eq!(o_survey.machine().cpu[0].pc, pc + 8);
+    }
+
+    #[test]
+    fn t782_survey_mode_delivers_svc_but_still_skips_other_traps() {
+        // T782 Step 1: the SVC branch sits ABOVE the survey-mode skip,
+        // so SVC #0 is delivered to the guest sync handler even in
+        // survey mode (T781c's ENGINE-SVC wall was a false positive:
+        // survey mode NOP'd /init's first syscalls). Other trap
+        // reasons (SMC here) are still skipped in survey mode.
+        let start = RAM_BASE + 0x2000;
+
+        // --- SVC #0 in survey mode: delivered, not skipped. ---
+        let mut o = t781b_eret_setup(start, 0x3C0);
+        o.set_survey_mode(true);
+        t781b_write_words(&mut o, start, &[0xD400_0001]); // svc #0
+        t781b_step(&mut o); // ERET to EL0
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Continue),
+            "SVC in survey mode must Continue, got: {outcome:?}"
+        );
+        // Delivered: PC is at the sync vector, not start + 4.
+        // NOTE: the MMU-off identity rig trips the SVC entry heuristic
+        // (MMU-off + RAM-range PC reads as EL1h), so the vector is the
+        // EL1h sync offset 0x200, not the EL0 offset 0x400. The live
+        // boot (MMU on) takes 0x400; the delivered-vs-skipped
+        // distinction is what this test pins.
+        assert_eq!(o.machine().cpu[0].pc, T781B_VEC + 0x200);
+        assert_eq!(o.machine().cpu[0].pstate & 0x1F, 0x05);
+        assert_eq!(o.machine().cpu[0].sysregs.elr_el1, start + 4);
+        assert_eq!(o.machine().cpu[0].sysregs.esr_el1 >> 26, 0x15); // EC SVC
+        assert_eq!(o.svc_count(), 1);
+        assert_eq!(o.steps(), 2);
+        assert!(
+            o.survey_summary().is_empty(),
+            "SVC must not be recorded as a survey miss"
+        );
+        assert_eq!(o.halted(), None);
+
+        // --- SMC #0 in survey mode: still skipped, not delivered. ---
+        let mut o2 = t781b_eret_setup(start, 0x3C0);
+        o2.set_survey_mode(true);
+        t781b_write_words(&mut o2, start, &[0xD400_0003]); // smc #0
+        t781b_step(&mut o2); // ERET to EL0
+        let outcome2 = o2.step_vcpu();
+        assert!(
+            matches!(outcome2, StepOutcome::Continue),
+            "SMC in survey mode must Continue (skip), got: {outcome2:?}"
+        );
+        assert_eq!(o2.machine().cpu[0].pc, start + 4);
+        assert_eq!(o2.machine().cpu[0].pstate & 0x1F, 0x00, "SMC must not change EL");
+        assert_eq!(o2.svc_count(), 0);
+        assert_eq!(o2.survey_summary().len(), 1);
+        assert_eq!(o2.survey_summary()[0].pc, start);
+        assert_eq!(o2.survey_summary()[0].word, 0xD400_0003);
+        assert_eq!(o2.halted(), None);
     }
 
     // =========================================================================
