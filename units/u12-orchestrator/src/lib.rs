@@ -3121,6 +3121,42 @@ fn t768_classify(word: u32) -> usize {
             }
         }
 
+        // 7c2. CRC32CX (ARM DDI 0487, Data-processing (2 source), FEAT_CRC32).
+        // 2026-12-01 (T782 Build 5): the fix-verification run halts on
+        // `crc32cx w9, w10, x28` (0x9ADC5D49) at step 229,764,285, EL0 PC
+        // 0x7fb5256e48, in scudo::Allocator::allocate (bionic libc.so).
+        // Encoding: sf 0 0 11010110 Rm opcode2 Rn Rd; opcode2
+        // (bits[15:10]) == 0b010111 selects CRC32C with sz=11 (64-bit
+        // data) when sf==1. sf==0 with this opcode is UNDEFINED (sz 11
+        // needs sf 1), so it falls through to IllegalInstruction.
+        // Semantics (ARM ARM Operation): acc = Wn; val = Xm; Castagnoli
+        // poly 0x1EDC6F41, bit-reflected (0x82F63B78), Xm bytes processed
+        // LSB-first, no pre/post inversion; Rd = Wd = new 32-bit CRC,
+        // zero-extended. Anchored on the published CRC-32C check value:
+        // ARM(0xFFFFFFFF, "123456789") == ~0xE3069283 == 0x1CF96D7C.
+        if (word >> 21) & 0x3FF == 0x0D6
+            && (word >> 10) & 0x3F == 0b010111
+            && (word >> 31) & 1 == 1
+        {
+            let rm = ((word >> 16) & 0x1F) as usize;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rd = (word & 0x1F) as usize;
+            let cpu = &mut self.machine.cpu[0];
+            let m_val = if rm == 31 { 0 } else { cpu.regs[rm] };
+            let n_val = if rn == 31 { 0 } else { cpu.regs[rn] };
+            let mut crc = n_val as u32;
+            for i in 0..8 {
+                crc ^= ((m_val >> (i * 8)) & 0xFF) as u32;
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ if (crc & 1) == 1 { 0x82F6_3B78 } else { 0 };
+                }
+            }
+            if rd != 31 {
+                cpu.regs[rd] = crc as u64;
+            }
+            cpu.pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
         // 6b. PRFM (immediate): prefetch-memory hint, architecturally NOP.        // GB-26: the kernel hits `prfm pstl1strm, [x0]` (0xF9800011) at
         // step 1250435. U1 has no PRFM kind, so it falls through to
         // IllegalInstruction. Prefetch is a pure hint with no
@@ -13506,6 +13542,66 @@ mod tests {
         o.machine_mut().cpu[0].regs[22] = (-4i32) as u32 as u64;
         assert_eq!(o.step_vcpu(), StepOutcome::Continue);
         assert_eq!(o.machine().cpu[0].regs[24], (-25i32) as u32 as u64);
+    }
+    #[test]
+    fn test_crc32cx() {
+        // T782 Build 5: `crc32cx w9, w10, x28` (0x9ADC5D49) halted the
+        // fix-verification run at step 229,764,285 (scudo allocate,
+        // bionic libc.so). ARM DDI 0487, Data-processing (2 source),
+        // FEAT_CRC32: Rd = CRC32C(Wn, Xm), Castagnoli poly 0x1EDC6F41
+        // (reflected 0x82F63B78), Xm bytes LSB-first, no inversion.
+        // Vectors from an independent Python reference, anchored on the
+        // published CRC-32C check value ("123456789" -> 0xE3069283):
+        // ARM(0xFFFFFFFF, "123456789") == 0x1CF96D7C.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        // The halt word itself: crc32cx w9, w10, x28.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0xFFFF_FFFF;
+        o.machine_mut().cpu[0].regs[28] = 0x3837_3635_3433_3231; // bytes '1'..'8'
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0x9F78_7F65);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // Zero accumulator, zero data -> 0.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0;
+        o.machine_mut().cpu[0].regs[28] = 0;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0);
+        // Zero accumulator over '1'..'8'.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0;
+        o.machine_mut().cpu[0].regs[28] = 0x3837_3635_3433_3231;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0xECAF_3210);
+        // All-ones data.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0;
+        o.machine_mut().cpu[0].regs[28] = 0xFFFF_FFFF_FFFF_FFFF;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0xC44F_F94D);
+        // Arbitrary accumulator + data.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0x1234_5678;
+        o.machine_mut().cpu[0].regs[28] = 0xDEAD_BEEF_CAFE_BABE;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0x7782_0B81);
+        // Chained (scudo shape): crc32cx w9, w10, x28 over bytes 01..08,
+        // then crc32cx w9, w9, x28 (0x9ADC5D29) over bytes 09..16.
+        // Final must equal the byte-wise CRC over bytes 01..16.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_5D49);
+        o.machine_mut().cpu[0].regs[10] = 0xFFFF_FFFF;
+        o.machine_mut().cpu[0].regs[28] = 0x0807_0605_0403_0201;
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].regs[9], 0xB976_E07E);
+        t781b_write_words(&mut o, pc + 4, &[0x9ADC_5D29]); // crc32cx w9, w9, x28
+        o.machine_mut().cpu[0].regs[28] = 0x100F_0E0D_0C0B_0A09;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[9], 0x5F21_98EB);
+        assert_eq!(o.halted(), None);
+        // sf==0 with opcode2 010111 is UNDEFINED: must still halt.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1ADC_5D49);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
     }
 
     #[test]
