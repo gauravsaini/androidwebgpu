@@ -227,8 +227,14 @@ impl Orchestrator {
     fn fp_mem_load(&mut self, va: u64, buf: &mut [u8]) -> Option<Result<(), HaltReason>> {
         let mut off = 0usize;
         while off < buf.len() {
-            let chunk = core::cmp::min(8, buf.len() - off);
             let cva = va.wrapping_add(off as u64);
+            // T782 Build 10: clamp the chunk to the 4K page remainder
+            // so a transfer straddling a page boundary translates each
+            // page separately; the old min(8, ...) chunk read the tail
+            // from the physical page after the first page instead of
+            // the mapped second page (expert #55).
+            let page_rem = 0x1000u64 - (cva & 0xFFF);
+            let chunk = core::cmp::min(8, buf.len() - off).min(page_rem as usize);
             let pa = match self.translate_data_orch(cva, Access::Read) {
                 Ok(p) => p,
                 Err(r) => return Some(Err(r)),
@@ -243,15 +249,43 @@ impl Orchestrator {
         Some(Ok(()))
     }
 
-    /// Chunked guest store. Same contract as `fp_mem_load`.
+    /// Chunked guest store. Same contract as `fp_mem_load`, plus
+    /// fault-order atomicity: every chunk is translated and
+    /// bounds-checked BEFORE any byte is written, so a fault on a later
+    /// page leaves no partial write behind.
     fn fp_mem_store(&mut self, va: u64, data: &[u8]) -> Option<Result<(), HaltReason>> {
-        if is_kernel_text_va(va) {
+        // T782 Build 10: chunk clamped to the 4K page remainder (see
+        // fp_mem_load); the old min(8, ...) chunk wrote a straddling
+        // tail onto the physical page after the first page instead of
+        // the mapped second page (property-area corruption, expert #55).
+        // Phase 1: translate + bounds-check ALL chunks.
+        let mut off = 0usize;
+        let mut any_kernel_text = is_kernel_text_va(va);
+        while off < data.len() {
+            let cva = va.wrapping_add(off as u64);
+            let page_rem = 0x1000u64 - (cva & 0xFFF);
+            let chunk = core::cmp::min(8, data.len() - off).min(page_rem as usize);
+            if !any_kernel_text && is_kernel_text_va(cva) {
+                any_kernel_text = true;
+            }
+            match self.translate_data_orch(cva, Access::Write) {
+                Ok(pa) => match self.ram_offset(pa, chunk as u64) {
+                    Ok(_) => {}
+                    Err(_) => return None,
+                },
+                Err(r) => return Some(Err(r)),
+            }
+            off += chunk;
+        }
+        if any_kernel_text {
             self.invalidate_code_cache();
         }
+        // Phase 2: all pages validated; re-translate (TLB-hot) and write.
         let mut off = 0usize;
         while off < data.len() {
-            let chunk = core::cmp::min(8, data.len() - off);
             let cva = va.wrapping_add(off as u64);
+            let page_rem = 0x1000u64 - (cva & 0xFFF);
+            let chunk = core::cmp::min(8, data.len() - off).min(page_rem as usize);
             let pa = match self.translate_data_orch(cva, Access::Write) {
                 Ok(p) => p,
                 Err(r) => return Some(Err(r)),
@@ -4144,30 +4178,19 @@ impl Orchestrator {
             let hi = self.machine.cpu[0].qregs[rt][1];
             let lo2 = self.machine.cpu[0].qregs[rt2][0];
             let hi2 = self.machine.cpu[0].qregs[rt2][1];
-            // Translate both halves before writing either (mirrors §24).
-            let pa1 = match self.translate_data_orch(addr, Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let pa2 = match self.translate_data_orch(addr.wrapping_add(16), Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let off1 = match self.ram_offset(pa1, 16) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            let off2 = match self.ram_offset(pa2, 16) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            if is_kernel_text_va(addr) {
-                self.invalidate_code_cache();
+            // T782 Build 10: one fault-atomic fp_mem_store for all 32
+            // bytes; the old flat two-half write spilled a straddling
+            // half onto the wrong physical page (expert #55).
+            let mut buf = [0u8; 32];
+            buf[0..8].copy_from_slice(&lo.to_le_bytes());
+            buf[8..16].copy_from_slice(&hi.to_le_bytes());
+            buf[16..24].copy_from_slice(&lo2.to_le_bytes());
+            buf[24..32].copy_from_slice(&hi2.to_le_bytes());
+            match self.fp_mem_store(addr, &buf) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
             }
-            self.machine.ram[off1..off1 + 8].copy_from_slice(&lo.to_le_bytes());
-            self.machine.ram[off1 + 8..off1 + 16].copy_from_slice(&hi.to_le_bytes());
-            self.machine.ram[off2..off2 + 8].copy_from_slice(&lo2.to_le_bytes());
-            self.machine.ram[off2 + 8..off2 + 16].copy_from_slice(&hi2.to_le_bytes());
         }
         if let Some(wbaddr) = wb {
             self.write_gp(rn, wbaddr, true);
@@ -4218,28 +4241,17 @@ impl Orchestrator {
         } else {
             let lo = self.machine.cpu[0].qregs[rt][0];
             let hi = self.machine.cpu[0].qregs[rt2][0];
-            // Translate both halves before writing either (mirrors §24).
-            let pa1 = match self.translate_data_orch(addr, Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let pa2 = match self.translate_data_orch(addr.wrapping_add(8), Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let off1 = match self.ram_offset(pa1, 8) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            let off2 = match self.ram_offset(pa2, 8) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            if is_kernel_text_va(addr) {
-                self.invalidate_code_cache();
+            // T782 Build 10: one fault-atomic fp_mem_store for both
+            // halves; the old flat writes spilled a straddling half
+            // onto the wrong physical page (expert #55).
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&lo.to_le_bytes());
+            buf[8..16].copy_from_slice(&hi.to_le_bytes());
+            match self.fp_mem_store(addr, &buf) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
             }
-            self.machine.ram[off1..off1 + 8].copy_from_slice(&lo.to_le_bytes());
-            self.machine.ram[off2..off2 + 8].copy_from_slice(&hi.to_le_bytes());
         }
         if let Some(wbaddr) = wb {
             self.write_gp(rn, wbaddr, true);
@@ -4299,27 +4311,17 @@ impl Orchestrator {
         } else {
             let lo = self.machine.cpu[0].qregs[rt][0] as u32;
             let hi = self.machine.cpu[0].qregs[rt2][0] as u32;
-            let pa1 = match self.translate_data_orch(addr, Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let pa2 = match self.translate_data_orch(addr.wrapping_add(4), Access::Write) {
-                Ok(p) => p,
-                Err(r) => return Some(Err(r)),
-            };
-            let off1 = match self.ram_offset(pa1, 4) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            let off2 = match self.ram_offset(pa2, 4) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
-            if is_kernel_text_va(addr) {
-                self.invalidate_code_cache();
+            // T782 Build 10: one fault-atomic fp_mem_store for both
+            // halves; the old flat writes spilled a straddling half
+            // onto the wrong physical page (expert #55).
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&lo.to_le_bytes());
+            buf[4..8].copy_from_slice(&hi.to_le_bytes());
+            match self.fp_mem_store(addr, &buf) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
             }
-            self.machine.ram[off1..off1 + 4].copy_from_slice(&lo.to_le_bytes());
-            self.machine.ram[off2..off2 + 4].copy_from_slice(&hi.to_le_bytes());
         }
         if let Some(wbaddr) = wb {
             self.write_gp(rn, wbaddr, true);

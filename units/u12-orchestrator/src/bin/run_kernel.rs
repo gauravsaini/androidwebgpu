@@ -547,11 +547,18 @@ fn main() {
     // (TRACE_EL0_SYSCALLS=1). Permanent flag. SVC entry is detected by
     // an svc_count() delta across one step_vcpu(); ERET return by an
     // EL1->EL0 mode transition across one step. Pending syscalls are
-    // keyed by TPIDR_EL0 (stable per thread) so a thread switch between
-    // SVC and ERET still attributes the return to the right call.
+    // keyed by (TPIDR_EL0, callsite): TPIDR alone is NOT enough, two
+    // threads can share one TPIDR (clone without CLONE_SETTLS) with
+    // overlapping in-flight syscalls, and one entry per TPIDR lets
+    // the later SVC overwrite the earlier one, so the earlier call's
+    // ERET is logged as the later call's return (cold boot: the read
+    // SVC at 330,336,033 was overwritten by the execve SVC at
+    // 330,414,758, and the read's 98-byte ERET at 331,833,779 was
+    // logged as the execve's return). The ERET's ELR-4 recovers the
+    // callsite, so the return lookup uses the same (TPIDR, callsite) key.
     let trace_syscalls: bool = env::var_os("TRACE_EL0_SYSCALLS").is_some();
-    let mut pending_svc: std::collections::HashMap<u64, (u64, u64, u64)> =
-        std::collections::HashMap::new(); // tpidr -> (x8, callsite_pc, svc_step)
+    let mut pending_svc: std::collections::HashMap<(u64, u64), (u64, u64)> =
+        std::collections::HashMap::new(); // (tpidr, callsite) -> (x8, svc_step)
     // Track last 10,000 PCs in a ring buffer for Cap Rule verification
     let mut last_10k_pcs = vec![0u64; 10_000];
     let mut last_10k_idx = 0;
@@ -729,7 +736,8 @@ fn main() {
             // v2: log EVERY SVC (execveat 281 was invisible to the v1 six-number filter).
             if orch.svc_count() > pre_svc && is_el0 {
                 let elr = orch.machine().cpu[0].sysregs.elr_el1;
-                pending_svc.insert(pre_tpidr, (pre_x8, elr.wrapping_sub(4), step));
+                let callsite = elr.wrapping_sub(4);
+                pending_svc.insert((pre_tpidr, callsite), (pre_x8, step));
                 let mut line = format!(
                     "[syscall] step={step} tpidr={pre_tpidr:#018x} elr={elr:#018x} callsite={:#018x} x8={pre_x8} x0={pre_x0:#018x} x1={pre_x1:#018x} x2={pre_x2:#018x} x3={pre_x3:#018x} lr={pre_lr:#018x}",
                     elr.wrapping_sub(4)
@@ -748,8 +756,9 @@ fn main() {
                 let cpu = &orch.machine().cpu[0];
                 let ret = cpu.regs[0] as i64;
                 let tpidr = cpu.sysregs.tpidr_el0;
-                match pending_svc.remove(&tpidr) {
-                    Some((x8, callsite, svc_step)) => {
+                let callsite = cpu.sysregs.elr_el1.wrapping_sub(4);
+                match pending_svc.remove(&(tpidr, callsite)) {
+                    Some((x8, svc_step)) => {
                         println!(
                             "[syscall-ret] step={} svc_step={svc_step} x8={x8} ret={ret} errno={} callsite={callsite:#018x} tpidr={tpidr:#018x} elr={:#018x}",
                             orch.steps(),
