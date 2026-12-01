@@ -1915,6 +1915,93 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Read `nbytes` (4 or 8) little-endian at guest VA `va`, splitting at
+    /// a 4K page boundary: each page is translated separately. A flat read
+    /// from a single translated PA is wrong when the access straddles a
+    /// page boundary and the two guest pages are not physically adjacent
+    /// (T782 Step 4: the linker's memcpy LDP at VA 0x557b466ffa read its
+    /// last 2 bytes from the physical page after page A instead of from
+    /// page B, corrupting "MetadataBuilder" to "MeeddataBuilder").
+    /// Returns None when the access touches RAM outside the mapped range
+    /// (MMIO: the caller falls through to the WASM path).
+    fn read_va_paged(
+        &mut self,
+        va: u64,
+        access: Access,
+        nbytes: u64,
+    ) -> Option<Result<u64, HaltReason>> {
+        let first = 0x1000u64 - (va & 0xFFF);
+        let take1 = first.min(nbytes);
+        let pa = match self.translate_data_orch(va, access) {
+            Ok(pa) => pa,
+            Err(e) => return Some(Err(e)),
+        };
+        let off = match self.ram_offset(pa, take1) {
+            Ok(off) => off,
+            Err(_) => return None,
+        };
+        let mut buf = [0u8; 8];
+        buf[..take1 as usize].copy_from_slice(&self.machine.ram[off..off + take1 as usize]);
+        if first < nbytes {
+            let rest = nbytes - first;
+            let va2 = va.wrapping_add(first);
+            let pa2 = match self.translate_data_orch(va2, access) {
+                Ok(pa) => pa,
+                Err(e) => return Some(Err(e)),
+            };
+            let off2 = match self.ram_offset(pa2, rest) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+            buf[take1 as usize..nbytes as usize]
+                .copy_from_slice(&self.machine.ram[off2..off2 + rest as usize]);
+        }
+        Some(Ok(u64::from_le_bytes(buf)))
+    }
+
+    /// Write `nbytes` (4 or 8) little-endian at guest VA `va`, splitting
+    /// at a 4K page boundary (see `read_va_paged`). Both pages are
+    /// translated and bounds-checked before any byte is written.
+    fn write_va_paged(
+        &mut self,
+        va: u64,
+        access: Access,
+        nbytes: u64,
+        val: u64,
+    ) -> Option<Result<(), HaltReason>> {
+        let first = 0x1000u64 - (va & 0xFFF);
+        let take1 = first.min(nbytes);
+        let pa = match self.translate_data_orch(va, access) {
+            Ok(pa) => pa,
+            Err(e) => return Some(Err(e)),
+        };
+        let off = match self.ram_offset(pa, take1) {
+            Ok(off) => off,
+            Err(_) => return None,
+        };
+        let mut off2 = 0usize;
+        let rest = if first < nbytes { nbytes - first } else { 0 };
+        if first < nbytes {
+            let va2 = va.wrapping_add(first);
+            let pa2 = match self.translate_data_orch(va2, access) {
+                Ok(pa) => pa,
+                Err(e) => return Some(Err(e)),
+            };
+            off2 = match self.ram_offset(pa2, rest) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+        }
+        let bytes = val.to_le_bytes();
+        self.machine.ram[off..off + take1 as usize]
+            .copy_from_slice(&bytes[..take1 as usize]);
+        if first < nbytes {
+            self.machine.ram[off2..off2 + rest as usize]
+                .copy_from_slice(&bytes[take1 as usize..nbytes as usize]);
+        }
+        Some(Ok(()))
+    }
+
     /// Direct vCPU execution for branches + flags (Track GB-2).
     ///
     /// Pure state transition on machine.cpu[0] and machine.ram.
@@ -4500,23 +4587,7 @@ fn t768_classify(word: u32) -> usize {
                     } else {
                         Access::Read
                     };
-                    let pa = match self.translate_data_orch(va, access) {
-                        Ok(pa) => pa,
-                        Err(reason) => return Some(Err(reason)),
-                    };
                     let va2 = va.wrapping_add(scale as u64);
-                    let pa2 = match self.translate_data_orch(va2, access) {
-                        Ok(pa) => pa,
-                        Err(reason) => return Some(Err(reason)),
-                    };
-                    let off = match self.ram_offset(pa, scale as u64) {
-                        Ok(off) => off,
-                        Err(_) => return None,
-                    };
-                    let off2 = match self.ram_offset(pa2, scale as u64) {
-                        Ok(off) => off,
-                        Err(_) => return None,
-                    };
                     if is_store {
                         let v1 = if rt1 == 31 {
                             0
@@ -4531,24 +4602,32 @@ fn t768_classify(word: u32) -> usize {
                         if is_kernel_text_va(va) || is_kernel_text_va(va2) {
                             self.invalidate_code_cache();
                         }
-                        if is64 {
-                            self.machine.ram[off..off + 8]
-                                .copy_from_slice(&v1.to_le_bytes());
-                            self.machine.ram[off2..off2 + 8]
-                                .copy_from_slice(&v2.to_le_bytes());
-                        } else {
-                            self.machine.ram[off..off + 4]
-                                .copy_from_slice(&(v1 as u32).to_le_bytes());
-                            self.machine.ram[off2..off2 + 4]
-                                .copy_from_slice(&(v2 as u32).to_le_bytes());
+                        // T782 Step 4: split at the 4K page boundary
+                        // (write_va_paged); a flat store corrupts the tail
+                        // when the pair straddles pages that are not
+                        // physically adjacent.
+                        let n = scale as u64;
+                        match self.write_va_paged(va, access, n, v1) {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        }
+                        match self.write_va_paged(va2, access, n, v2) {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
                         }
                     } else if is_ldpsw {
-                        let w = i32::from_le_bytes(
-                            self.machine.ram[off..off + 4].try_into().unwrap(),
-                        ) as i64 as u64;
-                        let w2 = i32::from_le_bytes(
-                            self.machine.ram[off2..off2 + 4].try_into().unwrap(),
-                        ) as i64 as u64;
+                        let w = match self.read_va_paged(va, access, 4) {
+                            Some(Ok(v)) => (v as u32 as i32) as i64 as u64,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
+                        let w2 = match self.read_va_paged(va2, access, 4) {
+                            Some(Ok(v)) => (v as u32 as i32) as i64 as u64,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
                         if rt1 != 31 {
                             self.machine.cpu[0].regs[rt1] = w;
                         }
@@ -4556,12 +4635,16 @@ fn t768_classify(word: u32) -> usize {
                             self.machine.cpu[0].regs[rt2] = w2;
                         }
                     } else if is64 {
-                        let v1 = u64::from_le_bytes(
-                            self.machine.ram[off..off + 8].try_into().unwrap(),
-                        );
-                        let v2 = u64::from_le_bytes(
-                            self.machine.ram[off2..off2 + 8].try_into().unwrap(),
-                        );
+                        let v1 = match self.read_va_paged(va, access, 8) {
+                            Some(Ok(v)) => v,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
+                        let v2 = match self.read_va_paged(va2, access, 8) {
+                            Some(Ok(v)) => v,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
                         if rt1 != 31 {
                             self.machine.cpu[0].regs[rt1] = v1;
                         }
@@ -4569,12 +4652,16 @@ fn t768_classify(word: u32) -> usize {
                             self.machine.cpu[0].regs[rt2] = v2;
                         }
                     } else {
-                        let v1 = u32::from_le_bytes(
-                            self.machine.ram[off..off + 4].try_into().unwrap(),
-                        ) as u64;
-                        let v2 = u32::from_le_bytes(
-                            self.machine.ram[off2..off2 + 4].try_into().unwrap(),
-                        ) as u64;
+                        let v1 = match self.read_va_paged(va, access, 4) {
+                            Some(Ok(v)) => v as u32 as u64,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
+                        let v2 = match self.read_va_paged(va2, access, 4) {
+                            Some(Ok(v)) => v as u32 as u64,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None,
+                        };
                         if rt1 != 31 {
                             self.machine.cpu[0].regs[rt1] = v1;
                         }
@@ -11664,6 +11751,36 @@ mod tests {
         assert_eq!(o.machine().cpu[0].regs[2], 0xBBBB_BBBB_BBBB_BBBB);
         // Signed offset: no writeback, SP unchanged.
         assert_eq!(o.machine().cpu[0].sp, sp);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn diag_nonspldp_uses_rn_base() {
+        // DIAG: LDP X8, X9, [X1, #16] (0xA9412428) must load from [X1+16],
+        // not from [SP+16]. The fast-path pair arm (section 7) has no
+        // Rn==31 guard; if it claims a non-SP pair it addresses SP.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let x1 = RAM_BASE + 0x3000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xA941_2428);
+        let s = (x1 + 16 - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 8]
+            .copy_from_slice(&0x1111_1111_2222_2222u64.to_le_bytes());
+        o.machine_mut().ram[s + 8..s + 16]
+            .copy_from_slice(&0x3333_3333_4444_4444u64.to_le_bytes());
+        let t = (sp + 16 - RAM_BASE) as usize;
+        o.machine_mut().ram[t..t + 8]
+            .copy_from_slice(&0xAAAA_AAAA_AAAA_AAAAu64.to_le_bytes());
+        o.machine_mut().ram[t + 8..t + 16]
+            .copy_from_slice(&0xBBBB_BBBB_BBBB_BBBBu64.to_le_bytes());
+        o.machine_mut().cpu[0].regs[1] = x1;
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Continue),
+            "expected Continue, got: {outcome:?}"
+        );
+        assert_eq!(o.machine().cpu[0].regs[8], 0x1111_1111_2222_2222);
+        assert_eq!(o.machine().cpu[0].regs[9], 0x3333_3333_4444_4444);
         assert_eq!(o.machine().cpu[0].pc, pc + 4);
     }
 
