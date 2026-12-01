@@ -3728,8 +3728,8 @@ fn t768_classify(word: u32) -> usize {
             // old mask only covered 32/64-bit (op10 0x2E4/0x3E4).
             // bits[29:24] == 0b111001 pins the unsigned-immediate class
             // (op10 bits[7:2]); size = bits[31:30] (00=B, 01=H, 10=W,
-            // 11=X), opc = bits[23:22] (00=STR, 01=LDR, 10=LDRS->W,
-            // 11=LDRS->X).
+            // 11=X), opc = bits[23:22] (00=STR, 01=LDR, 10=LDRS->X,
+            // 11=LDRS->W).
             if ((op10 >> 2) & 0x3F) == 0b111001 {
                 let size = size_bits;
                 let opc = (word >> 22) & 0x3;
@@ -3800,11 +3800,11 @@ fn t768_classify(word: u32) -> usize {
                     };
                     let val = match (size, opc) {
                         (0, 0b01) => raw & 0xFF, // LDRB
-                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, _) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
                         (1, 0b01) => raw & 0xFFFF, // LDRH
-                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
-                        (1, _) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        (1, _) => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
                         (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
                         (2, _) => raw & 0xFFFF_FFFF, // LDR W
                         _ => raw, // LDR X
@@ -3888,11 +3888,11 @@ fn t768_classify(word: u32) -> usize {
                         };
                         let val = match (size, opc) {
                             (0, 0b01) => raw & 0xFF,
-                            (0, 0b10) => ((raw as u8 as i8) as u32) as u64,
-                            (0, _) => (raw as u8 as i8) as i64 as u64,
+                            (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                            (0, _) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
                             (1, 0b01) => raw & 0xFFFF,
-                            (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64,
-                            (1, _) => (raw as u16 as i16) as i64 as u64,
+                            (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                            (1, _) => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
                             (2, 0b10) => (raw as u32 as i32) as i64 as u64,
                             (2, _) => raw & 0xFFFF_FFFF,
                             _ => raw,
@@ -4091,8 +4091,8 @@ fn t768_classify(word: u32) -> usize {
             if size <= 1 {
                 let opc = (word >> 22) & 0x3;
                 // opc: 00 = STRB/STRH, 01 = LDRB/LDRH (zero-extend),
-                // 10 = LDRSB/LDRSH to W (sign-extend 32),
-                // 11 = LDRSB/LDRSH to X (sign-extend 64).
+                // 10 = LDRSB/LDRSH to X (sign-extend 64),
+                // 11 = LDRSB/LDRSH to W (sign-extend 32).
                 let rm = ((word >> 16) & 0x1F) as usize;
                 let option = (word >> 13) & 0x7;
                 let s = (word >> 12) & 1;
@@ -4172,11 +4172,11 @@ fn t768_classify(word: u32) -> usize {
                     };
                     let val = match (size, opc) {
                         (0, 0b01) => raw & 0xFF, // LDRB
-                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, _) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
                         (1, 0b01) => raw & 0xFFFF, // LDRH
-                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
-                        _ => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        _ => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
                     };
                     if rt != 31 {
                         self.machine.cpu[0].regs[rt] = val;
@@ -4262,11 +4262,11 @@ fn t768_classify(word: u32) -> usize {
                     };
                     let val = match (size, opc) {
                         (0, 0b01) => raw & 0xFF, // LDRB
-                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (0, _) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
                         (1, 0b01) => raw & 0xFFFF, // LDRH
-                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
-                        _ => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        _ => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
                     };
                     if rt != 31 {
                         self.machine.cpu[0].regs[rt] = val;
@@ -4984,9 +4984,9 @@ fn t768_classify(word: u32) -> usize {
         // 110 = sign-extended Wm << shift; opc 00=STR, 01=LDR,
         // 10 (size<=2)=LDRS sign-extended to 64, 11 (size<=1)=LDRS to 32.
         // (ARM/U2: opc 10 is the 64-bit sign-extend, opc 11 the 32-bit
-        // one. NOTE: pre-existing S7 has these two swapped for B/H sizes
-        // in its comment and body ("10=LDRS->W, 11=LDRS->X"); S23 follows
-        // ARM/U2, not S7. S7 itself is left untouched: out of scope.)
+        // one. NOTE: pre-existing S7 had these two swapped for B/H sizes
+        // in its comment and body ("10=LDRS->W, 11=LDRS->X"); fixed in
+        // T782 Build 8: the S7/S8/S9 arms now follow ARM/U2, like S23.)
         if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 {
             let size_bits = (word >> 30) & 0x3;
             let opc = (word >> 22) & 0x3;
@@ -12872,6 +12872,260 @@ mod tests {
         );
         assert_eq!(o.machine().cpu[0].regs[11], 0xABCD);
         assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    /// T782 Build 8 helper: run one LDRSB/LDRSH fast-path word at `pc`
+    /// with `setup` applied, assert Continue + pc+4, return the orchestrator
+    /// so the caller can assert Rt / writeback.
+    fn t782_ldrsb_run(
+        pc: u64,
+        sp: u64,
+        word: u32,
+        setup: impl FnOnce(&mut Orchestrator),
+    ) -> Orchestrator {
+        let mut o = sp_test_orchestrator(pc, sp, word);
+        setup(&mut o);
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        o
+    }
+
+    #[test]
+    fn t782_ldrsb_ldrsh_sp_unsigned_imm() {
+        // T782 Build 8: opc inversion fix (S7 §7 unsigned immediate).
+        // ARM DDI 0487: opc 0b10 = LDRSB/LDRSH Xt (sign-extend to 64),
+        // opc 0b11 = Wt (sign-extend to 32). Assembler ground truth:
+        // `ldrsb x0, [x1]` = 0x39800020 (opc 10), `ldrsb w0, [x1]` =
+        // 0x39c00020 (opc 11). Negative values discriminate: 0x80 ->
+        // 0xFFFFFFFFFFFFFF80 (X) vs 0x00000000FFFFFF80 (W); 0x8000 ->
+        // 0xFFFFFFFFFFFF8000 (X) vs 0x00000000FFFF8000 (W). Words
+        // assembled with aarch64-linux-gnu-as: ldrsb/ldrsh x0/w0, [sp, #16].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let off = ((sp + 16) - RAM_BASE) as usize;
+        let o = t782_ldrsb_run(pc, sp, 0x3980_43E0, |o| {
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x39C0_43E0, |o| {
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x3980_43E0, |o| {
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x39C0_43E0, |o| {
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x3980_43E0, |o| {
+            o.machine_mut().ram[off] = 0x7F;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x7F);
+        let o = t782_ldrsb_run(pc, sp, 0x7980_23E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x79C0_23E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x7980_23E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x79C0_23E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x7980_23E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x7FFF);
+    }
+
+    #[test]
+    fn t782_ldrsb_ldrsh_sp_unscaled_pre_post() {
+        // T782 Build 8: opc inversion fix (S7 §7 SP unscaled / pre-index /
+        // post-index). Same opc rule as the unsigned-immediate form.
+        // Words assembled with aarch64-linux-gnu-as: ldursb/ldursh x0/w0,
+        // [sp, #8]; ldrsb x0/w0, [sp, #8]!; ldrsb x0/w0, [sp], #8.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let off = ((sp + 8) - RAM_BASE) as usize;
+        let spo = (sp - RAM_BASE) as usize;
+        let o = t782_ldrsb_run(pc, sp, 0x3880_83E0, |o| {
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x38C0_83E0, |o| {
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x3880_83E0, |o| {
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x38C0_83E0, |o| {
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x7880_83E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x78C0_83E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x7880_83E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x78C0_83E0, |o| {
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        // Pre-index LDRSB X, [sp, #8]!: loads at sp+8, sp becomes sp+8.
+        let o = t782_ldrsb_run(pc, sp, 0x3880_8FE0, |o| {
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        assert_eq!(o.machine().cpu[0].sp, sp + 8);
+        // Post-index LDRSB X, [sp], #8: loads at sp, sp becomes sp+8.
+        let o = t782_ldrsb_run(pc, sp, 0x3880_87E0, |o| {
+            o.machine_mut().ram[spo] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        assert_eq!(o.machine().cpu[0].sp, sp + 8);
+    }
+
+    #[test]
+    fn t782_ldrsb_ldrsh_reg_offset() {
+        // T782 Build 8: opc inversion fix (S8 register offset). This is
+        // the form hit directly by __this_cpu_read(*p) via tpidr_el1.
+        // Words assembled with aarch64-linux-gnu-as: ldrsb/ldrsh x0/w0,
+        // [x1, x2] (option 011 LSL, S=0: offset = X2).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let base = RAM_BASE + 0x3000;
+        let off = ((base + 0x10) - RAM_BASE) as usize;
+        let o = t782_ldrsb_run(pc, sp, 0x38A2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x38E2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x38A2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x38E2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x78A2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x78E2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x78A2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x78E2_6820, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().cpu[0].regs[2] = 0x10;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+    }
+
+    #[test]
+    fn t782_ldrsb_ldrsh_nonsp_unscaled_pre_post() {
+        // T782 Build 8: opc inversion fix (S9 non-SP unscaled / pre-index /
+        // post-index). Words assembled with aarch64-linux-gnu-as:
+        // ldursb/ldursh x0/w0, [x1, #8]; ldrsb x0, [x1, #8]!;
+        // ldrsb x0, [x1], #8.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let base = RAM_BASE + 0x3000;
+        let off = ((base + 8) - RAM_BASE) as usize;
+        let boff = (base - RAM_BASE) as usize;
+        let o = t782_ldrsb_run(pc, sp, 0x3880_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x38C0_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FF80);
+        let o = t782_ldrsb_run(pc, sp, 0x3880_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x38C0_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off] = 0xFF;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x7880_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x78C0_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_8000);
+        let o = t782_ldrsb_run(pc, sp, 0x7880_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        let o = t782_ldrsb_run(pc, sp, 0x78C0_8020, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0x0000_0000_FFFF_FFFF);
+        // Pre-index LDRSB X, [x1, #8]!: loads at base+8, X1 becomes base+8.
+        let o = t782_ldrsb_run(pc, sp, 0x3880_8C20, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[off] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        assert_eq!(o.machine().cpu[0].regs[1], base + 8);
+        // Post-index LDRSB X, [x1], #8: loads at base, X1 becomes base+8.
+        let o = t782_ldrsb_run(pc, sp, 0x3880_8420, |o| {
+            o.machine_mut().cpu[0].regs[1] = base;
+            o.machine_mut().ram[boff] = 0x80;
+        });
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FF80);
+        assert_eq!(o.machine().cpu[0].regs[1], base + 8);
     }
 
     #[test]
