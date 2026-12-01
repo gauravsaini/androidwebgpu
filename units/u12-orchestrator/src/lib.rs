@@ -14427,6 +14427,63 @@ mod tests {
         );
         assert_eq!(o.tlb_stats(), (5, 1));
     }
+
+    #[test]
+    fn t782_el1_pmull_8bit() {
+        // P-PMULL-1: pmull v16.8h, v16.8b, v3.8b (0x0e23e210) — the
+        // first live word in the BoringSSL KAT GHASH loop (ramdisk
+        // libcrypto.so 0x135c8c, survey step 241,367,519). Expected
+        // lanes computed by an independent Python GF(2) multiply.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0E23_E210);
+        // Rn bytes (lane order): 01 02 03 04 05 06 07 08.
+        o.machine_mut().cpu[0].qregs[16] = [0x0807_0605_0403_0201, 0xFFFF_FFFF_FFFF_FFFF];
+        // Rm bytes (lane order): 11 22 33 44 55 66 77 88.
+        o.machine_mut().cpu[0].qregs[3] = [0x8877_6655_4433_2211, 0xFFFF_FFFF_FFFF_FFFF];
+        t781b_step(&mut o);
+        // Lanes: 0x11, 0x44, 0x55, 0x110, 0x101, 0x154, 0x145, 0x440.
+        // The high 64 bits of both sources are ignored, and the full
+        // 128-bit destination is overwritten.
+        assert_eq!(
+            o.machine().cpu[0].qregs[16],
+            [0x0110_0055_0044_0011, 0x0440_0145_0154_0101]
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_el1_pmull_8bit_edges() {
+        // P-PMULL-2: edge lanes in one vector — 0x00, 0xFF*0xFF,
+        // identity (x1), shift (0x80*0x02), and a mixed pair.
+        // Word 0x0e20e0a0: pmull v0.8h, v5.8b, v0.8b (live word).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0E20_E0A0);
+        // v5 bytes (lanes 0..7): 00 FF 01 80 53 00 FF AB.
+        o.machine_mut().cpu[0].qregs[5] = [0xABFF_0053_8001_FF00, 0xDEAD_BEEF_CAFE_1234];
+        // v0 bytes (lanes 0..7): 55 FF AB 02 CA 00 01 01; v0 is Rd too.
+        o.machine_mut().cpu[0].qregs[0] = [0x0101_00CA_02AB_FF55, 0xAAAA_AAAA_AAAA_AAAA];
+        t781b_step(&mut o);
+        // Lanes: clmul8(0x00,0x55)=0x0000, (0xFF,0xFF)=0x5555,
+        // (0x01,0xAB)=0x00AB, (0x80,0x02)=0x0100, (0x53,0xCA)=0x3F7E,
+        // (0x00,0x00)=0x0000, (0xFF,0x01)=0x00FF, (0xAB,0x01)=0x00AB.
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0100_00AB_5555_0000, 0x00AB_00FF_0000_3F7E]
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_el1_pmull_64bit_declines() {
+        // P-PMULL-3: pmull v0.1q, v0.1d, v19.1d (0x0ef3e000) is the
+        // 64-bit FEAT_PMULL form — gated behind cap-bit-5 SET, which
+        // the guest never takes. It must halt (UNIMPL), not execute.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0EF3_E000);
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Halted(_)),
+            "64-bit PMULL must halt, got: {outcome:?}"
+        );
+        assert!(o.halted().is_some());
+    }
 }
 
 // ---------------------------------------------------------------------------

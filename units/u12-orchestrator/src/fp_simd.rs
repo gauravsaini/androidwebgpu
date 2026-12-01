@@ -312,6 +312,25 @@ fn sext(v: u64, esize: u32) -> i64 {
     }
 }
 
+/// Carryless (GF(2) polynomial) product of two 8-bit values -> 16-bit.
+/// PMULL (T782 Step 1c build #7): the 8-bit form multiplies each
+/// source byte pair as a polynomial over GF(2) (XOR instead of add,
+/// no carries); the result is always 16 bits (0xFF * 0xFF = 0x5555).
+#[inline]
+fn clmul8(a: u64, b: u64) -> u64 {
+    let mut res: u64 = 0;
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        if y & 1 != 0 {
+            res ^= x;
+        }
+        x <<= 1;
+        y >>= 1;
+    }
+    res
+}
+
 /// AdvSIMD modified-immediate 64-bit expansion (MOVI .2d / MOVI d):
 /// each bit of the 8-bit immediate expands to a full byte, MSB first.
 #[inline]
@@ -3046,6 +3065,33 @@ impl Orchestrator {
             } else {
                 self.set_q64(rd, res as u64);
             }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // PMULL (T782 Step 1c build #7): U=0, bit21=1, opc5=0x1C,
+        // bit10=0, size==0, Q==0. Carryless polynomial multiply,
+        // 8-bit form only: each destination halfword is the GF(2)
+        // product of the corresponding source bytes (low 64 bits of
+        // Vn and Vm). The result is always the full 128-bit vector
+        // (vD.8h), so set_q128 unconditionally — Q does not select
+        // the width here. The 64-bit forms (size==3, FEAT_PMULL)
+        // and PMULL2 (Q==1) decline: they sit behind the cap-bit-5
+        // SET side, which the guest never takes (the emulator
+        // reports ID_AA64ISAR0_EL1.AES==0 and the cap word is 0).
+        // Live words: the 15 in the BoringSSL KAT GHASH loop
+        // (ramdisk libcrypto.so 0x135c80), e.g. 0x0e23e210
+        // (pmull v16.8h, v16.8b, v3.8b).
+        if u == 0 && b21 == 1 && opc5 == 0x1C && b10 == 0 && size == 0 && !q {
+            let a = self.q128(rn) & 0xFFFF_FFFF_FFFF_FFFF;
+            let b = self.q128(rm) & 0xFFFF_FFFF_FFFF_FFFF;
+            let mut res: u128 = 0;
+            for i in 0..8 {
+                let av = lane(a, 8, i);
+                let bv = lane(b, 8, i);
+                res = set_lane(res, 16, i, clmul8(av, bv));
+            }
+            self.set_q128(rd, res);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
