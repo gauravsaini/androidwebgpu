@@ -5108,14 +5108,18 @@ fn t768_classify(word: u32) -> usize {
         }
         // 24d. T781b: LDR/LDUR/STR/STUR Q/D/S — __libc_setup_tls's
         // `ldr q31, [x0, #32]` and the memset small path's S stores.
-        // Masks (assembler-verified, (word & 0xFFC00000)): Q LDR
+        // T782 Step 1b: LDUR/STUR B/H added (unscaled only; unsigned
+        // B/H live in fp_simd.rs fp_ldst_single_bh). Masks
+        // (assembler-verified, (word & 0xFFC00000)): Q LDR
         // 0x3DC00000 / LDUR 0x3CC00000 (STR/STUR Q are §24b); D LDR
         // 0xFD400000 / LDUR 0xFC400000 / STR 0xFD000000 / STUR
         // 0xFC000000; S LDR 0xBD400000 / LDUR 0xBC400000 / STR
-        // 0xBD000000 / STUR 0xBC000000. Unsigned-offset scale: Q 16,
-        // D 8, S 4; unscaled uses sign-extended imm9. Loads zero the
-        // upper bits (LDR D zeroes the top 64, LDR S the top 96);
-        // stores write only the low 4/8/16 bytes.
+        // 0xBD000000 / STUR 0xBC000000; H LDUR 0x7C400000 / STUR
+        // 0x7C000000; B LDUR 0x3C400000 / STUR 0x3C000000.
+        // Unsigned-offset scale: Q 16, D 8, S 4; unscaled uses
+        // sign-extended imm9. Loads zero the upper bits (LDR D zeroes
+        // the top 64, LDR S the top 96); stores write only the low
+        // 1/2/4/8/16 bytes.
         let masked_qds = word & 0xFFC0_0000;
         let (is_load_qds, is_unscaled_qds, nbytes_qds): (bool, bool, u64) =
             match masked_qds {
@@ -5129,6 +5133,10 @@ fn t768_classify(word: u32) -> usize {
                 0xFC00_0000 => (false, true, 8),   // STUR D
                 0xBD00_0000 => (false, false, 4),  // STR S
                 0xBC00_0000 => (false, true, 4),   // STUR S
+                0x7C40_0000 => (true, true, 2),    // LDUR H (T782 Step 1b)
+                0x7C00_0000 => (false, true, 2),   // STUR H (T782 Step 1b)
+                0x3C40_0000 => (true, true, 1),    // LDUR B (T782 Step 1b)
+                0x3C00_0000 => (false, true, 1),   // STUR B (T782 Step 1b)
                 _ => return None,
             };
         // T781c §5 guard: the unscaled (LDUR/STUR) masks also match
@@ -5198,12 +5206,23 @@ fn t768_classify(word: u32) -> usize {
                         );
                         self.machine.cpu[0].qregs[rt] = [v, 0];
                     }
-                    _ => {
+                    4 => {
                         let v = u32::from_le_bytes(
                             self.machine.ram[off..off + 4].try_into().unwrap(),
                         ) as u64;
                         self.machine.cpu[0].qregs[rt] = [v, 0];
                     }
+                    2 => {
+                        let v = u16::from_le_bytes(
+                            self.machine.ram[off..off + 2].try_into().unwrap(),
+                        ) as u64;
+                        self.machine.cpu[0].qregs[rt] = [v, 0];
+                    }
+                    1 => {
+                        let v = self.machine.ram[off] as u64;
+                        self.machine.cpu[0].qregs[rt] = [v, 0];
+                    }
+                    _ => return None,
                 }
             } else {
                 if is_kernel_text_va(va) {
@@ -5223,11 +5242,21 @@ fn t768_classify(word: u32) -> usize {
                         self.machine.ram[off..off + 8]
                             .copy_from_slice(&v.to_le_bytes());
                     }
-                    _ => {
+                    4 => {
                         let v = self.machine.cpu[0].qregs[rt][0] as u32;
                         self.machine.ram[off..off + 4]
                             .copy_from_slice(&v.to_le_bytes());
                     }
+                    2 => {
+                        let v = self.machine.cpu[0].qregs[rt][0] as u16;
+                        self.machine.ram[off..off + 2]
+                            .copy_from_slice(&v.to_le_bytes());
+                    }
+                    1 => {
+                        let v = self.machine.cpu[0].qregs[rt][0] as u8;
+                        self.machine.ram[off] = v;
+                    }
+                    _ => return None,
                 }
             }
             self.machine.cpu[0].pc = pc.wrapping_add(4);
@@ -9909,6 +9938,303 @@ mod tests {
         );
         assert_eq!(o.machine().cpu[0].regs[0], dst + 32);
         assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_step1b_single_bh_unsigned() {
+        // T782 Step 1b: LDR/STR single B/H, unsigned immediate offset.
+        // Halt word: ldr h30, [x0, #200] == 0x7d41901e (tcache_init).
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7D41_901E);
+        o.machine_mut().cpu[0].regs[0] = dst;
+        {
+            let s = (dst + 200 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        }
+        // Pre-seed v30 with junk in every lane: the load must zero-extend.
+        o.machine_mut().cpu[0].qregs[30] = [0xFFFF_FFFF_FFFF_FFFF; 2];
+        t781b_step(&mut o); // ldr h30, [x0, #200]
+        assert_eq!(o.machine().cpu[0].qregs[30], [0xBEEF, 0]);
+        // str b0, [x0] (0x3d000000): stores only the low byte.
+        o.machine_mut().cpu[0].qregs[0] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00];
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x3D00_0000]);
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(o.machine().ram[s], 0x88);
+        assert_eq!(o.machine().ram[s + 1], 0); // untouched (zero-init RAM).
+        // ldr b0, [x0] (0x3d400000): zero-extends the byte.
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x3D40_0000]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x88, 0]);
+        // str h0, [x0, #200] (0x7d019000) then ldr h0 back (0x7d419000).
+        o.machine_mut().cpu[0].qregs[0] = [0xCAFE, 0];
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x7D01_9000]);
+        t781b_step(&mut o);
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0x7D41_9000]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xCAFE, 0]);
+        // SP base: ldr h0, [sp, #16] (0x7d4023e0, assembler-verified).
+        {
+            let s = (T781B_USP + 16 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 20, &[0x7D40_23E0]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x1234, 0]);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_step1b_single_bh_unscaled_prepost() {
+        // T782 Step 1b: LDUR/STUR B/H + pre/post-index B/H.
+        // STUR H words are the two live /init sites (0x7c1fe080,
+        // 0x7c01107f); LDUR H is 0x7c5f8000 (assembler-verified).
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7C1F_E080);
+        o.machine_mut().cpu[0].regs[4] = dst;
+        o.machine_mut().cpu[0].qregs[0] = [0xBEEF, 0];
+        t781b_step(&mut o); // stur h0, [x4, #-2]
+        let s = (dst - 2 - RAM_BASE) as usize;
+        assert_eq!(
+            u16::from_le_bytes(o.machine().ram[s..s + 2].try_into().unwrap()),
+            0xBEEF
+        );
+        // ldur h0, [x0, #-8]: x0 = dst, halfword at dst-8 is 0xCAFE.
+        o.machine_mut().cpu[0].regs[0] = dst;
+        {
+            let s = (dst - 8 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0xCAFEu16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x7C5F_8000]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xCAFE, 0]);
+        // Post-index str b0, [x1], #1 (0x3c001420): stores 1 byte, x1 += 1.
+        o.machine_mut().cpu[0].regs[1] = dst;
+        o.machine_mut().cpu[0].qregs[0] = [0x5A, 0];
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x3C00_1420]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().ram[(dst - RAM_BASE) as usize], 0x5A);
+        assert_eq!(o.machine().cpu[0].regs[1], dst + 1);
+        // Post-index ldr b0, [x1], #1 (0x3c401420): byte at dst+1 is 0x99.
+        o.machine_mut().ram[(dst + 1 - RAM_BASE) as usize] = 0x99;
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x3C40_1420]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x99, 0]);
+        assert_eq!(o.machine().cpu[0].regs[1], dst + 2);
+        // Pre-index ldr h0, [x1, #2]! (0x7c402c20): x1 = dst, halfword 0x2468.
+        o.machine_mut().cpu[0].regs[1] = dst;
+        {
+            let s = (dst + 2 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0x2468u16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0x7C40_2C20]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x2468, 0]);
+        assert_eq!(o.machine().cpu[0].regs[1], dst + 2);
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_step1b_bq_fix_regoffset() {
+        // T782 Step 1b: B→Q corruption fix + H/SXTW/SXTX reg-offset.
+        // Regression word: ldr b11, [x24, x27] == 0x3c7b6b0b (4 live
+        // sites in init-bionic). Old code loaded 16 bytes as Q.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3C7B_6B0B);
+        o.machine_mut().cpu[0].regs[24] = dst;
+        o.machine_mut().cpu[0].regs[27] = 0;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s] = 0x5A;
+            o.machine_mut().ram[s + 1..s + 16].copy_from_slice(&[0xAA; 15]);
+        }
+        o.machine_mut().cpu[0].qregs[11] = [0xFFFF_FFFF_FFFF_FFFF; 2];
+        t781b_step(&mut o); // ldr b11, [x24, x27]
+        assert_eq!(o.machine().cpu[0].qregs[11], [0x5A, 0]);
+        // Sentinel bytes must be untouched by a 1-byte load.
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(&o.machine().ram[s + 1..s + 16], &[0xAA; 15]);
+        // H reg-offset LSL: ldr h28, [x2, x9, lsl #1] (0x7c69785c).
+        o.machine_mut().cpu[0].regs[2] = dst;
+        o.machine_mut().cpu[0].regs[9] = 4; // index 4 << 1 = +8.
+        {
+            let s = (dst + 8 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0xC0DEu16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x7C69_785C]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[28], [0xC0DE, 0]);
+        // SXTW: ldr h0, [x0, w1, sxtw #1] (0x7c61d800). w1 = -4 -> -8.
+        o.machine_mut().cpu[0].regs[0] = dst;
+        o.machine_mut().cpu[0].regs[1] = 0xFFFF_FFFF_FFFF_FFFC;
+        {
+            let s = (dst - 8 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0xABCDu16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x7C61_D800]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xABCD, 0]);
+        // SXTX: ldr h0, [x0, x1, sxtx #1] (0x7c61f800). x1 = 16 -> +32.
+        o.machine_mut().cpu[0].regs[1] = 16;
+        {
+            let s = (dst + 32 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 2].copy_from_slice(&0x1357u16.to_le_bytes());
+        }
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x7C61_F800]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x1357, 0]);
+        // UXTW B: ldr b0, [x0, w1, uxtw] (0x3c614800). w1 = 5 -> +5.
+        o.machine_mut().cpu[0].regs[1] = 5;
+        o.machine_mut().ram[(dst + 5 - RAM_BASE) as usize] = 0x77;
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0x3C61_4800]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x77, 0]);
+        // Q reg-offset SXTW still works: ldr q0, [x0, w1, sxtw #4].
+        o.machine_mut().cpu[0].regs[1] = 2; // index 2 << 4 = +32.
+        {
+            let s = (dst + 32 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&[
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+                0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+            ]);
+        }
+        t781b_write_words(&mut o, T781B_CODE + 20, &[0x3CE1_D800]);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09]
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_step1b_qpair_sp() {
+        // T782 Step 1b: LDP/STP Q pairs with SP base (survey miss 2:
+        // stp q30, q31, [sp] == 0xad007ffe in emitf). U2 traps Rn==31.
+        let sp = T781B_USP;
+        let mut o = sp_test_orchestrator(T781B_CODE, sp, 0xAD00_7FFE);
+        o.machine_mut().cpu[0].qregs[30] = [0x1111_1111_1111_1111, 0x2222_2222_2222_2222];
+        o.machine_mut().cpu[0].qregs[31] = [0x3333_3333_3333_3333, 0x4444_4444_4444_4444];
+        t781b_step(&mut o); // stp q30, q31, [sp]
+        let s = (sp - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x1111_1111_1111_1111
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 8..s + 16].try_into().unwrap()),
+            0x2222_2222_2222_2222
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 16..s + 24].try_into().unwrap()),
+            0x3333_3333_3333_3333
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 24..s + 32].try_into().unwrap()),
+            0x4444_4444_4444_4444
+        );
+        assert_eq!(o.machine().cpu[0].sp, sp); // no writeback.
+        // ldp q0, q1, [sp] (0xad4007e0): reads back the stp pattern.
+        o.machine_mut().cpu[0].qregs[0] = [0, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0];
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0xAD40_07E0]);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1111_1111_1111_1111, 0x2222_2222_2222_2222]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x3333_3333_3333_3333, 0x4444_4444_4444_4444]
+        );
+        // Pre-index stp q0, q1, [sp, #16]! (0xad8087e0): SP += 16.
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0xAD80_87E0]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].sp, sp + 16);
+        let s = (sp + 16 - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x1111_1111_1111_1111
+        );
+        // Post-index ldp q0, q1, [sp], #32 (0xacc107e0): SP += 32.
+        o.machine_mut().cpu[0].qregs[0] = [0, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0];
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0xACC1_07E0]);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1111_1111_1111_1111, 0x2222_2222_2222_2222]
+        );
+        assert_eq!(o.machine().cpu[0].sp, sp + 48);
+        // Non-temporal stnp q0, q1, [sp, #16] (0xac0087e0): no writeback.
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0xAC00_87E0]);
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].sp, sp + 48);
+        // ldnp q0, q1, [sp] (0xac4007e0) loads the stnp pattern back:
+        // stnp wrote at sp+64, so point SP there first.
+        o.machine_mut().cpu[0].qregs[0] = [0, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0];
+        o.machine_mut().cpu[0].sp = sp + 64;
+        t781b_write_words(&mut o, T781B_CODE + 20, &[0xAC40_07E0]); // ldnp [sp]
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1111_1111_1111_1111, 0x2222_2222_2222_2222]
+        );
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x3333_3333_3333_3333, 0x4444_4444_4444_4444]
+        );
+        // Non-SP Q pair still works via the U2 lift (T631 path intact).
+        let dst = RAM_BASE + 0x9000;
+        o.machine_mut().cpu[0].regs[0] = dst;
+        t781b_write_words(&mut o, T781B_CODE + 24, &[0xAD00_0400]); // stp q0, q1, [x0]
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x1111_1111_1111_1111
+        );
+        assert_eq!(o.halted(), None);
+    }
+
+    #[test]
+    fn t782_step1b_fail_closed() {
+        // T782 Step 1b: unallocated / reserved forms halt loud, never
+        // execute as a wrong-width access.
+        use crate::fp_simd::is_fp_simd_word;
+        assert!(is_fp_simd_word(0x7D41_901E)); // ldr h30, [x0, #200]
+        assert!(is_fp_simd_word(0x3D40_0000)); // ldr b0, [x0]
+        assert!(is_fp_simd_word(0xAD00_7FFE)); // stp q30, q31, [sp]
+        // Unallocated: LDR "Q" with size 01 (opc 11, size != 00).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7DC0_0000);
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Halted(_)),
+            "unallocated Q-size must halt, got: {outcome:?}"
+        );
+        // Reserved: class-B mode 10 (neither unscaled nor pre/post).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7C40_2820);
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Halted(_)),
+            "reserved mode 10 must halt, got: {outcome:?}"
+        );
+        // D pair with SP base EXECUTES via fp_ldp_stp_d (not a gap):
+        // stp d30, d31, [sp] == 0x6d007ffe stores both halves at SP.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6D00_7FFE);
+        o.machine_mut().cpu[0].qregs[30] = [0xAAAA_AAAA_AAAA_AAAA, 0];
+        o.machine_mut().cpu[0].qregs[31] = [0xBBBB_BBBB_BBBB_BBBB, 0];
+        t781b_step(&mut o);
+        let s = (T781B_USP - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0xAAAA_AAAA_AAAA_AAAA
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 8..s + 16].try_into().unwrap()),
+            0xBBBB_BBBB_BBBB_BBBB
+        );
     }
 
     #[test]

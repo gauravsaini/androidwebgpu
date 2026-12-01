@@ -108,6 +108,20 @@ pub fn is_fp_simd_word(word: u32) -> bool {
     if (word >> 24) & 0x3F == 0x3C {
         return true;
     }
+    // T782 Step 1b: SIMD&FP single load/store, unsigned-immediate
+    // class (bits[29:24] == 111101). Exec claims only the B/H forms;
+    // Q/D/S decline here and still execute via §24d. Unallocated
+    // Q-forms (opc 10/11 with size != 00) also decline (loud U1 halt).
+    if (word >> 24) & 0x3F == 0x3D {
+        return true;
+    }
+    // T782 Step 1b: AdvSIMD pair load/store, Q form (top byte 0xAC /
+    // 0xAD). Exec claims only the SP-base (Rn == 31) forms, which U2
+    // traps (R_LS_SP); every other pair declines and stays on the U2
+    // pair lift (T631).
+    if (word & 0xFF00_0000) == 0xAC00_0000 || (word & 0xFF00_0000) == 0xAD00_0000 {
+        return true;
+    }
     false
 }
 
@@ -334,6 +348,18 @@ impl Orchestrator {
         // LDP / STP D pairs.
         if (word & 0xFF00_0000) == 0x6C00_0000 || (word & 0xFF00_0000) == 0x6D00_0000 {
             if let Some(r) = self.fp_ldp_stp_d(word, pc) {
+                return Some(r);
+            }
+        }
+        // T782 Step 1b: LDR/STR single B/H, unsigned immediate.
+        if (word >> 24) & 0x3F == 0x3D {
+            if let Some(r) = self.fp_ldst_single_bh(word, pc) {
+                return Some(r);
+            }
+        }
+        // T782 Step 1b: LDP/STP Q pairs with SP base (U2 traps these).
+        if (word >> 25) & 0x1F == 0b10110 {
+            if let Some(r) = self.fp_ldp_stp_q_sp(word, pc) {
                 return Some(r);
             }
         }
@@ -1166,6 +1192,154 @@ impl Orchestrator {
 // ---------------------------------------------------------------------------
 
 impl Orchestrator {
+    // ------------------------------------------------------------------
+    // T782 Step 1b: LDR/STR single B/H, unsigned immediate offset.
+    // Class bits[29:24] == 111101; size 00=B, 01=H; opc 00=STR,
+    // 01=LDR. Q/D/S decline here and execute via §24d; unallocated
+    // opc 10/11 with size != 00 declines (loud U1 halt). Loads
+    // zero-extend to 128 bits (set_q64); stores write only the low
+    // 1/2 bytes. Rn == 31 is SP (as §24d).
+    // ------------------------------------------------------------------
+    fn fp_ldst_single_bh(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        // Only B/H single forms: opc 00/01 with size 00/01.
+        if opc > 0b01 || size > 0b01 {
+            return None;
+        }
+        let is_load = opc == 0b01;
+        let nbytes: u64 = if size == 0 { 1 } else { 2 };
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt = (word & 0x1F) as usize;
+        let base = self.read_gp(rn, true);
+        let imm12 = ((word >> 10) & 0xFFF) as u64;
+        let addr = base.wrapping_add(imm12 * nbytes);
+        if is_load {
+            let mut buf = [0u8; 2];
+            match self.fp_mem_load(addr, &mut buf[..nbytes as usize]) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            let v: u64 = if nbytes == 1 {
+                buf[0] as u64
+            } else {
+                u16::from_le_bytes(buf[..2].try_into().unwrap()) as u64
+            };
+            self.set_q64(rt, v);
+        } else {
+            let v = self.machine.cpu[0].qregs[rt][0];
+            let mut buf = [0u8; 2];
+            let data: &[u8] = if nbytes == 1 {
+                buf[0] = v as u8;
+                &buf[..1]
+            } else {
+                buf[..2].copy_from_slice(&(v as u16).to_le_bytes());
+                &buf[..2]
+            };
+            match self.fp_mem_store(addr, data) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1b: LDP/STP Q pairs with SP base (Rn == 31). U2 traps
+    // these (R_LS_SP); every other pair stays on the U2 lift (T631).
+    // Index modes mirror fp_ldp_stp_d with 16-byte scale; loads fill
+    // both registers only after both halves load (fault-order);
+    // stores translate both halves before writing either. Writeback
+    // writes SP.
+    // ------------------------------------------------------------------
+    fn fp_ldp_stp_q_sp(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word >> 25) & 0x1F != 0b10110 {
+            return None;
+        }
+        let opc = (word >> 30) & 0x3;
+        if opc != 0b10 {
+            return None; // S/D pairs stay Illegal in U1; 11 unallocated.
+        }
+        let rn = ((word >> 5) & 0x1F) as usize;
+        if rn != 31 {
+            return None; // Non-SP pairs stay on the U2 lift.
+        }
+        let is_load = (word >> 22) & 1 == 1;
+        let idx_mode = (word >> 23) & 0x3;
+        let imm7 = ((word >> 15) & 0x7F) as i64;
+        let imm7_sext = (imm7 << 57) >> 57;
+        let rt2 = ((word >> 10) & 0x1F) as usize;
+        let rt = (word & 0x1F) as usize;
+        let base = self.read_gp(rn, true); // SP.
+        let offset = imm7_sext * 16;
+        let (addr, wb) = match idx_mode {
+            0b00 => (base.wrapping_add(offset as u64), None), // Non-temporal.
+            0b01 => (base, Some(base.wrapping_add(offset as u64))), // Post-index.
+            0b10 => (base.wrapping_add(offset as u64), None), // Signed offset.
+            0b11 => {
+                let a = base.wrapping_add(offset as u64);
+                (a, Some(a)) // Pre-index.
+            }
+            _ => unreachable!(),
+        };
+        if is_load {
+            let mut buf = [0u8; 32];
+            match self.fp_mem_load(addr, &mut buf[..16]) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            match self.fp_mem_load(addr.wrapping_add(16), &mut buf[16..32]) {
+                Some(Ok(())) => {}
+                Some(Err(r)) => return Some(Err(r)),
+                None => return None,
+            }
+            let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let lo2 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            let hi2 = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+            self.set_q128(rt, lo as u128 | ((hi as u128) << 64));
+            self.set_q128(rt2, lo2 as u128 | ((hi2 as u128) << 64));
+        } else {
+            let lo = self.machine.cpu[0].qregs[rt][0];
+            let hi = self.machine.cpu[0].qregs[rt][1];
+            let lo2 = self.machine.cpu[0].qregs[rt2][0];
+            let hi2 = self.machine.cpu[0].qregs[rt2][1];
+            // Translate both halves before writing either (mirrors §24).
+            let pa1 = match self.translate_data_orch(addr, Access::Write) {
+                Ok(p) => p,
+                Err(r) => return Some(Err(r)),
+            };
+            let pa2 = match self.translate_data_orch(addr.wrapping_add(16), Access::Write) {
+                Ok(p) => p,
+                Err(r) => return Some(Err(r)),
+            };
+            let off1 = match self.ram_offset(pa1, 16) {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+            let off2 = match self.ram_offset(pa2, 16) {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+            if is_kernel_text_va(addr) {
+                self.invalidate_code_cache();
+            }
+            self.machine.ram[off1..off1 + 8].copy_from_slice(&lo.to_le_bytes());
+            self.machine.ram[off1 + 8..off1 + 16].copy_from_slice(&hi.to_le_bytes());
+            self.machine.ram[off2..off2 + 8].copy_from_slice(&lo2.to_le_bytes());
+            self.machine.ram[off2 + 8..off2 + 16].copy_from_slice(&hi2.to_le_bytes());
+        }
+        if let Some(wbaddr) = wb {
+            self.write_gp(rn, wbaddr, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
     // LDP / STP D: unsigned offset, pre-index, post-index. Q pairs stay
     // on the U2 path (top byte 0xAC/0xAD is excluded by the caller guard).
     fn fp_ldp_stp_d(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
@@ -1240,12 +1414,19 @@ impl Orchestrator {
 
     // ------------------------------------------------------------------
     // §5 collision forms as real arms: pre-index LDR/STR, post-index
-    // LDR/STR, register-offset LDR/STR (Q/D/S). Unscaled (mode 00,
+    // LDR/STR, register-offset LDR/STR (Q/D/S/B/H). Unscaled (mode 00,
     // bit21=0) belongs to §24 and returns None here; the §5 guard in
     // §24 (applied at the call site) rejects the excluded forms there.
+    // T782 Step 1b: size==0 is Q only when opc bit23==1; with bit23==0
+    // it is B (1 byte) — the old code loaded/stored 16 bytes for B
+    // (silent B→Q corruption; 4 live sites in init-bionic).
     // ------------------------------------------------------------------
     fn fp_ldst_unscaled(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
-        let size = (word >> 30) & 0x3; // 00=Q, 10=S, 11=D (01 is reserved)
+        let size = (word >> 30) & 0x3;
+        // opc bit23: 1 = Q form (size 00), 0 = B/H/S/D. Without this
+        // bit, B (size 00, opc 00/01) collides with Q (size 00,
+        // opc 10/11) — the §5 lesson, applied here (T782 Step 1b).
+        let opc1 = (word >> 23) & 1;
         let is_load = (word >> 22) & 1 == 1;
         let regoff = (word >> 21) & 1 == 1;
         let mode = (word >> 10) & 0x3;
@@ -1259,10 +1440,12 @@ impl Orchestrator {
                 _ => return None, // 00 = §24 unscaled; 10 = reserved.
             }
         }
-        let nbytes: u64 = match size {
-            0 => 16,
-            2 => 4,
-            3 => 8,
+        let nbytes: u64 = match (size, opc1) {
+            (0, 1) => 16, // Q
+            (0, 0) => 1,  // B (was 16: silent B→Q corruption)
+            (1, _) => 2,  // H
+            (2, _) => 4,  // S
+            (3, _) => 8,  // D
             _ => return None,
         };
         let rn = ((word >> 5) & 0x1F) as usize;
@@ -1273,8 +1456,12 @@ impl Orchestrator {
             let option = (word >> 13) & 0x7;
             let s = (word >> 12) & 1 == 1;
             let idx = match option {
-                0b011 => self.read_gp(rm, true),  // LSL: 64-bit index.
+                0b011 => self.read_gp(rm, true), // LSL: 64-bit index.
                 0b010 => self.read_gp(rm, false), // UXTX: 32-bit index.
+                // T782 Step 1b: SXTW sign-extends Wm; SXTX is a 64-bit
+                // index (same as LSL with S applied below).
+                0b110 => ((self.read_gp(rm, false) as u32 as i32) as i64) as u64,
+                0b111 => self.read_gp(rm, true),
                 _ => return None,
             };
             let shift = if s { nbytes.trailing_zeros() } else { 0 };
@@ -1301,25 +1488,32 @@ impl Orchestrator {
                 Some(Err(r)) => return Some(Err(r)),
                 None => return None,
             }
-            match size {
-                0 => {
+            match nbytes {
+                16 => {
                     let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
                     let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
                     self.set_q128(rt, lo as u128 | ((hi as u128) << 64));
                 }
-                2 => {
+                8 => {
+                    let v = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                    self.set_q64(rt, v);
+                }
+                4 => {
                     let v = u32::from_le_bytes(buf[0..4].try_into().unwrap());
                     self.set_q64(rt, v as u64);
                 }
-                3 => {
-                    let v = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                    self.set_q64(rt, v);
+                2 => {
+                    let v = u16::from_le_bytes(buf[0..2].try_into().unwrap());
+                    self.set_q64(rt, v as u64);
+                }
+                1 => {
+                    self.set_q64(rt, buf[0] as u64);
                 }
                 _ => return None,
             }
         } else {
-            match size {
-                0 => {
+            match nbytes {
+                16 => {
                     let lo = self.machine.cpu[0].qregs[rt][0];
                     let hi = self.machine.cpu[0].qregs[rt][1];
                     let mut buf = [0u8; 16];
@@ -1331,7 +1525,15 @@ impl Orchestrator {
                         None => return None,
                     }
                 }
-                2 => {
+                8 => {
+                    let v = self.machine.cpu[0].qregs[rt][0];
+                    match self.fp_mem_store(addr, &v.to_le_bytes()) {
+                        Some(Ok(())) => {}
+                        Some(Err(r)) => return Some(Err(r)),
+                        None => return None,
+                    }
+                }
+                4 => {
                     let v = self.machine.cpu[0].qregs[rt][0] as u32;
                     match self.fp_mem_store(addr, &v.to_le_bytes()) {
                         Some(Ok(())) => {}
@@ -1339,9 +1541,17 @@ impl Orchestrator {
                         None => return None,
                     }
                 }
-                3 => {
-                    let v = self.machine.cpu[0].qregs[rt][0];
+                2 => {
+                    let v = self.machine.cpu[0].qregs[rt][0] as u16;
                     match self.fp_mem_store(addr, &v.to_le_bytes()) {
+                        Some(Ok(())) => {}
+                        Some(Err(r)) => return Some(Err(r)),
+                        None => return None,
+                    }
+                }
+                1 => {
+                    let v = self.machine.cpu[0].qregs[rt][0] as u8;
+                    match self.fp_mem_store(addr, &[v]) {
                         Some(Ok(())) => {}
                         Some(Err(r)) => return Some(Err(r)),
                         None => return None,
