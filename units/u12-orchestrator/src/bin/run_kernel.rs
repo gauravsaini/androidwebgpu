@@ -385,6 +385,7 @@ fn main() {
         if is_full_snapshot(&bytes[8..]) {
             orch.restore_full_in_place(&bytes[8..])
                 .expect("failed to restore full snapshot");
+            orch.clear_halt(); // T782 Build 6: a post-halt snapshot carries a stale latched halt; clear it so the resume steps instead of replaying the halt.
             // The header step count is authoritative (it equals the blob's).
             orch.steps = saved_steps;
             let pc = orch.machine.cpu[0].pc;

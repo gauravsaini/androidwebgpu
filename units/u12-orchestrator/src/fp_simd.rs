@@ -2201,10 +2201,10 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
-        // TRN1 / TRN2 (T782 Step 1c build #4): U=0, bit21=0,
-        // opc5==0x05 (TRN1) / 0x0D (TRN2), bit10=0. TRN1 takes the
-        // even lanes of Vn and the odd lanes of Vm; TRN2 takes the
-        // odd lanes of Vn and the even lanes of Vm. XTN has
+        // TRN1 / TRN2 (T782 Step 1c build #4; lane parity fixed in
+        // Build 6): U=0, bit21=0, opc5==0x05 (TRN1) / 0x0D (TRN2),
+        // bit10=0. ARM ARM (AdvSIMD TRN): TRN1 takes the even lanes
+        // of BOTH Vn and Vm; TRN2 takes the odd lanes of both. XTN has
         // bit21==1, so it does not collide; UZP/ZIP use opc5
         // 0x03/0x0B/0x07/0x0F. Sweep words 0x4ecf29c9 (trn1 v9.2d),
         // 0x4e416820 (trn2 v0.8h).
@@ -2219,11 +2219,11 @@ impl Orchestrator {
             let mut res: u128 = 0;
             for i in 0..nlanes / 2 {
                 let (x, y) = if opc5 == 0x05 {
-                    // TRN1: even of Vn, odd of Vm.
-                    (lane(a, esz, i * 2), lane(b, esz, i * 2 + 1))
+                    // TRN1: even of Vn, even of Vm.
+                    (lane(a, esz, i * 2), lane(b, esz, i * 2))
                 } else {
-                    // TRN2: odd of Vn, even of Vm.
-                    (lane(a, esz, i * 2 + 1), lane(b, esz, i * 2))
+                    // TRN2: odd of Vn, odd of Vm.
+                    (lane(a, esz, i * 2 + 1), lane(b, esz, i * 2 + 1))
                 };
                 res = set_lane(res, esz, i * 2, x);
                 res = set_lane(res, esz, i * 2 + 1, y);

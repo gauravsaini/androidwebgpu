@@ -40,6 +40,14 @@
 //!   out-of-range table read is `MemFault::TranslationFault`, never a panic.
 //!   The final output address is NOT bounds-checked: it may target MMIO.
 //! - Output addresses are masked to 48 bits (pre-LVA physical address size).
+//! - Top Byte Ignore (T782 Build 6): when the region's TCR TBI bit is set,
+//!   bits [63:56] are ignored for translation (ARM ARM shared pseudocode
+//!   `EffectiveTBI` + `AddrTop`, DDI 0487): the region is selected by VA
+//!   bit 55 and the address is sign-extended from bit 55 for the range
+//!   check and walk. TBID gates instruction fetches only (a data access
+//!   canonicalizes whenever TBI is set; an Execute canonicalizes only
+//!   when the region's TBID bit is clear). Faults still report the RAW
+//!   va (FAR_EL1 carries the tagged address).
 //! - Ignored (do not affect address or fault decision): contiguous bit, nG,
 //!   shareability, memory-type attributes, `NSTable`.
 
@@ -219,6 +227,49 @@ pub fn translate_with_base(
     })
 }
 
+/// T782 Build 6: canonicalize a VA under Top Byte Ignore (ARM ARM DDI
+/// 0487, shared pseudocode `EffectiveTBI` + `AddrTop`, DDI 0602 2025-09).
+///
+/// The region is selected by VA bit 55 (`tbi = if address<55> then
+/// TBI1 else TBI0`). When the region's TBI bit is set, the top byte
+/// [63:56] is ignored: the address is sign-extended from bit 55
+/// (`AddrTop` returns 55, `BranchAddr` sign-extends from it), so the
+/// range check and walk see the canonical address. TBID gates fetches
+/// only (`EffectiveTBI` returns `tbi && (!PAuth || tbid == 0 ||
+/// !IsInstr)`): a data access canonicalizes whenever TBI is set, an
+/// `Access::Execute` only when the region's TBID bit is clear. This
+/// emulator does not implement FEAT_PAuth, but the TBID gate is applied
+/// as written: it is the conservative reading, and the live guest has
+/// TBID0 == TBID1 == 0 so it is behaviorally identical there. With TBI
+/// clear the VA is returned unchanged, so pre-TBI behavior is exact.
+pub fn canonical_va(tcr: u64, va: u64, access: Access) -> u64 {
+    let upper = (va >> 55) & 1 == 1;
+    let tbi = if upper {
+        (tcr >> 38) & 1 == 1 // TBI1
+    } else {
+        (tcr >> 37) & 1 == 1 // TBI0
+    };
+    if !tbi {
+        return va;
+    }
+    if access == Access::Execute {
+        let tbid = if upper {
+            (tcr >> 52) & 1 == 1 // TBID1
+        } else {
+            (tcr >> 51) & 1 == 1 // TBID0
+        };
+        if tbid {
+            return va;
+        }
+    }
+    // Sign-extend from bit 55: bits [63:56] become copies of bit 55.
+    if upper {
+        va | 0xFF00_0000_0000_0000
+    } else {
+        va & 0x00FF_FFFF_FFFF_FFFF
+    }
+}
+
 /// Shared walk implementation. `ram_base` is the guest-physical address
 /// the `ram` slice starts at; descriptor PAs are rebased against it.
 fn translate_impl(
@@ -234,8 +285,14 @@ fn translate_impl(
         return Ok(va);
     }
 
-    // Region select: TTBR1 serves the top half (bit 63 set).
-    let upper = va >> 63 == 1;
+    // T782 Build 6 (TBI): canonicalize the tag byte away before region
+    // select. `cva` drives the walk; every fault below still reports the
+    // raw `va` (FAR_EL1 carries the tagged address).
+    let cva = canonical_va(state.tcr, va, access);
+    // Region select: TTBR1 serves the top half (bit 63 of the canonical
+    // address; with TBI off cva == va, so this is the old bit-63 test,
+    // and with TBI on bit 63 of cva == bit 55 of va by construction).
+    let upper = cva >> 63 == 1;
     let (ttbr, tsz, tg) = if upper {
         (
             state.ttbr1,
@@ -257,10 +314,10 @@ fn translate_impl(
     // VA must lie inside its region: low region all-zero top bits,
     // high region all-one top bits.
     if upper {
-        if va >> ia_bits != u64::MAX >> ia_bits {
+        if cva >> ia_bits != u64::MAX >> ia_bits {
             return Err(DetailedFault { va, is_permission: false, level: 0 });
         }
-    } else if va >> ia_bits != 0 {
+    } else if cva >> ia_bits != 0 {
         return Err(DetailedFault { va, is_permission: false, level: 0 });
     }
 
@@ -281,7 +338,7 @@ fn translate_impl(
     for level in level0..=3 {
         let (hi, lo) = index_range(granule, level).ok_or(DetailedFault { va, is_permission: false, level: level as u8 })?;
         let width = hi - lo + 1;
-        let index = (va >> lo) & ((1u64 << width) - 1);
+        let index = (cva >> lo) & ((1u64 << width) - 1);
         let entry_pa = table_base
             .checked_add(index * 8)
             .ok_or(DetailedFault { va, is_permission: false, level: level as u8 })?;
@@ -294,12 +351,12 @@ fn translate_impl(
                 if level == 3 {
                     return Err(DetailedFault { va, is_permission: false, level: 3 });
                 }
-                return finish_block(desc, va, lo, access, el, no_exec_pxn, no_exec_uxn, no_write, level as u8);
+                return finish_block(desc, cva, lo, access, el, no_exec_pxn, no_exec_uxn, no_write, level as u8);
             }
             _ => {
                 if level == 3 {
                     // Page descriptor.
-                    return finish_block(desc, va, lo, access, el, no_exec_pxn, no_exec_uxn, no_write, level as u8);
+                    return finish_block(desc, cva, lo, access, el, no_exec_pxn, no_exec_uxn, no_write, level as u8);
                 }
                 // Table descriptor: descend. Bits [1:0] are the type tag;
                 // the remaining low bits of the base must be zero.
@@ -771,6 +828,159 @@ mod tests {
         assert_eq!(
             translate_with_base(&st, &ram, RAM_BASE, 0x401234, Access::Read),
             Err(MemFault::TranslationFault { va: 0x401234 })
+        );
+    }
+
+    /// 39-bit VA: T0SZ=25, T1SZ=25, TG0=4K, TG1=4K, plus TBI/TBID bits.
+    fn st39(ttbr0: u64, ttbr1: u64, tbi0: bool, tbi1: bool, tbid0: bool, tbid1: bool) -> MmuState {
+        let mut tcr: u64 = 25 | (25 << 16) | (2 << 30);
+        if tbi0 {
+            tcr |= 1 << 37;
+        }
+        if tbi1 {
+            tcr |= 1 << 38;
+        }
+        if tbid0 {
+            tcr |= 1 << 51;
+        }
+        if tbid1 {
+            tcr |= 1 << 52;
+        }
+        MmuState {
+            ttbr0,
+            ttbr1,
+            tcr,
+            sctlr: 1,
+        }
+    }
+
+    /// 39-bit chain: L1@0x1000 -> L2@0x2000 -> L3@0x3000, mapping va
+    /// 0x401234 (and its high-region alias 0xFFFFFF8000401234, same low
+    /// 39 bits) -> pa 0x800234.
+    fn chain39() -> (Vec<u8>, u64) {
+        let mut ram = vec![0u8; 0x10000];
+        w64(&mut ram, 0x1000, table(0x2000)); // L1[0]
+        w64(&mut ram, 0x2000 + 2 * 8, table(0x3000)); // L2[2]
+        let leaf = 0x3000 + 8; // L3[1]
+        w64(&mut ram, leaf, page(0x800000, 0b00));
+        (ram, leaf)
+    }
+
+    #[test]
+    fn tbi_canonical_va_unit() {
+        // Tag byte 0x02, low region (bit 55 == 0), TBI0 set: strip tag.
+        let tcr = st39(0x1000, 0x1000, true, false, false, false).tcr;
+        assert_eq!(
+            canonical_va(tcr, 0x0200_0000_0040_1234, Access::Read),
+            0x401234
+        );
+        // Same tag, high region (bit 55 == 1), TBI1 set: sign-extend.
+        let tcr = st39(0x1000, 0x1000, false, true, false, false).tcr;
+        assert_eq!(
+            canonical_va(tcr, 0x02FFFF8000401234, Access::Read),
+            0xFFFFFF8000401234
+        );
+        // TBI clear: unchanged.
+        let tcr = st39(0x1000, 0x1000, false, false, false, false).tcr;
+        assert_eq!(
+            canonical_va(tcr, 0x0200_0000_0040_1234, Access::Read),
+            0x0200_0000_0040_1234
+        );
+        // TBID0 set: data still canonicalizes, Execute does not.
+        let tcr = st39(0x1000, 0x1000, true, false, true, false).tcr;
+        assert_eq!(
+            canonical_va(tcr, 0x0200_0000_0040_1234, Access::Read),
+            0x401234
+        );
+        assert_eq!(
+            canonical_va(tcr, 0x0200_0000_0040_1234, Access::Execute),
+            0x0200_0000_0040_1234
+        );
+    }
+
+    #[test]
+    fn tbi0_tagged_low_data_translates() {
+        // The live guest case: scudo pointer 0x0200007e24f08780 shape
+        // (tag 0x02, bit 55 == 0, TBI0 == 1) must walk TTBR0.
+        let (ram, _) = chain39();
+        let st = st39(0x1000, 0x1000, true, false, false, false);
+        assert_eq!(
+            translate(&st, &ram, 0x0200_0000_0040_1234, Access::Read),
+            Ok(0x800234)
+        );
+        assert_eq!(
+            translate(&st, &ram, 0x0200_0000_0040_1234, Access::Write),
+            Ok(0x800234)
+        );
+    }
+
+    #[test]
+    fn tbi0_off_tagged_low_faults_and_keeps_raw_va() {
+        // TBI0 clear: the tag participates in the range check -> an
+        // address-size fault at level 0, reporting the RAW va (FAR).
+        let (ram, _) = chain39();
+        let st = st39(0x1000, 0x1000, false, false, false, false);
+        assert_eq!(
+            translate_detailed(&st, &ram, 0, 0x0200_0000_0040_1234, Access::Read),
+            Err(DetailedFault {
+                va: 0x0200_0000_0040_1234,
+                is_permission: false,
+                level: 0
+            })
+        );
+    }
+
+    #[test]
+    fn tbi1_tagged_high_execute_translates() {
+        let (ram, _) = chain39();
+        let st = st39(0x1000, 0x1000, false, true, false, false);
+        assert_eq!(
+            translate_detailed_el(&st, &ram, 0, 0x02FFFF8000401234, Access::Execute, El::El1),
+            Ok(0x800234)
+        );
+    }
+
+    #[test]
+    fn tbid1_blocks_execute_not_data() {
+        // TBID1 set: a tagged high-region fetch faults (the tag is part
+        // of the address for instruction fetches); a data access on the
+        // same tagged pointer still translates.
+        let (ram, _) = chain39();
+        let st = st39(0x1000, 0x1000, false, true, false, true);
+        assert_eq!(
+            translate_detailed_el(&st, &ram, 0, 0x02FFFF8000401234, Access::Execute, El::El1),
+            Err(DetailedFault {
+                va: 0x02FFFF8000401234,
+                is_permission: false,
+                level: 0
+            })
+        );
+        assert_eq!(
+            translate(&st, &ram, 0x02FFFF8000401234, Access::Read),
+            Ok(0x800234)
+        );
+    }
+
+    #[test]
+    fn tbi_region_select_uses_bit55_not_bit63() {
+        // Tag 0x02 has bit 63 == 0 but bit 55 == 1: the region is the
+        // UPPER one, so TBI1 (clear here) governs, not TBI0 (set).
+        let (ram, _) = chain39();
+        let st = st39(0x1000, 0x1000, true, false, false, false);
+        assert_eq!(
+            translate(&st, &ram, 0x02FFFF8000401234, Access::Read),
+            Err(MemFault::TranslationFault {
+                va: 0x02FFFF8000401234
+            })
+        );
+        // Mirror: tag 0x02, bit 55 == 0, TBI1 set but TBI0 clear: the
+        // LOWER region governs, so this faults too.
+        let st = st39(0x1000, 0x1000, false, true, false, false);
+        assert_eq!(
+            translate(&st, &ram, 0x0200_0000_0040_1234, Access::Read),
+            Err(MemFault::TranslationFault {
+                va: 0x0200_0000_0040_1234
+            })
         );
     }
 }

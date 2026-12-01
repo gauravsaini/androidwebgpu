@@ -709,7 +709,10 @@ fn tlb_lookup_in(
     }
     let mut tlb = tlb.borrow_mut();
     tlb.lookups += 1;
-    let va_page = va & !0xFFF;
+    // T782 Build 6: canonicalize the tag byte away (u4_mmu::canonical_va)
+    // so a tagged pointer and its untagged alias share one TLB entry
+    // instead of thrashing the 64-entry cache on every Scudo access.
+    let va_page = u4_mmu::canonical_va(sysregs.tcr_el1, va, access) & !0xFFF;
     let e = tlb.entries[SoftTlb::index(va_page)];
     let acc = match access {
         Access::Read => 0,
@@ -750,7 +753,8 @@ fn tlb_insert_in(
         return;
     }
     let mut tlb = tlb.borrow_mut();
-    let va_page = va & !0xFFF;
+    // T782 Build 6: same canonicalization as the lookup (see above).
+    let va_page = u4_mmu::canonical_va(sysregs.tcr_el1, va, access) & !0xFFF;
     let acc = match access {
         Access::Read => 0,
         Access::Write => 1,
@@ -1485,7 +1489,8 @@ impl Orchestrator {
     fn t632_dump_fetch_fault(&self, va: u64, df: &DetailedFault) {
         let cpu = &self.machine.cpu[0];
         let sr = &cpu.sysregs;
-        let upper = va >> 63 == 1;
+        // T782 Build 6: a tagged fetch VA selects its region by bit 55.
+        let upper = u4_mmu::canonical_va(sr.tcr_el1, va, Access::Execute) >> 63 == 1;
         let (tsz, ttbr) = if upper {
             ((sr.tcr_el1 >> 16) & 0x3F, sr.ttbr1_el1)
         } else {
@@ -1915,15 +1920,16 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Read `nbytes` (4 or 8) little-endian at guest VA `va`, splitting at
-    /// a 4K page boundary: each page is translated separately. A flat read
-    /// from a single translated PA is wrong when the access straddles a
-    /// page boundary and the two guest pages are not physically adjacent
-    /// (T782 Step 4: the linker's memcpy LDP at VA 0x557b466ffa read its
-    /// last 2 bytes from the physical page after page A instead of from
-    /// page B, corrupting "MetadataBuilder" to "MeeddataBuilder").
-    /// Returns None when the access touches RAM outside the mapped range
-    /// (MMIO: the caller falls through to the WASM path).
+    /// Read `nbytes` (1, 2, 4 or 8) little-endian at guest VA `va`,
+    /// splitting at a 4K page boundary: each page is translated
+    /// separately. A flat read from a single translated PA is wrong when
+    /// the access straddles a page boundary and the two guest pages are
+    /// not physically adjacent (T782 Step 4: the linker's memcpy LDP at
+    /// VA 0x557b466ffa read its last 2 bytes from the physical page
+    /// after page A instead of from page B, corrupting "MetadataBuilder"
+    /// to "MeeddataBuilder"). Returns None when the access touches RAM
+    /// outside the mapped range (MMIO: the caller falls through to the
+    /// WASM path).
     fn read_va_paged(
         &mut self,
         va: u64,
@@ -1931,6 +1937,29 @@ impl Orchestrator {
         nbytes: u64,
     ) -> Option<Result<u64, HaltReason>> {
         let first = 0x1000u64 - (va & 0xFFF);
+        // T782 Build 6: non-crossing fast path (the 99.9% case). One
+        // translate + direct read, no [0u8; 8] buffer and no second
+        // translate; the split path below handles the straddle only.
+        if first >= nbytes && nbytes <= 8 {
+            let pa = match self.translate_data_orch(va, access) {
+                Ok(pa) => pa,
+                Err(e) => return Some(Err(e)),
+            };
+            let off = match self.ram_offset(pa, nbytes) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+            let v = match nbytes {
+                8 => u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap()),
+                4 => u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap())
+                    as u64,
+                2 => u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
+                    as u64,
+                1 => self.machine.ram[off] as u64,
+                _ => unreachable!("read_va_paged: nbytes > 8"),
+            };
+            return Some(Ok(v));
+        }
         let take1 = first.min(nbytes);
         let pa = match self.translate_data_orch(va, access) {
             Ok(pa) => pa,
@@ -1959,9 +1988,9 @@ impl Orchestrator {
         Some(Ok(u64::from_le_bytes(buf)))
     }
 
-    /// Write `nbytes` (4 or 8) little-endian at guest VA `va`, splitting
-    /// at a 4K page boundary (see `read_va_paged`). Both pages are
-    /// translated and bounds-checked before any byte is written.
+    /// Write `nbytes` (1, 2, 4 or 8) little-endian at guest VA `va`,
+    /// splitting at a 4K page boundary (see `read_va_paged`). Both pages
+    /// are translated and bounds-checked before any byte is written.
     fn write_va_paged(
         &mut self,
         va: u64,
@@ -1970,6 +1999,21 @@ impl Orchestrator {
         val: u64,
     ) -> Option<Result<(), HaltReason>> {
         let first = 0x1000u64 - (va & 0xFFF);
+        // T782 Build 6: non-crossing fast path (see read_va_paged).
+        if first >= nbytes && nbytes <= 8 {
+            let pa = match self.translate_data_orch(va, access) {
+                Ok(pa) => pa,
+                Err(e) => return Some(Err(e)),
+            };
+            let off = match self.ram_offset(pa, nbytes) {
+                Ok(off) => off,
+                Err(_) => return None,
+            };
+            let bytes = val.to_le_bytes();
+            self.machine.ram[off..off + nbytes as usize]
+                .copy_from_slice(&bytes[..nbytes as usize]);
+            return Some(Ok(()));
+        }
         let take1 = first.min(nbytes);
         let pa = match self.translate_data_orch(va, access) {
             Ok(pa) => pa,
@@ -3121,41 +3165,57 @@ fn t768_classify(word: u32) -> usize {
             }
         }
 
-        // 7c2. CRC32CX (ARM DDI 0487, Data-processing (2 source), FEAT_CRC32).
-        // 2026-12-01 (T782 Build 5): the fix-verification run halts on
+        // 7c2. CRC32 family: CRC32B/H/W/X + CRC32CB/CH/CW/CX (ARM DDI
+        // 0487, Data-processing (2 source), FEAT_CRC32). T782 Build 5
+        // implemented CRC32CX only (the fix-verification run halted on
         // `crc32cx w9, w10, x28` (0x9ADC5D49) at step 229,764,285, EL0 PC
-        // 0x7fb5256e48, in scudo::Allocator::allocate (bionic libc.so).
+        // 0x7fb5256e48, in scudo::Allocator::allocate, bionic libc.so);
+        // Build 6 implements the remaining 7 variants in the same arm.
         // Encoding: sf 0 0 11010110 Rm opcode2 Rn Rd; opcode2
-        // (bits[15:10]) == 0b010111 selects CRC32C with sz=11 (64-bit
-        // data) when sf==1. sf==0 with this opcode is UNDEFINED (sz 11
-        // needs sf 1), so it falls through to IllegalInstruction.
-        // Semantics (ARM ARM Operation): acc = Wn; val = Xm; Castagnoli
-        // poly 0x1EDC6F41, bit-reflected (0x82F63B78), Xm bytes processed
-        // LSB-first, no pre/post inversion; Rd = Wd = new 32-bit CRC,
-        // zero-extended. Anchored on the published CRC-32C check value:
-        // ARM(0xFFFFFFFF, "123456789") == ~0xE3069283 == 0x1CF96D7C.
-        if (word >> 21) & 0x3FF == 0x0D6
-            && (word >> 10) & 0x3F == 0b010111
-            && (word >> 31) & 1 == 1
-        {
-            let rm = ((word >> 16) & 0x1F) as usize;
-            let rn = ((word >> 5) & 0x1F) as usize;
-            let rd = (word & 0x1F) as usize;
-            let cpu = &mut self.machine.cpu[0];
-            let m_val = if rm == 31 { 0 } else { cpu.regs[rm] };
-            let n_val = if rn == 31 { 0 } else { cpu.regs[rn] };
-            let mut crc = n_val as u32;
-            for i in 0..8 {
-                crc ^= ((m_val >> (i * 8)) & 0xFF) as u32;
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ if (crc & 1) == 1 { 0x82F6_3B78 } else { 0 };
+        // (bits[15:10]) == 0b0100 C sz: C = bit 12 selects CRC32C
+        // (poly 0x1EDC6F41) over CRC32 (poly 0x04C11DB7); sz =
+        // bits[11:10] selects B=00/H=01/W=10/X=11 (data width 8/16/32/64
+        // bits, low bytes of Rm, LSB-first). Decode (ARM ARM): sf==1
+        // && sz!=11 UNDEFINED; sf==0 && sz==11 UNDEFINED; so B/H/W
+        // require sf==0 and X requires sf==1, and the UNDEFINED forms
+        // fall through to IllegalInstruction. Semantics (ARM ARM
+        // Operation): acc = Wn; val = Rm low `size` bits; reflected
+        // CRC, no pre/post inversion; Rd = Wd = new 32-bit CRC,
+        // zero-extended. Anchored on the published check values:
+        // CRC32C(0xFFFFFFFF, "123456789") == ~0xE3069283 == 0x1CF96D7C
+        // and CRC32(0xFFFFFFFF, "123456789") == ~0xCBF43926 ==
+        // 0x340BC6D9 (independent Python reference, b6-scratch/crc_ref.py).
+        if (word >> 21) & 0x3FF == 0x0D6 && (word >> 13) & 0x7 == 0b010 {
+            let sz = (word >> 10) & 0x3;
+            let sf = (word >> 31) & 1;
+            // Valid iff sf==1 exactly when sz==11 (X); the UNDEFINED
+            // forms fall through to IllegalInstruction.
+            if (sf == 1) == (sz == 0b11) {
+                let rm = ((word >> 16) & 0x1F) as usize;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rd = (word & 0x1F) as usize;
+                let cpu = &mut self.machine.cpu[0];
+                let m_val = if rm == 31 { 0 } else { cpu.regs[rm] };
+                let n_val = if rn == 31 { 0 } else { cpu.regs[rn] };
+                let poly = if (word >> 12) & 1 == 1 {
+                    0x82F6_3B78 // CRC32C, Castagnoli (reflected)
+                } else {
+                    0xEDB8_8320 // CRC32 (reflected)
+                };
+                let nbytes = 1usize << sz;
+                let mut crc = n_val as u32;
+                for i in 0..nbytes {
+                    crc ^= ((m_val >> (i * 8)) & 0xFF) as u32;
+                    for _ in 0..8 {
+                        crc = (crc >> 1) ^ if (crc & 1) == 1 { poly } else { 0 };
+                    }
                 }
+                if rd != 31 {
+                    cpu.regs[rd] = crc as u64;
+                }
+                cpu.pc = pc.wrapping_add(4);
+                return Some(Ok(()));
             }
-            if rd != 31 {
-                cpu.regs[rd] = crc as u64;
-            }
-            cpu.pc = pc.wrapping_add(4);
-            return Some(Ok(()));
         }
         // 6b. PRFM (immediate): prefetch-memory hint, architecturally NOP.        // GB-26: the kernel hits `prfm pstl1strm, [x0]` (0xF9800011) at
         // step 1250435. U1 has no PRFM kind, so it falls through to
@@ -3688,25 +3748,13 @@ fn t768_classify(word: u32) -> usize {
                 } else {
                     Access::Read
                 };
-                let pa = match self.translate_data_orch(va, access) {
-                    Ok(pa) => pa,
-                    Err(reason) => return Some(Err(reason)),
-                };
-                let off = match self.ram_offset(pa, nbytes) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        // GB-26: for non-SP B/H, an address outside RAM
-                        // (e.g. console MMIO) falls through to U1/U2, which
-                        // know about MMIO. SP-relative keeps the old trap.
-                        if rn != 31 {
-                            return None;
-                        }
-                        return Some(Err(HaltReason::WasmTrap {
-                            addr: va,
-                            message: "sp-relative access outside RAM".to_string(),
-                        }));
-                    }
-                };
+                // T782 Build 6: paged access. The load reads through
+                // read_va_paged and the store through write_va_paged, so
+                // an access straddling a 4K boundary is split at the
+                // boundary instead of reading/writing the wrong physical
+                // page through a flat slice. The None mapping preserves
+                // the GB-26 behaviour exactly (non-SP B/H falls through
+                // to U1/U2 for MMIO; SP-relative traps).
                 if is_store {
                     let val = if rt == 31 {
                         0
@@ -3717,40 +3765,49 @@ fn t768_classify(word: u32) -> usize {
                     if is_kernel_text_va(va) {
                         self.invalidate_code_cache();
                     }
-                    match size {
-                        0 => self.machine.ram[off] = val as u8,
-                        1 => self.machine.ram[off..off + 2]
-                            .copy_from_slice(&(val as u16).to_le_bytes()),
-                        2 => self.machine.ram[off..off + 4]
-                            .copy_from_slice(&(val as u32).to_le_bytes()),
-                        _ => self.machine.ram[off..off + 8].copy_from_slice(&val.to_le_bytes()),
+                    match self.write_va_paged(va, access, nbytes, val) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            // GB-26: for non-SP B/H, an address outside RAM
+                            // (e.g. console MMIO) falls through to U1/U2, which
+                            // know about MMIO. SP-relative keeps the old trap.
+                            if rn != 31 {
+                                return None;
+                            }
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sp-relative access outside RAM".to_string(),
+                            }));
+                        }
                     }
                 } else {
+                    let raw = match self.read_va_paged(va, access, nbytes) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            // GB-26: for non-SP B/H, an address outside RAM
+                            // (e.g. console MMIO) falls through to U1/U2, which
+                            // know about MMIO. SP-relative keeps the old trap.
+                            if rn != 31 {
+                                return None;
+                            }
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sp-relative access outside RAM".to_string(),
+                            }));
+                        }
+                    };
                     let val = match (size, opc) {
-                        (0, 0b01) => self.machine.ram[off] as u64, // LDRB
-                        (0, 0b10) => ((self.machine.ram[off] as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (self.machine.ram[off] as i8) as i64 as u64, // LDRSB X
-                        (1, 0b01) => {
-                            u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as u64
-                        } // LDRH
-                        (1, 0b10) => {
-                            ((i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i32) as u32) as u64
-                        } // LDRSH W
-                        (1, _) => {
-                            (i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i64) as u64
-                        } // LDRSH X
-                        (2, 0b10) => {
-                            (i32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap())
-                                as i64) as u64
-                        } // LDRSW
-                        (2, _) => {
-                            u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap())
-                                as u64
-                        } // LDR W
-                        _ => u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap()), // LDR X
+                        (0, 0b01) => raw & 0xFF, // LDRB
+                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
+                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (1, 0b01) => raw & 0xFFFF, // LDRH
+                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
+                        (1, _) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                        (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
+                        (2, _) => raw & 0xFFFF_FFFF, // LDR W
+                        _ => raw, // LDR X
                     };
                     if rt != 31 {
                         self.machine.cpu[0].regs[rt] = val;
@@ -3794,19 +3851,10 @@ fn t768_classify(word: u32) -> usize {
                     } else {
                         Access::Read
                     };
-                    let pa = match self.translate_data_orch(addr, access) {
-                        Ok(pa) => pa,
-                        Err(reason) => return Some(Err(reason)),
-                    };
-                    let off = match self.ram_offset(pa, nbytes) {
-                        Ok(off) => off,
-                        Err(_) => {
-                            return Some(Err(HaltReason::WasmTrap {
-                                addr,
-                                message: "sp-relative access outside RAM".to_string(),
-                            }))
-                        }
-                    };
+                    // T782 Build 6: paged access (same rationale as
+                    // the §7 unsigned-immediate arm: split a straddling
+                    // access at the 4K boundary). The None mapping keeps
+                    // the old WasmTrap for addresses outside RAM.
                     if is_store {
                         let val = if rt == 31 {
                             0
@@ -3817,43 +3865,37 @@ fn t768_classify(word: u32) -> usize {
                         if is_kernel_text_va(addr) {
                             self.invalidate_code_cache();
                         }
-                        match size {
-                            0 => self.machine.ram[off] = val as u8,
-                            1 => self.machine.ram[off..off + 2]
-                                .copy_from_slice(&(val as u16).to_le_bytes()),
-                            2 => self.machine.ram[off..off + 4]
-                                .copy_from_slice(&(val as u32).to_le_bytes()),
-                            _ => self.machine.ram[off..off + 8].copy_from_slice(&val.to_le_bytes()),
+                        match self.write_va_paged(addr, access, nbytes, val) {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => {
+                                return Some(Err(HaltReason::WasmTrap {
+                                    addr,
+                                    message: "sp-relative access outside RAM".to_string(),
+                                }))
+                            }
                         }
                     } else {
+                        let raw = match self.read_va_paged(addr, access, nbytes) {
+                            Some(Ok(v)) => v,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => {
+                                return Some(Err(HaltReason::WasmTrap {
+                                    addr,
+                                    message: "sp-relative access outside RAM".to_string(),
+                                }))
+                            }
+                        };
                         let val = match (size, opc) {
-                            (0, 0b01) => self.machine.ram[off] as u64,
-                            (0, 0b10) => ((self.machine.ram[off] as i8) as u32) as u64,
-                            (0, _) => (self.machine.ram[off] as i8) as i64 as u64,
-                            (1, 0b01) => u16::from_le_bytes(
-                                self.machine.ram[off..off + 2].try_into().unwrap(),
-                            ) as u64,
-                            (1, 0b10) => {
-                                ((i16::from_le_bytes(
-                                    self.machine.ram[off..off + 2].try_into().unwrap(),
-                                ) as i32) as u32) as u64
-                            }
-                            (1, _) => {
-                                (i16::from_le_bytes(
-                                    self.machine.ram[off..off + 2].try_into().unwrap(),
-                                ) as i64) as u64
-                            }
-                            (2, 0b10) => {
-                                (i32::from_le_bytes(
-                                    self.machine.ram[off..off + 4].try_into().unwrap(),
-                                ) as i64) as u64
-                            } // LDURSW
-                            (2, _) => u32::from_le_bytes(
-                                self.machine.ram[off..off + 4].try_into().unwrap(),
-                            ) as u64,
-                            _ => u64::from_le_bytes(
-                                self.machine.ram[off..off + 8].try_into().unwrap(),
-                            ),
+                            (0, 0b01) => raw & 0xFF,
+                            (0, 0b10) => ((raw as u8 as i8) as u32) as u64,
+                            (0, _) => (raw as u8 as i8) as i64 as u64,
+                            (1, 0b01) => raw & 0xFFFF,
+                            (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64,
+                            (1, _) => (raw as u16 as i16) as i64 as u64,
+                            (2, 0b10) => (raw as u32 as i32) as i64 as u64,
+                            (2, _) => raw & 0xFFFF_FFFF,
+                            _ => raw,
                         };
                         if rt != 31 {
                             self.machine.cpu[0].regs[rt] = val;
@@ -3923,24 +3965,23 @@ fn t768_classify(word: u32) -> usize {
                     Ok(pa) => pa,
                     Err(reason) => return Some(Err(reason)),
                 };
-                let off = match self.ram_offset(pa, scale as u64) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        return Some(Err(HaltReason::WasmTrap {
-                            addr: va,
-                            message: "sp-relative pair access outside RAM".to_string(),
-                        }))
-                    }
-                };
-                let off2 = match self.ram_offset(pa2, scale as u64) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        return Some(Err(HaltReason::WasmTrap {
-                            addr: va2,
-                            message: "sp-relative pair access outside RAM".to_string(),
-                        }))
-                    }
-                };
+                // T782 Build 6: pre-check both halves are in RAM before
+                // writing either (preserves the no-partial-commit
+                // property); the data movement below goes through the
+                // paged helpers, so a pair straddling a 4K boundary
+                // reads/writes each half from its own page.
+                if self.ram_offset(pa, scale as u64).is_err() {
+                    return Some(Err(HaltReason::WasmTrap {
+                        addr: va,
+                        message: "sp-relative pair access outside RAM".to_string(),
+                    }));
+                }
+                if self.ram_offset(pa2, scale as u64).is_err() {
+                    return Some(Err(HaltReason::WasmTrap {
+                        addr: va2,
+                        message: "sp-relative pair access outside RAM".to_string(),
+                    }));
+                }
                 if is_store {
                     let v1 = if rt1 == 31 {
                         0
@@ -3956,50 +3997,70 @@ fn t768_classify(word: u32) -> usize {
                     if is_kernel_text_va(va) {
                         self.invalidate_code_cache();
                     }
-                    if is64 {
-                        self.machine.ram[off..off + 8].copy_from_slice(&v1.to_le_bytes());
-                        self.machine.ram[off2..off2 + 8].copy_from_slice(&v2.to_le_bytes());
-                    } else {
-                        self.machine.ram[off..off + 4].copy_from_slice(&(v1 as u32).to_le_bytes());
-                        self.machine.ram[off2..off2 + 4]
-                            .copy_from_slice(&(v2 as u32).to_le_bytes());
+                    match self.write_va_paged(va, access, scale as u64, v1) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sp-relative pair access outside RAM".to_string(),
+                            }))
+                        }
                     }
-                } else if is64 {
-                    let v1 = u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap());
-                    let v2 =
-                        u64::from_le_bytes(self.machine.ram[off2..off2 + 8].try_into().unwrap());
-                    if rt1 != 31 {
-                        self.machine.cpu[0].regs[rt1] = v1;
-                    }
-                    if rt2 != 31 {
-                        self.machine.cpu[0].regs[rt2] = v2;
-                    }
-                } else if is_ldpsw {
-                    // GB-27: LDPSW sign-extends each 32-bit word to 64 bits
-                    // (plain LDP zero-extends).
-                    let v1 = i32::from_le_bytes(
-                        self.machine.ram[off..off + 4].try_into().unwrap(),
-                    ) as i64 as u64;
-                    let v2 = i32::from_le_bytes(
-                        self.machine.ram[off2..off2 + 4].try_into().unwrap(),
-                    ) as i64 as u64;
-                    if rt1 != 31 {
-                        self.machine.cpu[0].regs[rt1] = v1;
-                    }
-                    if rt2 != 31 {
-                        self.machine.cpu[0].regs[rt2] = v2;
+                    match self.write_va_paged(va2, access, scale as u64, v2) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va2,
+                                message: "sp-relative pair access outside RAM".to_string(),
+                            }))
+                        }
                     }
                 } else {
-                    let v1 = u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap())
-                        as u64;
-                    let v2 =
-                        u32::from_le_bytes(self.machine.ram[off2..off2 + 4].try_into().unwrap())
-                            as u64;
-                    if rt1 != 31 {
-                        self.machine.cpu[0].regs[rt1] = v1;
-                    }
-                    if rt2 != 31 {
-                        self.machine.cpu[0].regs[rt2] = v2;
+                    let v1 = match self.read_va_paged(va, access, scale as u64) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sp-relative pair access outside RAM".to_string(),
+                            }))
+                        }
+                    };
+                    let v2 = match self.read_va_paged(va2, access, scale as u64) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va2,
+                                message: "sp-relative pair access outside RAM".to_string(),
+                            }))
+                        }
+                    };
+                    if is64 {
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = v1;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = v2;
+                        }
+                    } else if is_ldpsw {
+                        // GB-27: LDPSW sign-extends each 32-bit word to 64 bits
+                        // (plain LDP zero-extends).
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = (v1 as i32) as i64 as u64;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = (v2 as i32) as i64 as u64;
+                        }
+                    } else {
+                        if rt1 != 31 {
+                            self.machine.cpu[0].regs[rt1] = v1;
+                        }
+                        if rt2 != 31 {
+                            self.machine.cpu[0].regs[rt2] = v2;
+                        }
                     }
                 }
                 // Writeback for pre-index and post-index (GB-26: the old arm
@@ -4074,55 +4135,48 @@ fn t768_classify(word: u32) -> usize {
                 } else {
                     Access::Read
                 };
-                let pa = match self.translate_data_orch(va, access) {
-                    Ok(pa) => pa,
-                    Err(reason) => return Some(Err(reason)),
-                };
-                let off = match self.ram_offset(pa, nbytes) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        return Some(Err(HaltReason::WasmTrap {
-                            addr: va,
-                            message: "sub-word access outside RAM".to_string(),
-                        }))
-                    }
-                };
+                // T782 Build 6: paged access (same rationale as §7:
+                // split a straddling access at the 4K boundary). The
+                // None mapping keeps the old "sub-word access outside
+                // RAM" WasmTrap.
                 if is_store {
                     let v = if rt == 31 {
                         0
                     } else {
                         self.machine.cpu[0].regs[rt]
                     };
-                    if size == 0 {
-                        // ICACHE-FIX: invalidate on kernel text writes.
-                        if is_kernel_text_va(va) {
-                            self.invalidate_code_cache();
+                    // ICACHE-FIX: invalidate on kernel text writes.
+                    if is_kernel_text_va(va) {
+                        self.invalidate_code_cache();
+                    }
+                    match self.write_va_paged(va, access, nbytes, v) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sub-word access outside RAM".to_string(),
+                            }))
                         }
-                        self.machine.ram[off] = v as u8;
-                    } else {
-                        // ICACHE-FIX: invalidate on kernel text writes.
-                        if is_kernel_text_va(va) {
-                            self.invalidate_code_cache();
-                        }
-                        self.machine.ram[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
                     }
                 } else {
+                    let raw = match self.read_va_paged(va, access, nbytes) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sub-word access outside RAM".to_string(),
+                            }))
+                        }
+                    };
                     let val = match (size, opc) {
-                        (0, 0b01) => self.machine.ram[off] as u64, // LDRB
-                        (0, 0b10) => ((self.machine.ram[off] as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (self.machine.ram[off] as i8) as i64 as u64, // LDRSB X
-                        (1, 0b01) => {
-                            u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as u64 // LDRH
-                        }
-                        (1, 0b10) => {
-                            ((i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i32) as u32) as u64 // LDRSH W
-                        }
-                        _ => {
-                            (i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i64) as u64 // LDRSH X
-                        }
+                        (0, 0b01) => raw & 0xFF, // LDRB
+                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
+                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (1, 0b01) => raw & 0xFFFF, // LDRH
+                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
+                        _ => (raw as u16 as i16) as i64 as u64, // LDRSH X
                     };
                     if rt != 31 {
                         self.machine.cpu[0].regs[rt] = val;
@@ -4171,19 +4225,10 @@ fn t768_classify(word: u32) -> usize {
                 } else {
                     Access::Read
                 };
-                let pa = match self.translate_data_orch(va, access) {
-                    Ok(pa) => pa,
-                    Err(reason) => return Some(Err(reason)),
-                };
-                let off = match self.ram_offset(pa, nbytes) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        return Some(Err(HaltReason::WasmTrap {
-                            addr: va,
-                            message: "sub-word access outside RAM".to_string(),
-                        }))
-                    }
-                };
+                // T782 Build 6: paged access (same rationale as §7:
+                // split a straddling access at the 4K boundary). The
+                // None mapping keeps the old "sub-word access outside
+                // RAM" WasmTrap.
                 if is_store {
                     let v = if rt == 31 {
                         0
@@ -4194,28 +4239,34 @@ fn t768_classify(word: u32) -> usize {
                     if is_kernel_text_va(va) {
                         self.invalidate_code_cache();
                     }
-                    if size == 0 {
-                        self.machine.ram[off] = v as u8;
-                    } else {
-                        self.machine.ram[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    match self.write_va_paged(va, access, nbytes, v) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sub-word access outside RAM".to_string(),
+                            }))
+                        }
                     }
                 } else {
+                    let raw = match self.read_va_paged(va, access, nbytes) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: va,
+                                message: "sub-word access outside RAM".to_string(),
+                            }))
+                        }
+                    };
                     let val = match (size, opc) {
-                        (0, 0b01) => self.machine.ram[off] as u64, // LDRB
-                        (0, 0b10) => ((self.machine.ram[off] as i8) as u32) as u64, // LDRSB W
-                        (0, _) => (self.machine.ram[off] as i8) as i64 as u64, // LDRSB X
-                        (1, 0b01) => {
-                            u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as u64 // LDRH
-                        }
-                        (1, 0b10) => {
-                            ((i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i32) as u32) as u64 // LDRSH W
-                        }
-                        _ => {
-                            (i16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
-                                as i64) as u64 // LDRSH X
-                        }
+                        (0, 0b01) => raw & 0xFF, // LDRB
+                        (0, 0b10) => ((raw as u8 as i8) as u32) as u64, // LDRSB W
+                        (0, _) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                        (1, 0b01) => raw & 0xFFFF, // LDRH
+                        (1, 0b10) => (((raw as u16 as i16) as i32) as u32) as u64, // LDRSH W
+                        _ => (raw as u16 as i16) as i64 as u64, // LDRSH X
                     };
                     if rt != 31 {
                         self.machine.cpu[0].regs[rt] = val;
@@ -4295,14 +4346,10 @@ fn t768_classify(word: u32) -> usize {
                     } else {
                         Access::Read
                     };
-                    let pa = match self.translate_data_orch(va, access) {
-                        Ok(pa) => pa,
-                        Err(reason) => return Some(Err(reason)),
-                    };
-                    let off = match self.ram_offset(pa, nbytes) {
-                        Ok(off) => off,
-                        Err(_) => return None, // MMIO/device: WASM path knows it.
-                    };
+                    // T782 Build 6: paged access (same rationale as §7:
+                    // split a straddling access at the 4K boundary). The
+                    // None mapping keeps the old MMIO fall-through
+                    // (return None; the WASM path knows device addresses).
                     if is_store {
                         let val = if rt == 31 {
                             0
@@ -4312,25 +4359,21 @@ fn t768_classify(word: u32) -> usize {
                         if is_kernel_text_va(va) {
                             self.invalidate_code_cache();
                         }
-                        match size {
-                            2 => self.machine.ram[off..off + 4]
-                                .copy_from_slice(&(val as u32).to_le_bytes()),
-                            _ => self.machine.ram[off..off + 8]
-                                .copy_from_slice(&val.to_le_bytes()),
+                        match self.write_va_paged(va, access, nbytes, val) {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None, // MMIO/device: WASM path knows it.
                         }
                     } else {
+                        let raw = match self.read_va_paged(va, access, nbytes) {
+                            Some(Ok(v)) => v,
+                            Some(Err(reason)) => return Some(Err(reason)),
+                            None => return None, // MMIO/device: WASM path knows it.
+                        };
                         let val = match (size, opc) {
-                            (2, 0b10) => {
-                                (i32::from_le_bytes(
-                                    self.machine.ram[off..off + 4].try_into().unwrap(),
-                                ) as i64) as u64
-                            } // LDRSW
-                            (2, _) => u32::from_le_bytes(
-                                self.machine.ram[off..off + 4].try_into().unwrap(),
-                            ) as u64, // LDR W
-                            _ => u64::from_le_bytes(
-                                self.machine.ram[off..off + 8].try_into().unwrap(),
-                            ), // LDR X
+                            (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
+                            (2, _) => raw & 0xFFFF_FFFF, // LDR W
+                            _ => raw, // LDR X
                         };
                         if rt != 31 {
                             self.machine.cpu[0].regs[rt] = val;
@@ -4770,14 +4813,10 @@ fn t768_classify(word: u32) -> usize {
                         } else {
                             Access::Read
                         };
-                        let pa = match self.translate_data_orch(va, access) {
-                            Ok(pa) => pa,
-                            Err(reason) => return Some(Err(reason)),
-                        };
-                        let off = match self.ram_offset(pa, nbytes) {
-                            Ok(off) => off,
-                            Err(_) => return None,
-                        };
+                        // T782 Build 6: paged access (same rationale as §7:
+                        // split a straddling access at the 4K boundary). The
+                        // None mapping keeps the old MMIO fall-through
+                        // (return None; the WASM path knows device addresses).
                         if is_store {
                             let val = if rt == 31 {
                                 0
@@ -4787,25 +4826,21 @@ fn t768_classify(word: u32) -> usize {
                             if is_kernel_text_va(va) {
                                 self.invalidate_code_cache();
                             }
-                            match size {
-                                2 => self.machine.ram[off..off + 4]
-                                    .copy_from_slice(&(val as u32).to_le_bytes()),
-                                _ => self.machine.ram[off..off + 8]
-                                    .copy_from_slice(&val.to_le_bytes()),
+                            match self.write_va_paged(va, access, nbytes, val) {
+                                Some(Ok(())) => {}
+                                Some(Err(reason)) => return Some(Err(reason)),
+                                None => return None,
                             }
                         } else {
+                            let raw = match self.read_va_paged(va, access, nbytes) {
+                                Some(Ok(v)) => v,
+                                Some(Err(reason)) => return Some(Err(reason)),
+                                None => return None,
+                            };
                             let val = match (size, opc) {
-                                (2, 0b10) => {
-                                    (i32::from_le_bytes(
-                                        self.machine.ram[off..off + 4].try_into().unwrap(),
-                                    ) as i64) as u64
-                                } // LDURSW
-                                (2, _) => u32::from_le_bytes(
-                                    self.machine.ram[off..off + 4].try_into().unwrap(),
-                                ) as u64, // LDUR W
-                                _ => u64::from_le_bytes(
-                                    self.machine.ram[off..off + 8].try_into().unwrap(),
-                                ), // LDUR X
+                                (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDURSW
+                                (2, _) => raw & 0xFFFF_FFFF, // LDUR W
+                                _ => raw, // LDUR X
                             };
                             if rt != 31 {
                                 self.machine.cpu[0].regs[rt] = val;
@@ -4983,51 +5018,36 @@ fn t768_classify(word: u32) -> usize {
                     if is_store || is_load {
                         let nbytes: u64 = 1 << size_bits;
                         let access = if is_store { Access::Write } else { Access::Read };
-                        let pa = match self.translate_data_orch(va, access) {
-                            Ok(pa) => pa,
-                            Err(reason) => return Some(Err(reason)),
-                        };
-                        let off = match self.ram_offset(pa, nbytes) {
-                            Ok(off) => off,
-                            Err(_) => return None,
-                        };
+                        // T782 Build 6: paged access (same rationale as §7:
+                        // split a straddling access at the 4K boundary). The
+                        // None mapping keeps the old MMIO fall-through
+                        // (return None; the WASM path knows device addresses).
                         if is_store {
                             let val = if rt == 31 { 0 } else { self.machine.cpu[0].regs[rt] };
                             if is_kernel_text_va(va) {
                                 self.invalidate_code_cache();
                             }
-                            match size_bits {
-                                0 => self.machine.ram[off] = val as u8,
-                                1 => self.machine.ram[off..off + 2]
-                                    .copy_from_slice(&(val as u16).to_le_bytes()),
-                                2 => self.machine.ram[off..off + 4]
-                                    .copy_from_slice(&(val as u32).to_le_bytes()),
-                                _ => self.machine.ram[off..off + 8]
-                                    .copy_from_slice(&val.to_le_bytes()),
+                            match self.write_va_paged(va, access, nbytes, val) {
+                                Some(Ok(())) => {}
+                                Some(Err(reason)) => return Some(Err(reason)),
+                                None => return None,
                             }
                         } else {
+                            let raw = match self.read_va_paged(va, access, nbytes) {
+                                Some(Ok(v)) => v,
+                                Some(Err(reason)) => return Some(Err(reason)),
+                                None => return None,
+                            };
                             let val = match (size_bits, opc) {
-                                (0, 0b01) => self.machine.ram[off] as u64, // LDRB
-                                (0, 0b10) => (self.machine.ram[off] as i8) as i64 as u64, // LDRSB X
-                                (0, 0b11) => ((self.machine.ram[off] as i8) as i32) as u32 as u64, // LDRSB W
-                                (1, 0b01) => u16::from_le_bytes(
-                                    self.machine.ram[off..off + 2].try_into().unwrap(),
-                                ) as u64, // LDRH
-                                (1, 0b10) => (i16::from_le_bytes(
-                                    self.machine.ram[off..off + 2].try_into().unwrap(),
-                                ) as i64) as u64, // LDRSH X
-                                (1, 0b11) => ((i16::from_le_bytes(
-                                    self.machine.ram[off..off + 2].try_into().unwrap(),
-                                ) as i32) as u32) as u64, // LDRSH W
-                                (2, 0b10) => (i32::from_le_bytes(
-                                    self.machine.ram[off..off + 4].try_into().unwrap(),
-                                ) as i64) as u64, // LDRSW
-                                (2, _) => u32::from_le_bytes(
-                                    self.machine.ram[off..off + 4].try_into().unwrap(),
-                                ) as u64, // LDR W
-                                _ => u64::from_le_bytes(
-                                    self.machine.ram[off..off + 8].try_into().unwrap(),
-                                ), // LDR X
+                                (0, 0b01) => raw & 0xFF, // LDRB
+                                (0, 0b10) => (raw as u8 as i8) as i64 as u64, // LDRSB X
+                                (0, 0b11) => ((raw as u8 as i8) as i32) as u32 as u64, // LDRSB W
+                                (1, 0b01) => raw & 0xFFFF, // LDRH
+                                (1, 0b10) => (raw as u16 as i16) as i64 as u64, // LDRSH X
+                                (1, 0b11) => ((raw as u16 as i16) as i32) as u32 as u64, // LDRSH W
+                                (2, 0b10) => (raw as u32 as i32) as i64 as u64, // LDRSW
+                                (2, _) => raw & 0xFFFF_FFFF, // LDR W
+                                _ => raw, // LDR X
                             };
                             if rt != 31 {
                                 self.machine.cpu[0].regs[rt] = val;
@@ -5252,73 +5272,46 @@ fn t768_classify(word: u32) -> usize {
                 };
             }
             if is_load_qds {
-                match nbytes_qds {
-                    16 => {
-                        let lo = u64::from_le_bytes(
-                            self.machine.ram[off..off + 8].try_into().unwrap(),
-                        );
-                        let hi = u64::from_le_bytes(
-                            self.machine.ram[off2..off2 + 8].try_into().unwrap(),
-                        );
-                        self.machine.cpu[0].qregs[rt] = [lo, hi];
-                    }
-                    8 => {
-                        let v = u64::from_le_bytes(
-                            self.machine.ram[off..off + 8].try_into().unwrap(),
-                        );
-                        self.machine.cpu[0].qregs[rt] = [v, 0];
-                    }
-                    4 => {
-                        let v = u32::from_le_bytes(
-                            self.machine.ram[off..off + 4].try_into().unwrap(),
-                        ) as u64;
-                        self.machine.cpu[0].qregs[rt] = [v, 0];
-                    }
-                    2 => {
-                        let v = u16::from_le_bytes(
-                            self.machine.ram[off..off + 2].try_into().unwrap(),
-                        ) as u64;
-                        self.machine.cpu[0].qregs[rt] = [v, 0];
-                    }
-                    1 => {
-                        let v = self.machine.ram[off] as u64;
-                        self.machine.cpu[0].qregs[rt] = [v, 0];
-                    }
-                    _ => return None,
+                if nbytes_qds == 16 {
+                    let lo = u64::from_le_bytes(
+                        self.machine.ram[off..off + 8].try_into().unwrap(),
+                    );
+                    let hi = u64::from_le_bytes(
+                        self.machine.ram[off2..off2 + 8].try_into().unwrap(),
+                    );
+                    self.machine.cpu[0].qregs[rt] = [lo, hi];
+                } else {
+                    // T782 Build 6: single 8/4/2/1-byte case via the
+                    // paged helper (an 8-byte load at a 4K boundary - 4
+                    // straddles; the flat slice would read the wrong
+                    // second page).
+                    let raw = match self.read_va_paged(va, access, nbytes_qds) {
+                        Some(Ok(v)) => v,
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => return None,
+                    };
+                    self.machine.cpu[0].qregs[rt] = [raw, 0];
                 }
             } else {
                 if is_kernel_text_va(va) {
                     self.invalidate_code_cache();
                 }
-                match nbytes_qds {
-                    16 => {
-                        let lo = self.machine.cpu[0].qregs[rt][0];
-                        let hi = self.machine.cpu[0].qregs[rt][1];
-                        self.machine.ram[off..off + 8]
-                            .copy_from_slice(&lo.to_le_bytes());
-                        self.machine.ram[off2..off2 + 8]
-                            .copy_from_slice(&hi.to_le_bytes());
+                if nbytes_qds == 16 {
+                    let lo = self.machine.cpu[0].qregs[rt][0];
+                    let hi = self.machine.cpu[0].qregs[rt][1];
+                    self.machine.ram[off..off + 8]
+                        .copy_from_slice(&lo.to_le_bytes());
+                    self.machine.ram[off2..off2 + 8]
+                        .copy_from_slice(&hi.to_le_bytes());
+                } else {
+                    // T782 Build 6: single 8/4/2/1-byte case via the
+                    // paged helper.
+                    let v = self.machine.cpu[0].qregs[rt][0];
+                    match self.write_va_paged(va, access, nbytes_qds, v) {
+                        Some(Ok(())) => {}
+                        Some(Err(reason)) => return Some(Err(reason)),
+                        None => return None,
                     }
-                    8 => {
-                        let v = self.machine.cpu[0].qregs[rt][0];
-                        self.machine.ram[off..off + 8]
-                            .copy_from_slice(&v.to_le_bytes());
-                    }
-                    4 => {
-                        let v = self.machine.cpu[0].qregs[rt][0] as u32;
-                        self.machine.ram[off..off + 4]
-                            .copy_from_slice(&v.to_le_bytes());
-                    }
-                    2 => {
-                        let v = self.machine.cpu[0].qregs[rt][0] as u16;
-                        self.machine.ram[off..off + 2]
-                            .copy_from_slice(&v.to_le_bytes());
-                    }
-                    1 => {
-                        let v = self.machine.cpu[0].qregs[rt][0] as u8;
-                        self.machine.ram[off] = v;
-                    }
-                    _ => return None,
                 }
             }
             self.machine.cpu[0].pc = pc.wrapping_add(4);
@@ -13602,6 +13595,440 @@ mod tests {
         // sf==0 with opcode2 010111 is UNDEFINED: must still halt.
         let mut o = sp_test_orchestrator(pc, sp, 0x1ADC_5D49);
         assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    // ---- T782 Build 6 ----
+
+    /// Write a u64 at a physical address in the orchestrator's RAM.
+    fn b6_write_pa(o: &mut Orchestrator, pa: u64, v: u64) {
+        let s = (pa - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Write 32-bit words at a physical address in the orchestrator's RAM.
+    fn b6_write_words_pa(o: &mut Orchestrator, pa: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            let s = (pa + (i as u64) * 4 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Read a u64 from a physical address in the orchestrator's RAM.
+    fn b6_read_pa(o: &Orchestrator, pa: u64) -> u64 {
+        let s = (pa - RAM_BASE) as usize;
+        u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap())
+    }
+
+    /// T782 Build 6: MMU-on orchestrator for cross-page tests.
+    /// Page tables (39-bit, 4K granule): L1@RAM_BASE+0x10000,
+    /// L2@+0x11000, L3c@+0x12000, L3d@+0x13000. Code VA 0x1000 maps to
+    /// PA RAM_BASE+0x100000; data page A VA 0x400000 maps to PA
+    /// RAM_BASE+0x200000; data page B VA 0x401000 maps to PA
+    /// RAM_BASE+0x300000. TCR 39-bit (T0SZ=T1SZ=25, TG0=0/TG1=2 for
+    /// 4K, TBI0=0); SCTLR M=1; pstate EL1h (0x3C5). A sentinel
+    /// 0xDEADBEEFDEADBEEF sits at PA RAM_BASE+0x201000, the first
+    /// physical page after A: a flat (wrong-page) access straddling
+    /// 0x401000 would read/write it instead of page B.
+    fn b6_mmu_on_orchestrator() -> Orchestrator {
+        let mut o = Orchestrator::new();
+        let l1 = RAM_BASE + 0x10000;
+        let l2 = RAM_BASE + 0x11000;
+        let l3c = RAM_BASE + 0x12000;
+        let l3d = RAM_BASE + 0x13000;
+        let code_pa = RAM_BASE + 0x100000;
+        let pa_a = RAM_BASE + 0x200000;
+        let pa_b = RAM_BASE + 0x300000;
+        {
+            let m = o.machine_mut();
+            m.cpu[0].sysregs.sctlr_el1 = 1; // M=1
+            m.cpu[0].sysregs.tcr_el1 = 0x8019_0019; // T0SZ=25, T1SZ=25, TG0=0, TG1=2
+            m.cpu[0].sysregs.ttbr0_el1 = l1;
+            m.cpu[0].pstate = 0x3C5; // EL1h
+            m.cpu[0].pc = 0x1000;
+        }
+        let page = |pa: u64| (pa & !0xFFF) | 0b11; // AP=00 (EL1 RW), UXN=PXN=0
+        let table = |pa: u64| (pa & !0xFFF) | 0b11;
+        b6_write_pa(&mut o, l1, table(l2)); // L1[0] -> L2
+        b6_write_pa(&mut o, l2, table(l3c)); // L2[0] -> L3c
+        b6_write_pa(&mut o, l2 + 2 * 8, table(l3d)); // L2[2] -> L3d
+        b6_write_pa(&mut o, l3c + 1 * 8, page(code_pa)); // L3c[1] = code
+        b6_write_pa(&mut o, l3d, page(pa_a)); // L3d[0] = A
+        b6_write_pa(&mut o, l3d + 8, page(pa_b)); // L3d[1] = B
+        b6_write_pa(&mut o, RAM_BASE + 0x201000, 0xDEAD_BEEF_DEAD_BEEF);
+        o
+    }
+
+    #[test]
+    fn test_crc32_family() {
+        // T782 Build 6: all 8 CRC32 variants (CRC32{B,H,W,X} +
+        // CRC32C{B,H,W,X}). Words are `crc32{variant} w9, w10, x28`
+        // (assembler-verified). Rm carries garbage in the high bits
+        // to prove masking (B: low byte only, H: low 16, W: low 32;
+        // X has no spare bits). Vectors (acc, data-bytes, expected)
+        // from the independent Python reference (b6-scratch/crc_ref.py),
+        // anchored on the published check values; the data hex is the
+        // byte sequence left-to-right and Rm holds it little-endian.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        // (word, rm, acc, expected)
+        let cases: &[(u32, u64, u32, u32)] = &[
+            // CRC32B
+            (0x1ADC_4149, 0xFFFF_FFFF_FFFF_FF00, 0x00000000, 0x00000000),
+            (0x1ADC_4149, 0xFFFF_FFFF_FFFF_FF31, 0xFFFFFFFF, 0x7C231048),
+            (0x1ADC_4149, 0xFFFF_FFFF_FFFF_FFAB, 0x12345678, 0x1FC8B738),
+            // CRC32H
+            (0x1ADC_4549, 0xFFFF_FFFF_FFFF_1234, 0x00000000, 0x489382BF),
+            (0x1ADC_4549, 0xFFFF_FFFF_FFFF_3231, 0xFFFFFFFF, 0xB0ACBB32),
+            (0x1ADC_4549, 0xFFFF_FFFF_FFFF_BEEF, 0x12345678, 0x90D164A3),
+            // CRC32W
+            (0x1ADC_4949, 0xFFFF_FFFF_1234_5678, 0x00000000, 0x8E2958CE),
+            (0x1ADC_4949, 0xFFFF_FFFF_3433_3231, 0xFFFFFFFF, 0x641C1F5C),
+            (0x1ADC_4949, 0xFFFF_FFFF_DEAD_BEEF, 0x12345678, 0xB537E7CD),
+            // CRC32X
+            (0x9ADC_4D49, 0x00000000_00000000, 0x00000000, 0x00000000),
+            (0x9ADC_4D49, 0x3837_3635_3433_3231, 0xFFFFFFFF, 0x651F2550),
+            (0x9ADC_4D49, 0xDEAD_BEEF_CAFE_BABE, 0x12345678, 0x4A21349A),
+            // CRC32CB
+            (0x1ADC_5149, 0xFFFF_FFFF_FFFF_FF00, 0x00000000, 0x00000000),
+            (0x1ADC_5149, 0xFFFF_FFFF_FFFF_FF31, 0xFFFFFFFF, 0x6F0A661C),
+            (0x1ADC_5149, 0xFFFF_FFFF_FFFF_FFAB, 0x12345678, 0xC0912609),
+            // CRC32CH
+            (0x1ADC_5549, 0xFFFF_FFFF_FFFF_1234, 0x00000000, 0xFFA1C4C7),
+            (0x1ADC_5549, 0xFFFF_FFFF_FFFF_3231, 0xFFFFFFFF, 0x8CAA3B9F),
+            (0x1ADC_5549, 0xFFFF_FFFF_FFFF_BEEF, 0x12345678, 0xD78220DC),
+            // CRC32CW
+            (0x1ADC_5949, 0xFFFF_FFFF_1234_5678, 0x00000000, 0xFA745634),
+            (0x1ADC_5949, 0xFFFF_FFFF_3433_3231, 0xFFFFFFFF, 0x09C50B11),
+            (0x1ADC_5949, 0xFFFF_FFFF_DEAD_BEEF, 0x12345678, 0xF3ED4B20),
+            // CRC32CX
+            (0x9ADC_5D49, 0x3837_3635_3433_3231, 0xFFFFFFFF, 0x9F787F65),
+            (0x9ADC_5D49, 0xFFFF_FFFF_FFFF_FFFF, 0x00000000, 0xC44FF94D),
+            (0x9ADC_5D49, 0xDEAD_BEEF_CAFE_BABE, 0x12345678, 0x77820B81),
+        ];
+        for &(word, rm, acc, expected) in cases {
+            let mut o = sp_test_orchestrator(pc, sp, word);
+            o.machine_mut().cpu[0].regs[10] = acc as u64;
+            o.machine_mut().cpu[0].regs[28] = rm;
+            assert_eq!(o.step_vcpu(), StepOutcome::Continue, "crc32 word {word:#010x}");
+            assert_eq!(o.machine().cpu[0].regs[9], expected as u64, "crc32 word {word:#010x}");
+            assert_eq!(o.machine().cpu[0].pc, pc + 4, "crc32 word {word:#010x}");
+        }
+        // Negatives: sf==1 with B/H/W is UNDEFINED, sf==0 with X is
+        // UNDEFINED; both must still halt.
+        let mut o = sp_test_orchestrator(pc, sp, 0x9ADC_4149); // crc32b, sf==1
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        let mut o = sp_test_orchestrator(pc, sp, 0x1ADC_4D49); // crc32x, sf==0
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn test_trn1_trn2() {
+        // T782 Build 6: TRN1/TRN2 lane parity (ARM ARM AdvSIMD TRN:
+        // TRN1 takes the even lanes of BOTH Vn and Vm; TRN2 the odd
+        // lanes of both). The old code took the odd lanes of Vm for
+        // TRN1 and the even lanes of Vm for TRN2 (inverted).
+        let pc = T781B_CODE;
+        let sp = T781B_USP;
+        // TRN1 .4s: v1=[0,1,2,3], v2=[10,11,12,13] -> [0,10,2,12].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4E82_2820);
+        o.machine_mut().cpu[0].qregs[1] = [0x00000001_00000000, 0x00000003_00000002];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000000B_0000000A, 0x0000000D_0000000C];
+        t781b_step(&mut o); // trn1 v0.4s, v1.4s, v2.4s
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000000A_00000000, 0x0000000C_00000002]
+        );
+        // TRN2 .4s: same inputs -> [1,11,3,13].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4E82_6820);
+        o.machine_mut().cpu[0].qregs[1] = [0x00000001_00000000, 0x00000003_00000002];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000000B_0000000A, 0x0000000D_0000000C];
+        t781b_step(&mut o); // trn2 v0.4s, v1.4s, v2.4s
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000000B_00000001, 0x0000000D_00000003]
+        );
+        // TRN1 .2d: v9=[A0,A1], v10=[B0,B1] -> [A0,B0].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ECA_2929);
+        o.machine_mut().cpu[0].qregs[9] = [0x11111111_11111111, 0x22222222_22222222];
+        o.machine_mut().cpu[0].qregs[10] = [0x33333333_33333333, 0x44444444_44444444];
+        t781b_step(&mut o); // trn1 v9.2d, v9.2d, v10.2d
+        assert_eq!(
+            o.machine().cpu[0].qregs[9],
+            [0x11111111_11111111, 0x33333333_33333333]
+        );
+        // TRN2 .8h: v0 lanes 0..7, v1 lanes 10..17 -> [1,11,3,13,5,15,7,17].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4E41_6800);
+        o.machine_mut().cpu[0].qregs[0] = [0x00030002_00010000, 0x00070006_00050004];
+        o.machine_mut().cpu[0].qregs[1] = [0x000D000C_000B000A, 0x00110010_000F000E];
+        t781b_step(&mut o); // trn2 v0.8h, v0.8h, v1.8h
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x000D0003_000B0001, 0x00110007_000F0005]
+        );
+    }
+
+    #[test]
+    fn b6_crosspage_ldr_x_sp() {
+        // T782 Build 6: `ldr x0, [sp]` (§7 unsigned-immediate) with SP
+        // 4 bytes below the 4K boundary: the 8-byte load straddles into
+        // page B. The old flat slice read the second half from the
+        // physical page after A (the sentinel), not from B.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF940_03E0]); // ldr x0, [sp]
+        o.machine_mut().cpu[0].sp = 0x400FFC;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+
+    #[test]
+    fn b6_crosspage_str_x_sp() {
+        // T782 Build 6: `str x0, [sp]` (§7 unsigned-immediate), same
+        // straddling geometry as the load: the high half must land in
+        // page B, and the sentinel must stay untouched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF900_03E0]); // str x0, [sp]
+        o.machine_mut().cpu[0].sp = 0x400FFC;
+        o.machine_mut().cpu[0].regs[0] = 0xAAAA_BBBB_CCCC_DDDD;
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_00000000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x00000000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_ldur_x_sp() {
+        // T782 Build 6: `ldur x0, [sp]` (§7 unscaled/pre-post-index),
+        // straddling at SP=0x400FFC.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF840_03E0]); // ldur x0, [sp]
+        o.machine_mut().cpu[0].sp = 0x400FFC;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_ldur_x() {
+        // T782 Build 6: `ldur x0, [x1]` (§20, non-SP base), straddling
+        // at x1=0x400FFC.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF840_0020]); // ldur x0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_ldr_reg() {
+        // T782 Build 6: `ldr x0, [x1, x2]` (§23, register offset),
+        // x1=0x400000 + x2=0xFFC = 0x400FFC, straddling.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xF862_6820]); // ldr x0, [x1, x2]
+        o.machine_mut().cpu[0].regs[1] = 0x400000;
+        o.machine_mut().cpu[0].regs[2] = 0xFFC;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2222_2222_1111_1111);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_ldrh_reg() {
+        // T782 Build 6: `ldrh w0, [x1, x2]` (§8, register offset),
+        // x1=0x400000 + x2=0xFFF = 0x400FFF: the 2-byte load takes its
+        // low byte from the end of A (0xAA) and its high byte from the
+        // start of B (0xBB). A flat read would take the high byte from
+        // the sentinel (0xEF).
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0xAA00_0000_0000_0000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_000000BB);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x7862_6820]); // ldrh w0, [x1, x2]
+        o.machine_mut().cpu[0].regs[1] = 0x400000;
+        o.machine_mut().cpu[0].regs[2] = 0xFFF;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0xBBAA);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_strh_reg() {
+        // T782 Build 6: `strh w0, [x1, x2]` (§8), same geometry as
+        // the ldrh test: the low byte must land at the end of A and
+        // the high byte at the start of B, sentinel untouched.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0x7822_6820]); // strh w0, [x1, x2]
+        o.machine_mut().cpu[0].regs[0] = 0xCCDD;
+        o.machine_mut().cpu[0].regs[1] = 0x400000;
+        o.machine_mut().cpu[0].regs[2] = 0xFFF;
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xDD00_0000_0000_0000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x00000000_000000CC);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_stp_ldp_sp() {
+        // T782 Build 6: `stp x1, x2, [sp]` / `ldp x1, x2, [sp]` (§7
+        // pair) with SP=0x400FFC: the FIRST half straddles (low 4
+        // bytes in A, high 4 in B) and the second half sits in B.
+        // SP=0x400FF8 would put the halves in different pages without
+        // straddling either, so it cannot discriminate the fix;
+        // 0x400FFC is the discriminating case (a flat first half
+        // would clobber the sentinel at PA RAM_BASE+0x201000).
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(
+            &mut o,
+            RAM_BASE + 0x100000,
+            &[0xA900_0BE1, 0xA940_0BE1],
+        ); // stp x1, x2, [sp]; ldp x1, x2, [sp]
+        o.machine_mut().cpu[0].sp = 0x400FFC;
+        o.machine_mut().cpu[0].regs[1] = 0x1111_1111_1111_1111;
+        o.machine_mut().cpu[0].regs[2] = 0x2222_2222_2222_2222;
+        t781b_step(&mut o); // stp
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x1111_1111_00000000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x2222_2222_1111_1111);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        // Clobber the registers, then load the pair back.
+        o.machine_mut().cpu[0].regs[1] = 0;
+        o.machine_mut().cpu[0].regs[2] = 0;
+        t781b_step(&mut o); // ldp
+        assert_eq!(o.machine().cpu[0].regs[1], 0x1111_1111_1111_1111);
+        assert_eq!(o.machine().cpu[0].regs[2], 0x2222_2222_2222_2222);
+        assert_eq!(o.machine().cpu[0].pc, 0x1008);
+    }
+
+    #[test]
+    fn b6_crosspage_ldr_d() {
+        // T782 Build 6: `ldr d0, [x1]` (§24d Q/D/S, 8-byte single
+        // case) straddling at x1=0x400FFC. LDR D zeroes the top 64.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xFD40_0020]); // ldr d0, [x1]
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x2222_2222_1111_1111, 0]
+        );
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_crosspage_str_d() {
+        // T782 Build 6: `str d0, [x1]` (§24d), same geometry as the
+        // ldr_d test.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xFD00_0020]); // str d0, [x1]
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAA_BBBB_CCCC_DDDD, 0];
+        o.machine_mut().cpu[0].regs[1] = 0x400FFC;
+        t781b_step(&mut o);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_00000000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x00000000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, 0x1004);
+    }
+
+    #[test]
+    fn b6_paged_helpers_straddle() {
+        // T782 Build 6: read_va_paged / write_va_paged split a
+        // straddling access at the 4K boundary (and take the fast path
+        // when it fits in one page). Also covers the None (outside
+        // RAM) and Err (unmapped) outcomes.
+        let mut o = b6_mmu_on_orchestrator();
+        b6_write_pa(&mut o, RAM_BASE + 0x200FF8, 0x11111111_00000000);
+        b6_write_pa(&mut o, RAM_BASE + 0x300000, 0x00000000_22222222);
+        // Straddling 8-byte read.
+        assert_eq!(
+            o.read_va_paged(0x400FFC, Access::Read, 8),
+            Some(Ok(0x2222_2222_1111_1111))
+        );
+        // Straddling 8-byte write.
+        assert_eq!(
+            o.write_va_paged(0x400FFC, Access::Write, 8, 0xAAAA_BBBB_CCCC_DDDD),
+            Some(Ok(()))
+        );
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0xCCCC_DDDD_00000000);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x00000000_AAAA_BBBB);
+        assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
+        // Non-straddling (fast path) read.
+        b6_write_pa(&mut o, RAM_BASE + 0x200000, 0x0123_4567_89AB_CDEF);
+        assert_eq!(
+            o.read_va_paged(0x400000, Access::Read, 8),
+            Some(Ok(0x0123_4567_89AB_CDEF))
+        );
+        // Unmapped VA -> translation fault (Err, not None).
+        assert!(matches!(
+            o.read_va_paged(0x403000, Access::Read, 4),
+            Some(Err(_))
+        ));
+        // VA mapped outside RAM -> None (WASM path handles MMIO).
+        // Map L3d[2] (VA 0x402000) to PA 0x10000000 (a device address).
+        b6_write_pa(&mut o, RAM_BASE + 0x13000 + 2 * 8, (0x10000000u64 & !0xFFF) | 0b11);
+        assert_eq!(o.read_va_paged(0x402000, Access::Read, 4), None);
+        assert_eq!(
+            o.write_va_paged(0x402000, Access::Write, 4, 0x12345678),
+            None
+        );
+    }
+
+    #[test]
+    fn b6_tlb_tagged_same_entry() {
+        // T782 Build 6: a tagged pointer and its untagged alias share
+        // one TLB entry (canonical_va in tlb_lookup_in /
+        // tlb_insert_in). Live TCR 0x0040_0030_b559_3519 (TBI0=1,
+        // TBI1=0, 39-bit); the live Scudo FAR was 0x0200007e24f08780.
+        let sysregs = v01_sysregs();
+        let untagged = 0x0000_007e_24f0_8780u64;
+        let tagged = 0x0200_007e_24f0_8780u64;
+        let pa = RAM_BASE + 0x200000;
+        // Insert untagged, look up tagged.
+        let tlb = std::cell::RefCell::new(SoftTlb::default());
+        tlb_insert_in(&tlb, &sysregs, untagged, pa, Access::Read, El::El1);
+        assert_eq!(
+            tlb_lookup_in(&tlb, &sysregs, tagged, Access::Read, El::El1),
+            Some(pa | (tagged & 0xFFF))
+        );
+        // Insert tagged, look up untagged (reverse direction).
+        let tlb2 = std::cell::RefCell::new(SoftTlb::default());
+        tlb_insert_in(&tlb2, &sysregs, tagged, pa, Access::Read, El::El1);
+        assert_eq!(
+            tlb_lookup_in(&tlb2, &sysregs, untagged, Access::Read, El::El1),
+            Some(pa | (untagged & 0xFFF))
+        );
+    }
+
+    #[test]
+    fn b6_clear_halt_rearms() {
+        // T782 Build 6: clear_halt() re-arms a halted orchestrator
+        // (the Build 5 resume bug: a post-halt snapshot's latched halt
+        // made step_vcpu return Halted with 0 new steps).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        // sf==0 with sz==0b11 (X) is UNDEFINED: must halt.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1ADC_4D49);
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        assert!(o.halted().is_some());
+        assert_eq!(o.machine().cpu[0].pc, pc);
+        o.clear_halt();
+        assert_eq!(o.halted(), None);
+        // Overwrite the halt word with a NOP and step: it must Continue.
+        t781b_write_words(&mut o, pc, &[0xD503_201F]);
+        assert_eq!(o.step_vcpu(), StepOutcome::Continue);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        assert_eq!(o.halted(), None);
     }
 
     #[test]
