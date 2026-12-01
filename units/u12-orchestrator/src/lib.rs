@@ -1263,6 +1263,14 @@ impl Orchestrator {
         self.halted.as_ref()
     }
 
+    /// Clear a latched halt so the next word can be stepped (opcode
+    /// census, T782 Step 1c: one orchestrator steps thousands of words;
+    /// a halt is per-word state, not machine death). Does NOT reset
+    /// registers, PC, or RAM: the caller re-seeds those per word.
+    pub fn clear_halt(&mut self) {
+        self.halted = None;
+    }
+
     /// Number of vCPU blocks executed.
     pub fn steps(&self) -> u64 {
         self.steps
@@ -4903,8 +4911,9 @@ fn t768_classify(word: u32) -> usize {
         }
 
         // T781c: AdvSIMD + scalar FP batch (fp_simd.rs, expert #33/#34).
-        // ONE module behind ONE guard; runs before §24 so the MOVI
-        // extensions and §5 collision forms win over the §24c/§24d masks.
+        // ONE module behind ONE guard; runs before §24 so the modified-
+        // immediate family and §5 collision forms win over the §24d mask
+        // (§24c MOVI removed as subsumed by fp_mod_imm, T782 Step 1c).
         // A `None` here falls through to §24 / U1 exactly as before.
         if fp_simd::is_fp_simd_word(word) {
             if let Some(r) = self.fp_simd_exec(word, pc) {
@@ -5024,88 +5033,11 @@ fn t768_classify(word: u32) -> usize {
             self.machine.cpu[0].pc = pc.wrapping_add(4);
             return Some(Ok(()));
         }
-        // 24c. T781b: MOVI (vector, modified immediate) — the second NEON
-        // word glibc-static /init executes (`movi v31.4s, #0` in
-        // __tunables_init). Encoding (assembler-verified): (word &
-        // 0xFF000C00) == 0x4F000400 pins bits[31:24]=0x4F, bits[11:10]=01;
-        // imm8 = (bits[18:16] << 5) | bits[9:5]; cmode = bits[15:12].
-        // ORR/BIC immediate are excluded by construction: ORR uses odd
-        // cmode (0x1/0x3/0x5/0x7 for .4s, 0x9 for .8h) and BIC lives in
-        // the 0x6F top byte, so only even cmode is claimed here — cmode
-        // 0x9 (.8h lsl#8, ambiguous with ORR .8h) is NOT claimed.
-        // cmode 0xE=.16b (byte replicated), 0x8=.8h (halfword), 0x0/2/4/6
-        // =.4s lsl #0/8/16/24, 0xC/D=.4s MSL #8/#16. The .2d form
-        // (0x6F, cmode 0xE) only encodes #0 (assembler rejects nonzero),
-        // so it is claimed only with imm==0.
-        if (word & 0xFF00_0C00) == 0x4F00_0400 {
-            let cmode = (word >> 12) & 0xF;
-            let imm = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
-            let rd = (word & 0x1F) as usize;
-            let v: u128 = match cmode {
-                0xE => {
-                    // .16b: byte replicated 16x.
-                    let b = imm as u128;
-                    let mut v: u128 = 0;
-                    for _ in 0..16 {
-                        v = (v << 8) | b;
-                    }
-                    v
-                }
-                0x8 => {
-                    // .8h: halfword replicated 8x.
-                    let h = imm as u128;
-                    let mut v: u128 = 0;
-                    for _ in 0..8 {
-                        v = (v << 16) | h;
-                    }
-                    v
-                }
-                0x0 | 0x2 | 0x4 | 0x6 => {
-                    // .4s lsl #0/8/16/24.
-                    let shift = (cmode >> 1) * 8;
-                    let lane = (imm as u128) << shift;
-                    let mut v: u128 = 0;
-                    for _ in 0..4 {
-                        v = (v << 32) | lane;
-                    }
-                    v
-                }
-                0xC => {
-                    // .4s MSL #8: (imm << 8) | 0xFF per lane.
-                    let lane = (((imm as u128) << 8) | 0xFF) as u128;
-                    let mut v: u128 = 0;
-                    for _ in 0..4 {
-                        v = (v << 32) | lane;
-                    }
-                    v
-                }
-                0xD => {
-                    // .4s MSL #16: (imm << 16) | 0xFFFF per lane.
-                    let lane = (((imm as u128) << 16) | 0xFFFF) as u128;
-                    let mut v: u128 = 0;
-                    for _ in 0..4 {
-                        v = (v << 32) | lane;
-                    }
-                    v
-                }
-                _ => return None,
-            };
-            self.machine.cpu[0].qregs[rd][0] = v as u64;
-            self.machine.cpu[0].qregs[rd][1] = (v >> 64) as u64;
-            self.machine.cpu[0].pc = pc.wrapping_add(4);
-            return Some(Ok(()));
-        }
-        if (word & 0xFF00_FC00) == 0x6F00_E400 {
-            // MOVI .2d, #0 only (nonzero imm is assembler-invalid).
-            let imm = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
-            if imm != 0 {
-                return None;
-            }
-            let rd = (word & 0x1F) as usize;
-            self.machine.cpu[0].qregs[rd] = [0, 0];
-            self.machine.cpu[0].pc = pc.wrapping_add(4);
-            return Some(Ok(()));
-        }
+        // 24c. REMOVED (T782 Step 1c, expert #38): the MOVI arms lived
+        // here; the whole modified-immediate family (MOVI/MVNI/ORR/BIC/
+        // FMOV) now lives in fp_simd.rs fp_mod_imm behind the ONE guard
+        // above, via the shared AdvSIMDExpandImm helper. §24c's masks
+        // were subsumed (they claimed only even-cmode MOVI + .2d #0).
         // 24d. T781b: LDR/LDUR/STR/STUR Q/D/S — __libc_setup_tls's
         // `ldr q31, [x0, #32]` and the memset small path's S stores.
         // T782 Step 1b: LDUR/STUR B/H added (unscaled only; unsigned
@@ -10238,6 +10170,158 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn t782_step1c_mod_imm_family() {
+        // T782 Step 1c (expert #38): the AdvSIMD modified-immediate
+        // family via the shared AdvSIMDExpandImm helper. Every word is
+        // assembler ground truth (probes 1c/1c3/1c4/1c5). qregs are
+        // [lo, hi].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6F00_041F);
+        t781b_step(&mut o); // mvni v31.4s, #0x0 -> all ones
+        assert_eq!(o.machine().cpu[0].qregs[31], [u64::MAX; 2]);
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x6F00_8640]); // mvni v0.8h, #0x12
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFED_FFED_FFED_FFED; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x6F00_4640]); // mvni v0.4s, #0x12 lsl #16
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFED_FFFF_FFED_FFFF; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x2F00_C640]); // mvni v0.2s, #0x12 msl #8
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_ED00_FFFF_ED00, 0]
+        );
+        o.machine_mut().cpu[0].qregs[0] = [0xFF00_FF00_FF00_FF00; 2];
+        t781b_write_words(&mut o, T781B_CODE + 16, &[0x4F00_1640]); // orr v0.4s, #0x12
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFF00_FF12_FF00_FF12; 2]
+        );
+        o.machine_mut().cpu[0].qregs[0] = [u64::MAX; 2];
+        t781b_write_words(&mut o, T781B_CODE + 20, &[0x6F00_1640]); // bic v0.4s, #0x12
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFED_FFFF_FFED; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 24, &[0x4F03_F600]); // fmov v0.4s, #1.0
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x3F80_0000_3F80_0000; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 28, &[0x6F03_F400]); // fmov v0.2d, #0.5
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x3FE0_0000_0000_0000; 2]
+        );
+        t781b_write_words(&mut o, T781B_CODE + 32, &[0x0F03_FE00]); // fmov v0.4h, #1.0
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x3C00_3C00_3C00_3C00, 0]
+        );
+        // Negatives (fresh orchestrators, must Halt): FMOV .1d does not
+        // exist; FMOV-H with op=1 is undefined.
+        for word in [0x2F03_F600u32, 0x6F03_FE00] {
+            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
+            let outcome = o.step_vcpu();
+            assert!(
+                matches!(outcome, StepOutcome::Halted(_)),
+                "unallocated mod-imm {word:#010x} must halt, got: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t782_step1c_bit() {
+        // T782 Step 1c: BIT (bit v2.16b, v3.16b, v4.16b, sweep word
+        // 0x6ea41c62 in strrchr). Rd = (Vn & Vm) | (Rd_old & ~Vm).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6EA4_1C62);
+        o.machine_mut().cpu[0].qregs[3] = [0xFF00_FF00_FF00_FF00, 0x0F0F_0F0F_0F0F_0F0F];
+        o.machine_mut().cpu[0].qregs[4] = [0x3333_3333_3333_3333; 2];
+        o.machine_mut().cpu[0].qregs[2] = [0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [0xBB88_BB88_BB88_BB88, 0x4747_4747_4747_4747]
+        );
+        // Q=0 spot check: bit v0.8b, v1.8b, v2.8b.
+        o.machine_mut().cpu[0].qregs[1] = [0xFF00_FF00_FF00_FF00, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x3333_3333_3333_3333, 0];
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAA_AAAA_AAAA_AAAA, 0];
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x2EA2_1C20]);
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xBB88_BB88_BB88_BB88, 0]
+        );
+        // Negatives: BSL / BIF / ORN share the opcode but are NOT
+        // claimed; they must still halt loud.
+        for word in [0x6E64_1C62u32, 0x6EE4_1C62, 0x4EE4_1C62] {
+            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
+            let outcome = o.step_vcpu();
+            assert!(
+                matches!(outcome, StepOutcome::Halted(_)),
+                "unclaimed logic {word:#010x} must halt, got: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t782_step1c_addp() {
+        // T782 Step 1c: ADDP (vector). Sweep words 0x4e22bc20 /
+        // 0x4e20bc00 (__strlen_asimd). Low half = Vn pair sums, high
+        // half = Vm pair sums; sums wrap at the element size.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E22_BC20);
+        o.machine_mut().cpu[0].qregs[1] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        o.machine_mut().cpu[0].qregs[2] = [0x0102_0304_0506_0708, 0x090A_0B0C_0D0E_0F10];
+        t781b_step(&mut o); // addp v0.16b, v1.16b, v2.16b
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1F1B_1713_0F0B_0703, 0x1317_1B1F_0307_0B0F]
+        );
+        // Re-seed v0 with the v1 pattern: addp v0,v0,v0 then pairs v0
+        // with itself, giving the same halves as the first addp.
+        o.machine_mut().cpu[0].qregs[0] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x4E20_BC00]); // addp v0.16b, v0.16b, v0.16b
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x1F1B_1713_0F0B_0703; 2]
+        );
+        o.machine_mut().cpu[0].qregs[1] = [3, 4];
+        o.machine_mut().cpu[0].qregs[2] = [5, 6];
+        t781b_write_words(&mut o, T781B_CODE + 8, &[0x4EE2_BC20]); // addp v0.2d, v1.2d, v2.2d
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [7, 11]);
+        // Re-seed v1/v2 (the .2d step above overwrote them with [3,4]/[5,6]).
+        o.machine_mut().cpu[0].qregs[1] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        o.machine_mut().cpu[0].qregs[2] = [0x0102_0304_0506_0708, 0x090A_0B0C_0D0E_0F10];
+        t781b_write_words(&mut o, T781B_CODE + 12, &[0x0E22_BC20]); // addp v0.8b, v1.8b, v2.8b
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0307_0B0F_0F0B_0703, 0]
+        );
+        // Negative: scalar ADDP (top 0x5E) is a different class and is
+        // not claimed here; it must halt.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5EF1_B820);
+        let outcome = o.step_vcpu();
+        assert!(
+            matches!(outcome, StepOutcome::Halted(_)),
+            "scalar addp must halt, got: {outcome:?}"
+        );
+    }
+
     fn t781c_v15_scalar_fp_arithmetic() {
         // V15: scalar FP arithmetic (spec §7 vectors). NZCV is read
         // from the top nibble of pstate (N=8,Z=4,C=2,V=1).
@@ -10372,14 +10456,14 @@ mod tests {
         assert!(is_fp_simd_word(0x4E01_0C20)); // DUP-general is class-level
         assert!(!is_fp_simd_word(0x8B02_0020)); // add x0, x1, x2
         // mvni v0.2s, #0x12 (0x2F00_0640) IS class-level claimed by the
-        // deliberately broad shift-imm/MOVI guard, but fp_simd_exec
-        // declines it (no matching MOVI arm) — the step below must Halt.
+        // deliberately broad shift-imm/MOVI guard, and fp_mod_imm now
+        // implements it (T782 Step 1c): the step below must EXECUTE.
         assert!(is_fp_simd_word(0x2F00_0640));
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4E01_0C20);
         o.machine_mut().cpu[0].regs[1] = 0x5A;
         t781b_step(&mut o); // dup v0.16b, w1 (via §24)
         assert_eq!(o.machine().cpu[0].qregs[0], [0x5A5A_5A5A_5A5A_5A5A; 2]);
-        t781b_write_words(&mut o, T781B_CODE + 4, &[0x4F00_041F]); // movi v31.4s, #0 (via §24c)
+        t781b_write_words(&mut o, T781B_CODE + 4, &[0x4F00_041F]); // movi v31.4s, #0 (via fp_mod_imm)
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].qregs[31], [0, 0]);
         let dst = RAM_BASE + 0x9000;
@@ -10402,12 +10486,13 @@ mod tests {
         t781b_write_words(&mut o, T781B_CODE + 12, &[0x8B02_0020]); // add x0, x1, x2
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].regs[0], 12);
-        // MVNI (Tier 2, unimplemented) halts instead of mis-executing.
+        // MVNI (Tier 2, now implemented in fp_mod_imm, T782 Step 1c):
+        // mvni v0.2s, #0x12 -> NOT(0x0000001200000012) = 0xFFFFFFEDFFFFFFED.
         let mut o2 = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2F00_0640);
-        let outcome = o2.step_vcpu();
-        assert!(
-            matches!(outcome, StepOutcome::Halted(_)),
-            "MVNI must halt, got: {outcome:?}"
+        t781b_step(&mut o2);
+        assert_eq!(
+            o2.machine().cpu[0].qregs[0],
+            [0xFFFF_FFED_FFFF_FFED, 0]
         );
         assert_eq!(o.halted(), None);
     }

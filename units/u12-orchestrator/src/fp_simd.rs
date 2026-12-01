@@ -298,6 +298,153 @@ fn fp_expand_imm(imm8: u32, is_double: bool) -> u64 {
     }
 }
 
+/// FP16 immediate expansion (ARM ARM VFPExpandImm, half precision):
+/// same u = UInt(NOT(b):c:d) as f32/f64; exp field = 12+u,
+/// frac = efgh<<6. Verified against 8 assembler pairs (fmov v.4h
+/// #1.0, #0.5, #2.0, #4.0, #-1.0, #0.25, #1.5, #-2.5).
+#[inline]
+fn fp_expand_imm16(imm8: u32) -> u16 {
+    let a = (imm8 >> 7) & 1;
+    let b = (imm8 >> 6) & 1;
+    let c = (imm8 >> 5) & 1;
+    let d = (imm8 >> 4) & 1;
+    let efgh = imm8 & 0xF;
+    let u = ((!b & 1) << 2) | (c << 1) | d;
+    let exp: u16 = (12 + u) as u16;
+    ((a as u16) << 15) | (exp << 10) | ((efgh as u16) << 6)
+}
+
+/// Operation selected by the AdvSIMD modified-immediate decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModImmOp {
+    /// MOVI: write the expanded immediate.
+    Movi,
+    /// MVNI: write the bitwise NOT of the expanded immediate.
+    Mvni,
+    /// ORR (immediate): Rd |= expanded immediate.
+    Orr,
+    /// BIC (immediate): Rd &= !expanded immediate.
+    Bic,
+    /// FMOV (vector, immediate), f32 lanes.
+    Fmov32,
+    /// FMOV (vector, immediate), f64 lanes.
+    Fmov64,
+    /// FMOV (vector, immediate), f16 lanes.
+    Fmov16,
+}
+
+/// AdvSIMD modified-immediate expansion (ARM ARM AdvSIMDExpandImm), the
+/// ONE shared decoder for the whole family (T782 Step 1c, expert #38):
+/// MOVI / MVNI / ORR / BIC / FMOV (vector, immediate). Inputs are the raw
+/// fields: op = bit 29, cmode = bits 15:12, imm8, Q, and bit 11 (the
+/// FMOV-H selector). Returns (op, expanded 128-bit value) or None for
+/// unallocated forms. The integer expansion (MOVI/MVNI/ORR/BIC) replicates
+/// one lane (element size + shift/MSL from cmode) across the vector; the
+/// FP expansion (FMOV) replicates one FP immediate. The caller writes the
+/// value (MOVI/MVNI/FMOV), ORs it in (ORR), or ANDs its NOT in (BIC),
+/// using set_q128 (Q=1) or set_q64 (Q=0, upper zeroed).
+/// Unallocated and declined here (loud halt, never mis-executed):
+/// FMOV .1d (Q=0, op=1, bit11=0) does not exist (assembler rejects it);
+/// FMOV-H with op=1 (bit11=1) is undefined (objdump: .inst undefined).
+/// All words are assembler-verified (probes 1c/1c3/1c4/1c5).
+fn advsimd_expand_imm(
+    op: u32,
+    cmode: u32,
+    imm8: u32,
+    q: bool,
+    bit11: u32,
+) -> Option<(ModImmOp, u128)> {
+    if bit11 == 1 && cmode != 0xF {
+        return None; // bit11=1 only selects FMOV-H; otherwise unallocated.
+    }
+    if cmode == 0xF {
+        if bit11 == 1 {
+            // FMOV .4h/.8h (f16). op=1 with bit11=1 is undefined.
+            if op != 0 {
+                return None;
+            }
+            let h = fp_expand_imm16(imm8) as u128;
+            let n = if q { 8 } else { 4 };
+            let mut v: u128 = 0;
+            for _ in 0..n {
+                v = (v << 16) | h;
+            }
+            return Some((ModImmOp::Fmov16, v));
+        }
+        // FMOV .2s/.4s (f32, op=0) or .2d (f64, op=1, Q=1 only).
+        if op == 0 {
+            let w = fp_expand_imm(imm8, false) as u32 as u128;
+            let n = if q { 4 } else { 2 };
+            let mut v: u128 = 0;
+            for _ in 0..n {
+                v = (v << 32) | w;
+            }
+            return Some((ModImmOp::Fmov32, v));
+        }
+        if !q {
+            return None; // FMOV .1d does not exist.
+        }
+        let d = fp_expand_imm(imm8, true) as u128;
+        return Some((ModImmOp::Fmov64, d | (d << 64)));
+    }
+    if cmode == 0xE {
+        // .16b/.8b (op=0) or .2d/.1d (op=1, bit-expanded 64-bit).
+        if op == 0 {
+            let b = imm8 as u128;
+            let n = if q { 16 } else { 8 };
+            let mut v: u128 = 0;
+            for _ in 0..n {
+                v = (v << 8) | b;
+            }
+            return Some((ModImmOp::Movi, v));
+        }
+        let e = movi_expand_64(imm8) as u128;
+        return Some((ModImmOp::Movi, if q { e | (e << 64) } else { e }));
+    }
+    // Integer lane: (element size, shift, MSL?) from cmode; op + cmode
+    // parity select the operation (0xC/0xD are always MOVI/MVNI).
+    let (esz, shift, msl): (u32, u32, bool) = match cmode {
+        0x0 | 0x1 => (32, 0, false),
+        0x2 | 0x3 => (32, 8, false),
+        0x4 | 0x5 => (32, 16, false),
+        0x6 | 0x7 => (32, 24, false),
+        0x8 | 0x9 => (16, 0, false),
+        0xA | 0xB => (16, 8, false),
+        0xC => (32, 8, true),
+        0xD => (32, 16, true),
+        _ => return None,
+    };
+    let mop = match cmode {
+        0xC | 0xD => {
+            if op == 0 {
+                ModImmOp::Movi
+            } else {
+                ModImmOp::Mvni
+            }
+        }
+        _ => match (op, cmode & 1) {
+            (0, 0) => ModImmOp::Movi,
+            (1, 0) => ModImmOp::Mvni,
+            (0, 1) => ModImmOp::Orr,
+            (1, 1) => ModImmOp::Bic,
+            _ => return None,
+        },
+    };
+    let mask: u128 = if esz == 32 { 0xFFFF_FFFF } else { 0xFFFF };
+    let msl_mask: u128 = if msl { (1u128 << shift) - 1 } else { 0 };
+    let lane = (((imm8 as u128) << shift) | msl_mask) & mask;
+    let nlanes = if q { 128 / esz as usize } else { 64 / esz as usize };
+    let mut v: u128 = 0;
+    for _ in 0..nlanes {
+        v = (v << esz) | lane;
+    }
+    if mop == ModImmOp::Mvni {
+        let top: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+        v = (!v) & top;
+    }
+    Some((mop, v))
+}
+
 /// Set NZCV in pstate from an f32/f64 comparison: EQ (Z=1,C=1),
 /// LT (N=1), GT (C=1), unordered/NaN (C=1,V=1).
 fn fcmp_nzcv_lt_eq_gt_unordered(order: Option<core::cmp::Ordering>) -> u64 {
@@ -316,9 +463,11 @@ fn fcmp_nzcv_lt_eq_gt_unordered(order: Option<core::cmp::Ordering>) -> u64 {
 
 impl Orchestrator {
     pub fn fp_simd_exec(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
-        // MOVI extensions first: they overlap the §24c mask (which returns
-        // None for cmode 0xA and nonzero .2d instead of falling through).
-        if let Some(r) = self.fp_movi_ext(word, pc) {
+        // AdvSIMD modified immediate first: the whole MOVI/MVNI/ORR/BIC/
+        // FMOV family via the shared helper; it overlaps the old §24c
+        // mask (removed as subsumed) and the shift-imm class (immh==0
+        // discriminates: shift-imm declines here, mod-imm declines there).
+        if let Some(r) = self.fp_mod_imm(word, pc) {
             return Some(r);
         }
         // Scalar FP data-processing.
@@ -373,90 +522,65 @@ impl Orchestrator {
     }
 
     // ------------------------------------------------------------------
-    // MOVI extensions (§7 census: 155 forms).
+    // AdvSIMD modified immediate (T782 Step 1c, expert #38): the WHOLE
+    // family (MOVI/MVNI/ORR/BIC/FMOV vector-immediate) via the one shared
+    // AdvSIMDExpandImm helper. Replaces the old MOVI-only arms
+    // (fp_movi_ext); §24c's MOVI arm in lib.rs is removed as subsumed.
+    // Fail-closed: unallocated (op, cmode, Q, bit11) forms return None
+    // and halt loud via U1, never mis-executed.
     // ------------------------------------------------------------------
-    fn fp_movi_ext(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+    fn fp_mod_imm(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        // Full fixed-field check: bit31=0, bits[28:24]=01111 (the class),
+        // bit 23 = 0 and bits[22:19] = 0 (immh == 0: the MOVI/shift-imm
+        // discriminator; shift-imm has immh != 0 there), bit 10 = 1.
+        // Bit 11 is NOT pinned here: 0 for MOVI/MVNI/ORR/BIC/FMOV-S/D,
+        // 1 for FMOV-H; the helper rejects bit11=1 for cmode != 0xF.
+        if (word & 0x8000_0000) != 0 || (word >> 24) & 0x1F != 0x0F {
+            return None;
+        }
+        if (word >> 19) & 0x1F != 0 {
+            return None;
+        }
+        if (word >> 10) & 1 != 1 {
+            return None;
+        }
+        let q = (word >> 30) & 1 == 1;
+        let op = (word >> 29) & 1;
         let cmode = (word >> 12) & 0xF;
         let imm8 = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
+        let bit11 = (word >> 11) & 1;
         let rd = (word & 0x1F) as usize;
-        // Q=1 .8h, lsl #8 (cmode 0xA, top 0x4F). Assembler-verified:
-        // `movi v0.8h, #0x4, lsl #8` == 0x4f00a480.
-        if (word & 0xFF00_0C00) == 0x4F00_0400 && cmode == 0xA && (word >> 19) & 0xF == 0 {
-            let h = (imm8 as u128) << 8;
-            let mut v: u128 = 0;
-            for _ in 0..8 {
-                v = (v << 16) | h;
+        let (mop, value) = advsimd_expand_imm(op, cmode, imm8, q, bit11)?;
+        match mop {
+            ModImmOp::Movi | ModImmOp::Mvni | ModImmOp::Fmov32 | ModImmOp::Fmov64
+            | ModImmOp::Fmov16 => {
+                if q {
+                    self.set_q128(rd, value);
+                } else {
+                    self.set_q64(rd, value as u64);
+                }
             }
-            self.set_q128(rd, v);
-            self.advance_pc(pc);
-            return Some(Ok(()));
+            ModImmOp::Orr => {
+                let dmask: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+                let res = (self.q128(rd) & dmask) | value;
+                if q {
+                    self.set_q128(rd, res);
+                } else {
+                    self.set_q64(rd, res as u64);
+                }
+            }
+            ModImmOp::Bic => {
+                let dmask: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+                let res = (self.q128(rd) & dmask) & !value;
+                if q {
+                    self.set_q128(rd, res);
+                } else {
+                    self.set_q64(rd, res as u64);
+                }
+            }
         }
-        // Q=1 .2d, any immediate (top 0x6F, cmode 0xE). The §24 arm
-        // claims only imm==0; nonzero immediates bit-expand (§7: 25).
-        if (word & 0xFF00_FC00) == 0x6F00_E400 && (word >> 19) & 0xF == 0 {
-            let e = movi_expand_64(imm8) as u128;
-            self.set_q128(rd, e | (e << 64));
-            self.advance_pc(pc);
-            return Some(Ok(()));
-        }
-        // Q=0 D-form (top 0x0F): .8b/.4h/.2s, low 64 bits only, upper
-        // zeroed. cmode 0xE=.8b, 0x8=.4h, 0xA=.4h lsl#8, 0x0/2/4/6=.2s
-        // lsl #0/8/16/24, 0xC/D=.2s MSL #8/#16. bits[22:19]==0 is the
-        // MOVI/shift-imm discriminator (shift-imm has immh != 0 there;
-        // without it this arm claims SHRN, e.g. 0x0F0C8422 as MOVI .4h).
-        if (word & 0xFF00_0C00) == 0x0F00_0400 && (word >> 19) & 0xF == 0 {
-            let v64: u64 = match cmode {
-                0xE => {
-                    let b = imm8 as u64;
-                    let mut v = 0u64;
-                    for _ in 0..8 {
-                        v = (v << 8) | b;
-                    }
-                    v
-                }
-                0x8 => {
-                    let h = imm8 as u64;
-                    let mut v = 0u64;
-                    for _ in 0..4 {
-                        v = (v << 16) | h;
-                    }
-                    v
-                }
-                0xA => {
-                    let h = (imm8 as u64) << 8;
-                    let mut v = 0u64;
-                    for _ in 0..4 {
-                        v = (v << 16) | h;
-                    }
-                    v
-                }
-                0x0 | 0x2 | 0x4 | 0x6 => {
-                    let shift = (cmode >> 1) * 8;
-                    let lane = (imm8 as u64) << shift;
-                    lane | (lane << 32)
-                }
-                0xC => {
-                    let lane = (((imm8 as u64) << 8) | 0xFF) as u64;
-                    lane | (lane << 32)
-                }
-                0xD => {
-                    let lane = (((imm8 as u64) << 16) | 0xFFFF) as u64;
-                    lane | (lane << 32)
-                }
-                _ => return None,
-            };
-            self.set_q64(rd, v64);
-            self.advance_pc(pc);
-            return Some(Ok(()));
-        }
-        // movi d, #imm64 (top 0x2F, cmode 0xE). Top 0x2F with any other
-        // cmode is MVNI, never claimed here.
-        if (word & 0xFF00_FC00) == 0x2F00_E400 && (word >> 19) & 0xF == 0 {
-            self.set_q64(rd, movi_expand_64(imm8));
-            self.advance_pc(pc);
-            return Some(Ok(()));
-        }
-        None
+        self.advance_pc(pc);
+        Some(Ok(()))
     }
 
     // ------------------------------------------------------------------
@@ -846,6 +970,26 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // BIT (T782 Step 1c): U=1, size=2, bit21=1, opc5=0x03,
+        // bit10=1. Rd = (Vn & Vm) | (Rd_old & ~Vm): insert Vn where
+        // the Vm mask is 1, keep Rd elsewhere. Sweep word 0x6ea41c62
+        // (bit v2.16b, v3.16b, v4.16b, in strrchr). BSL (U=1,size=1),
+        // BIF (U=1,size=3) and ORN (U=0,size=3) share this opcode but
+        // are NOT claimed: they still halt loud.
+        if u == 1 && size == 2 && b21 == 1 && opc5 == 0x03 && b10 == 1 {
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let d = self.q128(rd) & dmask;
+            let res = ((a & b) | (d & !b)) & dmask;
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // Vector logic: bit21=1, opc5=0x03, bit10=1.
         // AND (U=0,size=0), BIC (U=0,size=1), ORR (U=0,size=2), EOR (U=1,size=0).
         if b21 == 1 && opc5 == 0x03 && b10 == 1 {
@@ -909,6 +1053,40 @@ impl Orchestrator {
                     let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
                     res = set_lane(res, esz, i, w as u64);
                 }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // ADDP (vector, T782 Step 1c): U=0, bit21=1, opc5=0x17,
+        // bit10=1. Pairwise add over BOTH sources: the low half of the
+        // result is Vn's adjacent-pair sums, the high half Vm's. ADDV
+        // (same opc5, b10==0, Rm==0b10001) is a different arm; the scalar
+        // ADDP (top 0x5E, bits[28:24]==11110) never reaches this class.
+        // Sweep words 0x4e22bc20 / 0x4e20bc00 (__strlen_asimd).
+        // esz==64 with Q==0 has no valid form (assembler rejects .1d).
+        if u == 0 && b21 == 1 && opc5 == 0x17 && b10 == 1 {
+            let esz = esize_of(size);
+            if esz == 64 && !q {
+                return None;
+            }
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let elements = nlanes / 2;
+            let mut res: u128 = 0;
+            for i in 0..elements {
+                let out = lane(a, esz, i * 2).wrapping_add(lane(a, esz, i * 2 + 1));
+                res = set_lane(res, esz, i, out);
+            }
+            for i in 0..elements {
+                let out = lane(b, esz, i * 2).wrapping_add(lane(b, esz, i * 2 + 1));
+                res = set_lane(res, esz, elements + i, out);
             }
             if q {
                 self.set_q128(rd, res);
