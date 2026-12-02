@@ -55,6 +55,16 @@ pub fn slot_irq(slot: u32) -> u32 {
     48 + slot
 }
 
+/// MMIO window covering all block slots (T783). The guest kernel probes
+/// every DTB-declared virtio-mmio node, so an in-tree DTB that declares
+/// slots 8-10 makes the kernel probe them even when no --blk device is
+/// attached. Unattached slots must read as 0 (T770 GPU-window precedent)
+/// instead of trapping the boot.
+pub fn blk_mmio_window() -> (u64, u64) {
+    let base = slot_base(BLK_FIRST_SLOT);
+    (base, base + ((BLK_LAST_SLOT - BLK_FIRST_SLOT + 1) as u64) * MMIO_SIZE)
+}
+
 // OASIS Virtio 1.2 §4.2.2 — virtio-MMIO register offsets (version 2).
 pub const MMIO_MAGIC: u64 = 0x000;
 pub const MMIO_VERSION: u64 = 0x004;
