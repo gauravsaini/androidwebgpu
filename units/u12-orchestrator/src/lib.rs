@@ -9982,6 +9982,562 @@ mod tests {
     }
 
     #[test]
+    fn t782b17_frint_vector_executes() {
+        // T782 B17: vector FRINT (two-reg-misc). Wall word first:
+        // frintm v2.2s, v2.2s = 0x0e219842 (faulting PC 0x7D533DB624
+        // at step 15,967,114,035). All words assembler-verified;
+        // expected values from b17-expected.py (hand + script).
+        // frintm [1.5, 2.5] -> floor [1.0, 2.0].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e21_9842);
+        o.machine_mut().cpu[0].qregs[2] = [0x4020_0000_3FC0_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x4000_0000_3F80_0000, 0]);
+        // frintp [1.5, -2.5] -> ceil [2.0, -2.0] (0x0ea18863).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0ea1_8863);
+        o.machine_mut().cpu[0].qregs[3] = [0xC020_0000_3FC0_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0xC000_0000_4000_0000, 0]);
+        // frinta [1.5, -2.5] -> away [2.0, -3.0] (0x2e218884).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e21_8884);
+        o.machine_mut().cpu[0].qregs[4] = [0xC020_0000_3FC0_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[4], [0xC040_0000_4000_0000, 0]);
+        // frintn [2.5, 3.5] -> ties-even [2.0, 4.0] (0x0e2188a5).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e21_88a5);
+        o.machine_mut().cpu[0].qregs[5] = [0x4060_0000_4020_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[5], [0x4080_0000_4000_0000, 0]);
+        // frintz [1.9, -1.9] -> trunc [1.0, -1.0] (0x0ea198c6).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0ea1_98c6);
+        o.machine_mut().cpu[0].qregs[6] = [0xBFF3_3333_3FF3_3333, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[6], [0xBF80_0000_3F80_0000, 0]);
+        // frintx .2d [2.5, 3.5] -> [2.0, 4.0] (0x6e6198e7).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e61_98e7);
+        o.machine_mut().cpu[0].qregs[7] = [0x4004_0000_0000_0000, 0x400C_0000_0000_0000];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[7],
+            [0x4000_0000_0000_0000, 0x4010_0000_0000_0000]
+        );
+        // frinti .4s [2.5, 3.5, 1.5, -0.5] -> [2.0, 4.0, 2.0, -0.0] (0x6ea19908).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6ea1_9908);
+        o.machine_mut().cpu[0].qregs[8] = [0x4060_0000_4020_0000, 0xBF00_0000_3FC0_0000];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[8],
+            [0x4080_0000_4000_0000, 0x8000_0000_4000_0000]
+        );
+    }
+
+    #[test]
+    fn t782b17_fp3_vector_executes() {
+        // T782 B17: vector FP three-same extension + two-reg-misc
+        // FSQRT/FRECPE/FCVTNU/NS. v1=[3.0,-1.0,5.0,0.5],
+        // v2=[2.0,2.0,5.0,-0.5] for the three-same ops.
+        let v1 = [0xBF80_0000_4040_0000, 0x3F00_0000_40A0_0000];
+        let v2 = [0x4000_0000_4000_0000, 0xBF00_0000_40A0_0000];
+        // fabd [1.0, 3.0, 0.0, 1.0] (0x6ea2d420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6ea2_d420);
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4040_0000_3F80_0000, 0x3F80_0000_0000_0000]);
+        // fmax [3.0, 2.0, 5.0, 0.5] (0x4e22f420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_f420);
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4000_0000_4040_0000, 0x3F00_0000_40A0_0000]);
+        // fmin [2.0, -1.0, 5.0, -0.5] (0x4ea2f420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_f420);
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xBF80_0000_4000_0000, 0xBF00_0000_40A0_0000]);
+        // fmax NaN propagation: lane NaN -> canonical NaN 0x7FC00000.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_f420);
+        o.machine_mut().cpu[0].qregs[1] = [0x4000_0000_7FC0_0000, 0x4080_0000_4040_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x3F80_0000_3F80_0000, 0x3F80_0000_3F80_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4000_0000_7FC0_0000, 0x4080_0000_4040_0000]);
+        // fmla old=10.0 -> [16.0, 8.0, 35.0, 9.75] (0x4e22cc20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_cc20);
+        o.machine_mut().cpu[0].qregs[0] = [0x4120_0000_4120_0000, 0x4120_0000_4120_0000];
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4100_0000_4180_0000, 0x411C_0000_420C_0000]);
+        // fmls old=10.0 -> [4.0, 12.0, -15.0, 10.25] (0x4ea2cc20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_cc20);
+        o.machine_mut().cpu[0].qregs[0] = [0x4120_0000_4120_0000, 0x4120_0000_4120_0000];
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4140_0000_4080_0000, 0x4124_0000_C170_0000]);
+        // frecps -> [-4.0, 4.0, -23.0, 2.25] (0x4e22fc20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_fc20);
+        o.machine_mut().cpu[0].qregs[1] = v1;
+        o.machine_mut().cpu[0].qregs[2] = v2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4080_0000_C080_0000, 0x4010_0000_C1B8_0000]);
+        // fsqrt [4.0, 9.0, 2.0, 0.25] -> [2.0, 3.0, 1.4142135, 0.5] (0x6ea1f820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6ea1_f820);
+        o.machine_mut().cpu[0].qregs[1] = [0x4110_0000_4080_0000, 0x3E80_0000_4000_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4040_0000_4000_0000, 0x3F00_0000_3FB5_04F3]);
+        // fcvtnu [1.5, 2.5, -1.5, 100.0] -> [2, 2, 0, 100] (0x6e21a820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e21_a820);
+        o.machine_mut().cpu[0].qregs[1] = [0x4020_0000_3FC0_0000, 0x42C8_0000_BFC0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0002_0000_0002, 0x0000_0064_0000_0000]);
+        // fcvtns [1.5, 2.5, -1.5, 100.0] -> [2, 2, -2, 100] (0x4e21a820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e21_a820);
+        o.machine_mut().cpu[0].qregs[1] = [0x4020_0000_3FC0_0000, 0x42C8_0000_BFC0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0002_0000_0002, 0x0000_0064_FFFF_FFFE]);
+    }
+
+    #[test]
+    fn t782b17_int_vector_executes() {
+        // T782 B17: AdvSIMD integer three-same. All words
+        // assembler-verified; expected values from b17-expected.py.
+        // sqadd 100+100 -> 127 saturated, all 16 bytes (0x4e220c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_0c20);
+        o.machine_mut().cpu[0].qregs[1] = [0x6464_6464_6464_6464, 0x6464_6464_6464_6464];
+        o.machine_mut().cpu[0].qregs[2] = [0x6464_6464_6464_6464, 0x6464_6464_6464_6464];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x7F7F_7F7F_7F7F_7F7F, 0x7F7F_7F7F_7F7F_7F7F]);
+        // sqsub -100-100 -> -128 saturated (0x4e222c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_2c20);
+        o.machine_mut().cpu[0].qregs[1] = [0x9C9C_9C9C_9C9C_9C9C, 0x9C9C_9C9C_9C9C_9C9C];
+        o.machine_mut().cpu[0].qregs[2] = [0x6464_6464_6464_6464, 0x6464_6464_6464_6464];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x8080_8080_8080_8080, 0x8080_8080_8080_8080]);
+        // uqadd 200+100 -> 255 saturated (0x6e220c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e22_0c20);
+        o.machine_mut().cpu[0].qregs[1] = [0xC8C8_C8C8_C8C8_C8C8, 0xC8C8_C8C8_C8C8_C8C8];
+        o.machine_mut().cpu[0].qregs[2] = [0x6464_6464_6464_6464, 0x6464_6464_6464_6464];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]);
+        // srhadd [1..8]+2 -> [2,2,3,3,4,4,5,5] (0x4e621420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e62_1420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0004_0003_0002_0001, 0x0008_0007_0006_0005];
+        o.machine_mut().cpu[0].qregs[2] = [0x0002_0002_0002_0002, 0x0002_0002_0002_0002];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0003_0003_0002_0002, 0x0005_0005_0004_0004]);
+        // urhadd bytes [1..8]+2 -> [2,2,3,3,4,4,5,5] (0x2e221420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_1420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0807_0605_0403_0201, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0202_0202_0202_0202, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0505_0404_0303_0202, 0]);
+        // uhadd [100..800]+50 -> [75,125,175,225,275,325,375,425] (0x6e620420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e62_0420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0190_012C_00C8_0064, 0x0320_02BC_0258_01F4];
+        o.machine_mut().cpu[0].qregs[2] = [0x0032_0032_0032_0032, 0x0032_0032_0032_0032];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00E1_00AF_007D_004B, 0x01A9_0177_0145_0113]);
+        // shsub [10,9,8,7]-[1,2,3,4] -> [4,3,2,1] (0x4ea22420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_2420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0009_0000_000A, 0x0000_0007_0000_0008];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0002_0000_0001, 0x0000_0004_0000_0003];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0003_0000_0004, 0x0000_0001_0000_0002]);
+        // uhsub [0,5,10,15,20,25,30,35]-[1x8] -> [255,2,4,7,9,12,14,17]
+        // (0x2e222420). Lane 0 (0-1) is the UHSUB edge case: the
+        // i128 signed-shift path gives 255, wrapping+logical would
+        // give 127.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_2420);
+        o.machine_mut().cpu[0].qregs[1] = [0x231E_1914_0F0A_0500, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0101_0101_0101_0101, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x110E_0C09_0704_02FF, 0]);
+        // sabd |a-b| signed .8h -> [2,8,200,200,0,14,14,0] (0x4e627420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e62_7420);
+        o.machine_mut().cpu[0].qregs[1] = [0xFF9C_012C_0014_000A, 0x0050_0046_003C_0032];
+        o.machine_mut().cpu[0].qregs[2] = [0x0064_0064_000C_0008, 0x0050_0038_002E_0032];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00C8_00C8_0008_0002, 0x0000_000E_000E_0000]);
+        // uabd |a-b| unsigned .8b -> [7,4,0,254,0,10,100,254] (0x2e227420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_7420);
+        o.machine_mut().cpu[0].qregs[1] = [0xFF96_1407_FF03_050A, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0132_0A07_0103_0903, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFE64_0A00_FE00_0407, 0]);
+        // saba old=100 + |a-b| -> [102,105,105,110] (0x4ea27c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_7c20);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0064_0000_0064, 0x0000_0064_0000_0064];
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0014_0000_000A, 0x0000_0028_0000_001E];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_000F_0000_0008, 0x0000_001E_0000_0019];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0069_0000_0066, 0x0000_006E_0000_0069]);
+        // sshl [16,32,48,64] shifts [1,-1,2,-2] -> [32,16,192,16] (0x4ea24420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_4420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0020_0000_0010, 0x0000_0040_0000_0030];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_00FF_0000_0001, 0x0000_00FE_0000_0002];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0010_0000_0020, 0x0000_0010_0000_00C0]);
+        // sqdmulh .8h -> [32767,8192,0,-1,0,32766,-1,0] (0x4e62b420).
+        let v1h = [0xFF9C_0064_4000_8000, 0x0002_8000_7FFF_0000];
+        let v2h = [0x00C8_00C8_4000_8000, 0x0003_0001_7FFF_0005];
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e62_b420);
+        o.machine_mut().cpu[0].qregs[1] = v1h;
+        o.machine_mut().cpu[0].qregs[2] = v2h;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFFF_0000_2000_7FFF, 0x0000_FFFF_7FFE_0000]);
+        // sqrdmulh .8h -> [32767,8192,1,-1,0,32766,-1,0] (0x6e62b420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e62_b420);
+        o.machine_mut().cpu[0].qregs[1] = v1h;
+        o.machine_mut().cpu[0].qregs[2] = v2h;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFFF_0001_2000_7FFF, 0x0000_FFFF_7FFE_0000]);
+        // mls old=1000 -> [980,960,940,920,900,880,860,840] (0x6e629420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e62_9420);
+        o.machine_mut().cpu[0].qregs[0] = [0x03E8_03E8_03E8_03E8, 0x03E8_03E8_03E8_03E8];
+        o.machine_mut().cpu[0].qregs[1] = [0x0028_001E_0014_000A, 0x0050_0046_003C_0032];
+        o.machine_mut().cpu[0].qregs[2] = [0x0002_0002_0002_0002, 0x0002_0002_0002_0002];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0398_03AC_03C0_03D4, 0x0348_035C_0370_0384]);
+        // smaxp [3,1,4,1]/[5,9,2,6] -> [3,4,9,6] (0x4ea2a420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_a420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0001_0000_0003, 0x0000_0001_0000_0004];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0009_0000_0005, 0x0000_0006_0000_0002];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0004_0000_0003, 0x0000_0006_0000_0009]);
+        // sminp same inputs -> [1,1,5,2] (0x4ea2ac20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4ea2_ac20);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0001_0000_0003, 0x0000_0001_0000_0004];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0009_0000_0005, 0x0000_0006_0000_0002];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0001_0000_0001, 0x0000_0002_0000_0005]);
+    }
+
+    #[test]
+    fn t782b17_narrow_wide_executes() {
+        // T782 B17: narrowing (ADDHN/RADDHN/SUBHN/RSUBHN) and
+        // widening (UADDL/SMLSL/UMLSL/SSUBW/USUBW). All words
+        // assembler-verified; expected values from b17-expected.py.
+        // addhn [0x100..0x800]+0x100 -> bytes [2..9] (0x0e224020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e22_4020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0400_0300_0200_0100, 0x0800_0700_0600_0500];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0908_0706_0504_0302, 0]);
+        // addhn2: same, low half preserved (0x4e224020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_4020);
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAA_AAAA_AAAA_AAAA, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x0400_0300_0200_0100, 0x0800_0700_0600_0500];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xAAAA_AAAA_AAAA_AAAA, 0x0908_0706_0504_0302]
+        );
+        // subhn [0x200..0x900]-0x100 -> bytes [1..8] (0x0e226020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0e22_6020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0500_0400_0300_0200, 0x0900_0800_0700_0600];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0807_0605_0403_0201, 0]);
+        // subhn2: same, low half preserved (0x4e226020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e22_6020);
+        o.machine_mut().cpu[0].qregs[0] = [0xBBBB_BBBB_BBBB_BBBB, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x0500_0400_0300_0200, 0x0900_0800_0700_0600];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xBBBB_BBBB_BBBB_BBBB, 0x0807_0605_0403_0201]
+        );
+        // raddhn -> [1,2,1,0,1,1,2,2] (0x2e224020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_4020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0081_0180_0080, 0x0200_01FF_0100_00FF];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0202_0101_0001_0201, 0]);
+        // raddhn2: same, low half preserved (0x6e224020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e22_4020);
+        o.machine_mut().cpu[0].qregs[0] = [0xCCCC_CCCC_CCCC_CCCC, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0081_0180_0080, 0x0200_01FF_0100_00FF];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xCCCC_CCCC_CCCC_CCCC, 0x0202_0101_0001_0201]
+        );
+        // rsubhn (a-0x100+0x80)>>8 -> [1,0,0,255,0,1,0,2] (0x2e226020).
+        // Lane 3 (0-0x100 rounds to -128 -> 255) is the negative
+        // rounding case: i128 arithmetic gives 255.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_6020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0100_0080_0180, 0x0300_0101_0200_0081];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0200_0100_FF00_0001, 0]);
+        // rsubhn2: same, low half preserved (0x6e226020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e22_6020);
+        o.machine_mut().cpu[0].qregs[0] = [0xDDDD_DDDD_DDDD_DDDD, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0100_0080_0180, 0x0300_0101_0200_0081];
+        o.machine_mut().cpu[0].qregs[2] = [0x0100_0100_0100_0100, 0x0100_0100_0100_0100];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xDDDD_DDDD_DDDD_DDDD, 0x0200_0100_FF00_0001]
+        );
+        // uaddl 200+100 -> 300 x8 (0x2e220020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2e22_0020);
+        o.machine_mut().cpu[0].qregs[1] = [0xC8C8_C8C8_C8C8_C8C8, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x6464_6464_6464_6464, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x012C_012C_012C_012C, 0x012C_012C_012C_012C]);
+        // uaddl2: high halves (0x6e220020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e22_0020);
+        o.machine_mut().cpu[0].qregs[1] = [0, 0xC8C8_C8C8_C8C8_C8C8];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0x6464_6464_6464_6464];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x012C_012C_012C_012C, 0x012C_012C_012C_012C]);
+        // smlsl2 old=100000 -> [99700,99200,98500,97600] (0x4e62a020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e62_a020);
+        o.machine_mut().cpu[0].qregs[0] = [0x0001_86A0_0001_86A0, 0x0001_86A0_0001_86A0];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0x0028_001E_0014_000A];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0x003C_0032_0028_001E];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0001_8380_0001_8574, 0x0001_7D40_0001_80C4]);
+        // umlsl2: same positive inputs, same result (0x6e62a020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6e62_a020);
+        o.machine_mut().cpu[0].qregs[0] = [0x0001_86A0_0001_86A0, 0x0001_86A0_0001_86A0];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0x0028_001E_0014_000A];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0x003C_0032_0028_001E];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0001_8380_0001_8574, 0x0001_7D40_0001_80C4]);
+        // ssubw [1000000,2000000]-[300000,400000] -> [700000,1600000] (0x0ea23020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0ea2_3020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0000_000F_4240, 0x0000_0000_001E_8480];
+        o.machine_mut().cpu[0].qregs[2] = [0x0006_1A80_0004_93E0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0000_000A_AE60, 0x0000_0000_0018_6A00]);
+        // ssubw saturation: i64::MIN-1 -> MIN; 5-(-10)=15 (0x0ea23020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0ea2_3020);
+        o.machine_mut().cpu[0].qregs[1] = [0x8000_0000_0000_0000, 0x0000_0000_0000_0005];
+        o.machine_mut().cpu[0].qregs[2] = [0xFFFF_FFF6_0000_0001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x8000_0000_0000_0000, 0x0000_0000_0000_000F]);
+        // usubw wrap: [0,5]-[1,10] -> [u64::MAX, 0xFFFFFFFFFFFFFFFB] (0x2ea23020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2ea2_3020);
+        o.machine_mut().cpu[0].qregs[1] = [0, 0x0000_0000_0000_0005];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_000A_0000_0001, 0];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFB]
+        );
+    }
+
+    #[test]
+    fn t782b17_byelem_executes() {
+        // T782 B17: vector by-element. The fmul s[1]/s[2] pair
+        // proves the S-index fix: the old (L<<1)|H index swapped
+        // s[1] and s[2]; the corrected (H<<1)|L index gives 20.0
+        // for s[1] and 30.0 for s[2]. All words assembler-verified.
+        // mul h[4]=5: [10..80]*5 -> [50..400] (0x4f428820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f42_8820);
+        o.machine_mut().cpu[0].qregs[1] = [0x0028_001E_0014_000A, 0x0050_0046_003C_0032];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0x0005];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x00C8_0096_0064_0032, 0x0190_015E_012C_00FA]);
+        // mla h[5]=6, old=1000 -> [1060..1480] (0x6f520820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f52_0820);
+        o.machine_mut().cpu[0].qregs[0] = [0x03E8_03E8_03E8_03E8, 0x03E8_03E8_03E8_03E8];
+        o.machine_mut().cpu[0].qregs[1] = [0x0028_001E_0014_000A, 0x0050_0046_003C_0032];
+        o.machine_mut().cpu[0].qregs[2] = [0, 0x0000_0000_0006_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x04D8_049C_0460_0424, 0x05C8_058C_0550_0514]);
+        // fmla s[0]=3.0, old=10.0, v1=[2,3,4,5] -> [16,19,22,25] (0x4f821020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f82_1020);
+        o.machine_mut().cpu[0].qregs[0] = [0x4120_0000_4120_0000, 0x4120_0000_4120_0000];
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000_4000_0000, 0x40A0_0000_4080_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x4040_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4198_0000_4180_0000, 0x41C8_0000_41B0_0000]);
+        // sqdmulh h[0]=16384 -> [-16384,8192,50,-50,0,16383,-16384,1] (0x4f42c020).
+        let v1h = [0xFF9C_0064_4000_8000, 0x0002_8000_7FFF_0000];
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f42_c020);
+        o.machine_mut().cpu[0].qregs[1] = v1h;
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0000_0000_4000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFCE_0032_2000_C000, 0x0001_C000_3FFF_0000]);
+        // sqrdmulh s[0]=2^30 -> [50000,-50000,0,1073741824] (0x4f82d020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f82_d020);
+        o.machine_mut().cpu[0].qregs[1] = [0xFFFE_7960_0001_86A0, 0x7FFF_FFFF_0000_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x4000_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFFF_3CB0_0000_C350, 0x4000_0000_0000_0000]);
+        // sqdmulh s[0]=2^30 (no rounding) -> [49999,-50000,0,1073741823] (0x4f82c020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f82_c020);
+        o.machine_mut().cpu[0].qregs[1] = [0xFFFE_7960_0001_86A0, 0x7FFF_FFFF_0000_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x4000_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFFF_3CB0_0000_C350, 0x3FFF_FFFF_0000_0000]);
+        // sqrdmulh h[0]=16384 -> [-16384,8192,50,-50,0,16383,-16384,1] (0x4f42d020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f42_d020);
+        o.machine_mut().cpu[0].qregs[1] = v1h;
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0000_0000_4000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFFCE_0032_2000_C000, 0x0001_C000_4000_0000]);
+        // mul s[1]=7 (integer) -> [14,21,28,35] (0x4fa28020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4fa2_8020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0003_0000_0002, 0x0000_0005_0000_0004];
+        o.machine_mut().cpu[0].qregs[2] = [0x0000_0007_0000_0000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0015_0000_000E, 0x0000_0023_0000_001C]);
+        // umull [100000,200000]*300000 -> [30000000000, 60000000000] (0x2f82a020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f82_a020);
+        o.machine_mut().cpu[0].qregs[1] = [0x0003_0D40_0001_86A0, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0004_93E0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0006_FC23_AC00, 0x0000_000D_F847_5800]);
+        // umull2: high half (0x6f82a020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f82_a020);
+        o.machine_mut().cpu[0].qregs[1] = [0, 0x0003_0D40_0001_86A0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0004_93E0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_0006_FC23_AC00, 0x0000_000D_F847_5800]);
+        // umlal old=[10^12, 2x10^12] -> [1030000000000, 2060000000000] (0x2f822020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f82_2020);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_00E8_D4A5_1000, 0x0000_01D1_A94A_2000];
+        o.machine_mut().cpu[0].qregs[1] = [0x0003_0D40_0001_86A0, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0004_93E0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_00EF_D0C8_BC00, 0x0000_01DF_A191_7800]);
+        // umlal2: high half (0x6f822020).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f82_2020);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_00E8_D4A5_1000, 0x0000_01D1_A94A_2000];
+        o.machine_mut().cpu[0].qregs[1] = [0, 0x0003_0D40_0001_86A0];
+        o.machine_mut().cpu[0].qregs[2] = [0x0004_93E0, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_00EF_D0C8_BC00, 0x0000_01DF_A191_7800]);
+        // fmul s[1]=20.0 -> [40,60,80,100] (0x4fa29020). The old
+        // (L<<1)|H index would read s[2]=30.0 and give [60,90,120,150].
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4fa2_9020);
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000_4000_0000, 0x40A0_0000_4080_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x41A0_0000_0000_0000, 0x0000_0000_41F0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4270_0000_4220_0000, 0x42C8_0000_42A0_0000]);
+        // fmul s[2]=30.0 -> [60,90,120,150] (0x4f829820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f82_9820);
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000_4000_0000, 0x40A0_0000_4080_0000];
+        o.machine_mut().cpu[0].qregs[2] = [0x41A0_0000_0000_0000, 0x0000_0000_41F0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x42B4_0000_4270_0000, 0x4316_0000_42F0_0000]);
+        // Scalar fmul s[1]: 3.0*20.0=60.0 (0x5fa29020); s[2]: 3.0*30.0=90.0 (0x5f829820).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5fa2_9020);
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x41A0_0000_0000_0000, 0x0000_0000_41F0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4270_0000, 0]);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5f82_9820);
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000, 0];
+        o.machine_mut().cpu[0].qregs[2] = [0x41A0_0000_0000_0000, 0x0000_0000_41F0_0000];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x42B4_0000, 0]);
+    }
+
+    #[test]
+    fn t782b17_shift_imm_executes() {
+        // T782 B17: shift-by-immediate. All words assembler-verified;
+        // expected values from b17-expected.py. Shifts are #1.
+        // srshr .16b [-1,1,-128,127,0,2,3,4,5,6,7,8,9,10,11,12]
+        // -> [0,1,0xC0,64,0,1,2,2,3,3,4,4,5,5,6,6] (0x4f0f2420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f0f_2420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0403_0200_7F80_01FF, 0x0C0B_0A09_0807_0605];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0202_0100_40C0_0100, 0x0606_0505_0404_0303]);
+        // urshr .8h [0xFFFF,1,0x8000,3,5,7,9,0xB] -> [0x8000,1,0x4000,2,3,4,5,6] (0x6f1f2420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f1f_2420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0003_8000_0001_FFFF, 0x000B_0009_0007_0005];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0002_4000_0001_8000, 0x0006_0005_0004_0003]);
+        // srsra old=1000, [3..10] -> [1002,1002,1003,1003,1004,1004,1005,1005] (0x4f1f3420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f1f_3420);
+        o.machine_mut().cpu[0].qregs[0] = [0x03E8_03E8_03E8_03E8, 0x03E8_03E8_03E8_03E8];
+        o.machine_mut().cpu[0].qregs[1] = [0x0006_0005_0004_0003, 0x000A_0009_0008_0007];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x03EB_03EB_03EA_03EA, 0x03ED_03ED_03EC_03EC]);
+        // ursra: same vectors, same result (0x6f1f3420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x6f1f_3420);
+        o.machine_mut().cpu[0].qregs[0] = [0x03E8_03E8_03E8_03E8, 0x03E8_03E8_03E8_03E8];
+        o.machine_mut().cpu[0].qregs[1] = [0x0006_0005_0004_0003, 0x000A_0009_0008_0007];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x03EB_03EB_03EA_03EA, 0x03ED_03ED_03EC_03EC]);
+        // rshrn [0x100,0x180,0x80,0,0xFF,0x101,0x1FF,0x200] -> [128,192,64,0,128,129,0,0] (0x0f0f8c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f0f_8c20);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0080_0180_0100, 0x0200_01FF_0101_00FF];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0000_8180_0040_C080, 0]);
+        // sqrshrn [0x7FFF,-32768,0x100,-256,0x80,0x81,1,0] -> [127,-128,127,-128,64,65,1,0] (0x0f0f9c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0f0f_9c20);
+        o.machine_mut().cpu[0].qregs[1] = [0xFF00_0100_8000_7FFF, 0x0000_0001_0081_0080];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0001_4140_807F_807F, 0]);
+        // sqrshrn2: same, low half preserved (0x4f0f9c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4f0f_9c20);
+        o.machine_mut().cpu[0].qregs[0] = [0xAAAA_AAAA_AAAA_AAAA, 0];
+        o.machine_mut().cpu[0].qregs[1] = [0xFF00_0100_8000_7FFF, 0x0000_0001_0081_0080];
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xAAAA_AAAA_AAAA_AAAA, 0x0001_4140_807F_807F]
+        );
+        // sqrshrun same inputs -> [255,0,128,0,64,65,1,0] (0x2f0f8c20).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f0f_8c20);
+        o.machine_mut().cpu[0].qregs[1] = [0xFF00_0100_8000_7FFF, 0x0000_0001_0081_0080];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x0001_4140_0080_00FF, 0]);
+        // sqshrun [0x100,0x180,0x80,0,-256,0x7FFF,-32768,0x200] -> [128,192,64,0,0,255,0,255] (0x2f0f8420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x2f0f_8420);
+        o.machine_mut().cpu[0].qregs[1] = [0x0000_0080_0180_0100, 0x0200_8000_7FFF_FF00];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0xFF00_FF00_0040_C080, 0]);
+    }
+
+    #[test]
+    fn t782b17_scalar_shift_fcvt_h_executes() {
+        // T782 B17: scalar shift-by-immediate (D form) and scalar
+        // FCVT from FP16. All words assembler-verified.
+        // shl d2, d0, #32: 0xFFFFFFFF << 32 (0x5f605402).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5f60_5402);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0000_FFFF_FFFF, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xFFFF_FFFF_0000_0000, 0]);
+        // ushr d2, d0, #1: 0x8000000000000001 >> 1 (0x7f7f0402).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7f7f_0402);
+        o.machine_mut().cpu[0].qregs[0] = [0x8000_0000_0000_0001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x4000_0000_0000_0000, 0]);
+        // fcvt s2, h1: 1.5 (0x1ee24022).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1ee2_4022);
+        o.machine_mut().cpu[0].qregs[1] = [0x3E00, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x3FC0_0000, 0]);
+        // fcvt d2, h1: 1.5 (0x1ee2c022).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1ee2_c022);
+        o.machine_mut().cpu[0].qregs[1] = [0x3E00, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0x3FF8_0000_0000_0000, 0]);
+        // fcvt s2, h2: -2.0 (0x1ee24042).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1ee2_4042);
+        o.machine_mut().cpu[0].qregs[2] = [0xC000, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[2], [0xC000_0000, 0]);
+        // fcvt s3, h3: 0.5 (0x1ee24063).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1ee2_4063);
+        o.machine_mut().cpu[0].qregs[3] = [0x3800, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x3F00_0000, 0]);
+    }
+
+
+    #[test]
     fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
         // The bn_mul_comba8 pattern (libcrypto.so +0xfbf58, offsets
         // 0xfc08c..0xfc0ac): MRS saves the flags, an ADDS clobbers
@@ -13340,9 +13896,18 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].qregs[27], [0xFFFFFFC0_00000001, 0]);
         assert_eq!(o.halted(), None);
-        // Negative: SSHL (U=0 twin, 0x0eba44e7) must halt.
+        // V-SSHL-1 (T782 B17): SSHL is now implemented, so the old
+        // negative case (must halt) becomes a positive one. sshl
+        // v7.2s, v7.2s, v26.2s (0x0eba44e7). Shifts +31 / -31
+        // (arithmetic): 1<<31=0x80000000, 0x80000001>>31 (arithmetic)
+        // = 0xFFFFFFFF (USHL's logical shift gives 1 here — the
+        // distinguishing case).
         let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x0eba44e7);
-        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+        o.machine_mut().cpu[0].qregs[26] = [0xFFFFFFE1_0000001F, 0];
+        o.machine_mut().cpu[0].qregs[7] = [0x80000001_00000001, 0];
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[7], [0xFFFFFFFF_80000000, 0]);
+        assert_eq!(o.halted(), None);
         // V-SHIFT64-1: USRA shift-64 (Build 2c fix, oracle #42 §5).
         // usra v1.2d, v0.2d, #64 (0x6f401401): Vn>>64 must be 0, so Vd
         // is unchanged: lane1 0x0000000000000001, NOT the buggy

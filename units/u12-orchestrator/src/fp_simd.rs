@@ -671,6 +671,15 @@ impl Orchestrator {
                 return Some(r);
             }
         }
+        // T782 B17: scalar FCVT from FP16 (top byte 0x1E, type
+        // bits[23:22]==3). The 0x1E gate above excludes bit23==1,
+        // so H-source words never reach fp_scalar; this narrow
+        // carve-out has its own top-byte gate.
+        if (word & 0xFF00_0000) == 0x1E00_0000 {
+            if let Some(r) = self.fp_scalar_fcvt_h(word, pc) {
+                return Some(r);
+            }
+        }
         // T782 Build 16: FABD (scalar) — Rd = |Rn - Rm|. Top byte
         // 0x7E, NOT the 0x1E FP 2-source class: bits[31:29] == 011,
         // type bits[23:22] == 10 (S) / 11 (D), opcode bits[15:10]
@@ -696,7 +705,8 @@ impl Orchestrator {
         // T782 Step 1c build #4: FP 3-source (FMADD/FMSUB/FNMADD/
         // FNMSUB, top byte 0x1F) and scalar by-element (FMUL, top
         // bytes 0x5F/0x7F). The scalar-shift class shares 0x5F/0x7F;
-        // fp_scalar_byelem declines it (loud halt).
+        // fp_scalar_byelem declines it; fp_scalar_shift (T782 B17)
+        // claims it below.
         if (word & 0xFF00_0000) == 0x1F00_0000 {
             if let Some(r) = self.fp_scalar_3src(word, pc) {
                 return Some(r);
@@ -704,6 +714,10 @@ impl Orchestrator {
         }
         if (word & 0xFF00_0000) == 0x5F00_0000 || (word & 0xFF00_0000) == 0x7F00_0000 {
             if let Some(r) = self.fp_scalar_byelem(word, pc) {
+                return Some(r);
+            }
+            // T782 B17: scalar shift by immediate (SHL/USHR, D form).
+            if let Some(r) = self.fp_scalar_shift(word, pc) {
                 return Some(r);
             }
         }
@@ -1527,7 +1541,7 @@ impl Orchestrator {
         if is_d && l != 0 {
             return None; // D index is H only; L must be 0
         }
-        let idx = if is_d { h } else { (l << 1) | h };
+        let idx = if is_d { h } else { (h << 1) | l }; // T782 B17: S index is (H<<1)|L, not (L<<1)|H
         let esz: u32 = if is_d { 64 } else { 32 };
         let b = lane(self.q128(rm), esz, idx);
         if is_d {
@@ -1541,16 +1555,123 @@ impl Orchestrator {
         Some(Ok(()))
     }
 
-    // Vector by-element FMUL (T782 Step 1c build #4): the 0x0F
-    // class (bits[28:24]==01111). Only FMUL (opcode 9, bits[15:12])
-    // is implemented; FMLA/FMLS (opcodes 1/5) decline. The element
-    // size is bits[23:22] (2=S, 3=D); Q selects the vector length
-    // (0=64-bit dest: 2s, 1=128-bit dest: 4s/2d). The indexed source
-    // register Rm is 5 bits: M (bit20) is the high bit
-    // (assembler-verified: v20.d[0] = 0x4fd49020). Index: D = H
-    // (bit11, L must be 0); S = (L<<1)|H. FDIV-by-element does not
-    // exist (the assembler rejects it). Sweep words: 0x4fc29020
-    // (fmul v0.2d, v1.2d, v2.d[0]), 0x0f829020 (fmul v0.2s).
+    // Scalar shift by immediate (T782 B17): top bytes 0x5F/0x7F, D
+    // form only (esz==64, immh in 8..=15). SHL (U=0, opc5=0x0A):
+    // shift = imm - 64 (0..=63). USHR (U=1, opc5=0x00): shift =
+    // 128 - imm (1..=64). The scalar-shift class shares 0x5F/0x7F
+    // with scalar by-element; fp_scalar_byelem declines it (opcode
+    // != 9), and this fn declines by-element words (opcode 9).
+    // No collision with scalar by-element: the only U=1/opc5=0x00
+    // by-element form would be scalar MLA, which the assembler
+    // rejects (scalar by-element is FP-only: FMUL/FMLA/FMLS).
+    // Assembler-verified: shl d2,d0,#32 = 0x5f605402,
+    // ushr d2,d0,#1 = 0x7f7f0402.
+    fn fp_scalar_shift(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let top = (word >> 24) & 0xFF;
+        if top != 0x5F && top != 0x7F {
+            return None;
+        }
+        let u = (word >> 29) & 1;
+        let immh = (word >> 19) & 0xF;
+        let immb = (word >> 16) & 0x7;
+        let opc5 = (word >> 11) & 0x1F;
+        if immh < 8 {
+            return None; // D form only: esz==64 needs immh in 8..=15
+        }
+        let imm = ((immh << 3) | immb) as i32;
+        let shift = match (u, opc5) {
+            (0, 0x0A) => {
+                let s = imm - 64;
+                if s < 0 || s > 63 {
+                    return None;
+                }
+                s as u32
+            }
+            (1, 0x00) => {
+                let s = 128 - imm;
+                if s < 1 || s > 64 {
+                    return None;
+                }
+                s as u32
+            }
+            _ => return None,
+        };
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let v = self.machine.cpu[0].qregs[rn][0];
+        let out: u64 = if u == 0 {
+            v << shift
+        } else if shift == 64 {
+            0
+        } else {
+            v >> shift
+        };
+        self.set_q64(rd, out);
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // Scalar FCVT from FP16 (T782 B17): top byte 0x1E, type
+    // bits[23:22]==3 (H source), opcode bits[20:15]==0b000100
+    // (FCVT), sub6 bits[15:10]==0x10 (S dest) / 0x30 (D dest).
+    // The 0x1E gate in fp_simd_exec excludes bit23==1, so H-source
+    // words never reach fp_scalar today — this narrow carve-out
+    // is called after fp_scalar with its own top-byte gate. The
+    // H value is read via f16_bits_to_f32 from the low 16 bits of
+    // the source register (exact, including subnormals); the
+    // result is written with set_q64 (upper bits zeroed).
+    // Assembler-verified: fcvt s2,h1 = 0x1ee24022,
+    // fcvt d2,h1 = 0x1ee2c022.
+    fn fp_scalar_fcvt_h(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word >> 24) != 0x1E {
+            return None;
+        }
+        if (word >> 22) & 0x3 != 0b11 {
+            return None; // bits[23:22]==3 (H source) only
+        }
+        // The 6-bit opcode overlaps the dest-size bit: bit15 is
+        // 0 for an S dest and 1 for a D dest, so H->S is 0b000100
+        // and H->D is 0b000101 (bits[20:16] == 0b00010 in both).
+        let opcode = (word >> 15) & 0x3F;
+        if opcode != 0b000100 && opcode != 0b000101 {
+            return None; // FCVT only (H-form FRINT/FSQRT/FABS are unallocated)
+        }
+        let sub6 = (word >> 10) & 0x3F;
+        let is_d = match sub6 {
+            0x10 => false, // FCVT S <- H
+            0x30 => true,  // FCVT D <- H
+            _ => return None,
+        };
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let h = (self.machine.cpu[0].qregs[rn][0] & 0xFFFF) as u16;
+        let f = f16_bits_to_f32(h);
+        if is_d {
+            self.set_q64(rd, (f as f64).to_bits());
+        } else {
+            self.set_q64(rd, f.to_bits() as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // Vector by-element (T782 B17): the 0x0F class (bits[28:24]==
+    // 01111), b10==0. Opcode is bits[15:12]; U selects the integer
+    // / FP halves: FMUL (U0, 9), FMLA (U0, 1), MUL (U0, 8), MLA
+    // (U1, 0), UMLAL (U1, 2), UMULL (U1, 10), SQDMULH (U0, 12),
+    // SQRDMULH (U0, 13). CORRECTED 2026-12-02: the element index
+    // is UInt(H:L:M) with H the MSB — S = (H<<1)|L, H index =
+    // (H<<2)|(L<<1)|M, D index = H (L must be 0). The old code had
+    // S=(L<<1)|H (s[1] and s[2] swapped); it never fired because
+    // every verified word used index 0. H-size (size 1): Rm is
+    // bits[19:16] ONLY (bit20 is the M index bit; the assembler
+    // rejects v16+ here). S/D (size 2/3): Rm is 5 bits
+    // (bits[20:16]). Integer MUL/MLA are 16/32-bit only (size 3
+    // is unallocated — the assembler rejects .2d); long UMLAL/
+    // UMULL are size 2 only, dest always .2d, Q selects the Vn
+    // half. SQDMULH/SQRDMULH are 16/32-bit only. Sweep words:
+    // 0x4fc29020 (fmul v0.2d, v1.2d, v2.d[0]), 0x0f829020
+    // (fmul v0.2s).
     fn fp_byelem(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
         if (word & 0x8000_0000) != 0 || (word >> 24) & 0x1F != 0x0F {
             return None;
@@ -1560,41 +1681,113 @@ impl Orchestrator {
         let size = (word >> 22) & 0x3;
         let l = (word >> 21) & 1 == 1;
         let m = ((word >> 20) & 1) as usize;
-        let rm = (m << 4) | (((word >> 16) & 0xF) as usize);
         let opcode = (word >> 12) & 0xF;
         let h = ((word >> 11) & 1) as usize;
         let b10 = (word >> 10) & 1 == 1;
-        if u || b10 || opcode != 9 {
+        if b10 {
             return None;
         }
-        let is_d = match size {
-            3 => true,
-            2 => false,
-            _ => return None, // 0/1 are the integer/H by-element forms
+        // op: 0=FMUL, 1=FMLA, 2=MUL, 3=MLA, 4=UMLAL, 5=UMULL,
+        // 6=SQDMULH, 7=SQRDMULH.
+        let op = match (u, opcode) {
+            (false, 9) => 0u8,  // FMUL
+            (false, 1) => 1,   // FMLA
+            (false, 8) => 2,   // MUL
+            (true, 0) => 3,    // MLA
+            (true, 2) => 4,    // UMLAL
+            (true, 10) => 5,   // UMULL
+            (false, 12) => 6,  // SQDMULH
+            (false, 13) => 7,  // SQRDMULH
+            _ => return None,
         };
-        if is_d && !q {
+        let is_fp = op <= 1;
+        let is_long = op == 4 || op == 5;
+        // Element size + index + Rm. Long ops: size 2 only.
+        // H (size 1): Rm is bits[19:16], idx=(H<<2)|(L<<1)|M.
+        // S/D (size 2/3): Rm is 5 bits, idx=(H<<1)|L / H.
+        let (rm, idx, esz): (usize, usize, u32) = if is_long {
+            if size != 2 {
+                return None;
+            }
+            (((word >> 16) & 0x1F) as usize, (h << 1) | (l as usize), 32)
+        } else if size == 1 {
+            (((word >> 16) & 0xF) as usize, (h << 2) | ((l as usize) << 1) | m, 16)
+        } else if size == 2 {
+            (((word >> 16) & 0x1F) as usize, (h << 1) | (l as usize), 32)
+        } else if size == 3 && is_fp {
+            if l {
+                return None; // D index is H only; L must be 0
+            }
+            (((word >> 16) & 0x1F) as usize, h, 64)
+        } else {
+            return None; // size 0, or size 3 integer (assembler rejects .2d)
+        };
+        if size == 3 && !q {
             return None; // .1d has no valid vector form
         }
-        if is_d && l {
-            return None; // D index is H only; L must be 0
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        if is_long {
+            // UMLAL/UMULL: dest is always .2d; Q selects the Vn
+            // half (Q=0 low, Q=1 high). The element is S (32-bit).
+            let vn = self.q128(rn);
+            let half: u128 = if q { vn >> 64 } else { vn & 0xFFFF_FFFF_FFFF_FFFF };
+            let b = lane(self.q128(rm), 32, idx);
+            let old = self.q128(rd);
+            let mut res: u128 = 0;
+            for i in 0..2 {
+                let av = lane(half, 32, i);
+                let prod = av as u64 * b as u64;
+                let out = if op == 4 { lane(old, 64, i).wrapping_add(prod) } else { prod };
+                res = set_lane(res, 64, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
         }
         let datasize = if q { 128 } else { 64 };
         let dmask: u128 = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
-        let rn = ((word >> 5) & 0x1F) as usize;
-        let rd = (word & 0x1F) as usize;
-        let idx = if is_d { h } else { ((l as usize) << 1) | h };
-        let esz: u32 = if is_d { 64 } else { 32 };
         let nlanes = datasize / esz as usize;
+        let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
         let a = self.q128(rn) & dmask;
         let b = lane(self.q128(rm), esz, idx);
+        let old = self.q128(rd) & dmask;
         let mut res: u128 = 0;
         for i in 0..nlanes {
-            if is_d {
-                let x = f64::from_bits(lane(a, 64, i));
-                res = set_lane(res, 64, i, (x * f64::from_bits(b)).to_bits());
+            if is_fp {
+                if esz == 64 {
+                    let x = f64::from_bits(lane(a, 64, i));
+                    let y = f64::from_bits(b);
+                    let o = f64::from_bits(lane(old, 64, i));
+                    let out = if op == 0 { x * y } else { o + x * y };
+                    res = set_lane(res, 64, i, out.to_bits());
+                } else {
+                    let x = f32::from_bits(lane(a, 32, i) as u32);
+                    let y = f32::from_bits(b as u32);
+                    let o = f32::from_bits(lane(old, 32, i) as u32);
+                    let out = if op == 0 { x * y } else { o + x * y };
+                    res = set_lane(res, 32, i, out.to_bits() as u64);
+                }
             } else {
-                let x = f32::from_bits(lane(a, 32, i) as u32);
-                res = set_lane(res, 32, i, (x * f32::from_bits(b as u32)).to_bits() as u64);
+                let av = lane(a, esz, i);
+                let out: u64 = match op {
+                    2 => av.wrapping_mul(b) & lmask, // MUL
+                    3 => lane(old, esz, i).wrapping_add(av.wrapping_mul(b)) & lmask, // MLA
+                    _ => {
+                        // SQDMULH / SQRDMULH: p*2 (+ rounding),
+                        // >>esz, saturate to the signed esz range.
+                        let p = sext(av, esz) as i128 * sext(b, esz) as i128;
+                        let mut d = p * 2;
+                        if op == 7 {
+                            d += 1i128 << (esz - 1);
+                        }
+                        let r = d >> esz;
+                        let lo = -(1i128 << (esz - 1));
+                        let hi = (1i128 << (esz - 1)) - 1;
+                        (r.clamp(lo, hi) as u64) & lmask
+                    }
+                };
+                res = set_lane(res, esz, i, out);
             }
         }
         if q {
@@ -1605,6 +1798,7 @@ impl Orchestrator {
         self.advance_pc(pc);
         Some(Ok(()))
     }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -3349,6 +3543,626 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // FRINT (vector, two-reg-misc, T782 B17): U, opc5==0x11/0x13,
+        // b10==0, Rm==1. Modes from (U, bit23, opc5-bit12): N=(0,0,0),
+        // P=(0,1,0), M=(0,0,1), Z=(0,1,1), A=(1,0,0), X=(1,0,1),
+        // I=(1,1,1); (1,1,0) is unallocated. esz = bit22 (0=S, 1=D);
+        // .1d (size==3, Q==0) is undefined. Assembler-verified wall
+        // word: frintm v2.2s, v2.2s = 0x0e219842 (faulting PC
+        // 0x7D533DB624 at step 15,967,114,035). Rounding: N/X/I use
+        // round_ties_even (Rust), P=ceil, M=floor, Z=trunc, A=round
+        // (half away from zero).
+        if b21 == 1 && b10 == 0 && rm == 1 && (opc5 == 0x11 || opc5 == 0x13) {
+            if size & 1 == 1 && !q {
+                return None; // .1d undefined
+            }
+            let bit23 = (word >> 23) & 1;
+            let bit12 = (opc5 >> 1) & 1;
+            let mode: u8 = match (u, bit23, bit12) {
+                (0, 0, 0) => 0, // FRINTN
+                (0, 1, 0) => 1, // FRINTP
+                (0, 0, 1) => 2, // FRINTM
+                (0, 1, 1) => 3, // FRINTZ
+                (1, 0, 0) => 4, // FRINTA
+                (1, 0, 1) => 5, // FRINTX
+                (1, 1, 1) => 5, // FRINTI (same rounding as FRINTX)
+                _ => return None, // (1, 1, 0) unallocated
+            };
+            let esz: u32 = if size & 1 == 1 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                if esz == 64 {
+                    let f = f64::from_bits(lane(a, 64, i));
+                    let out = match mode {
+                        0 | 5 => f.round_ties_even(),
+                        1 => f.ceil(),
+                        2 => f.floor(),
+                        3 => f.trunc(),
+                        _ => f.round(),
+                    };
+                    res = set_lane(res, 64, i, out.to_bits());
+                } else {
+                    let f = f32::from_bits(lane(a, 32, i) as u32);
+                    let out = match mode {
+                        0 | 5 => f.round_ties_even(),
+                        1 => f.ceil(),
+                        2 => f.floor(),
+                        3 => f.trunc(),
+                        _ => f.round(),
+                    };
+                    res = set_lane(res, 32, i, out.to_bits() as u64);
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FSQRT (vector, two-reg-misc, T782 B17): U=1, opc5==0x1F,
+        // b10==0, Rm==1, size 2/3 (S/D only). .1d (size==3, Q==0)
+        // is undefined. Rust sqrt matches IEEE sqrt exactly.
+        if u == 1 && b21 == 1 && opc5 == 0x1F && b10 == 0 && rm == 1 && (size == 2 || size == 3) {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz: u32 = if size == 3 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                if esz == 64 {
+                    let f = f64::from_bits(lane(a, 64, i));
+                    res = set_lane(res, 64, i, f.sqrt().to_bits());
+                } else {
+                    let f = f32::from_bits(lane(a, 32, i) as u32);
+                    res = set_lane(res, 32, i, f.sqrt().to_bits() as u64);
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FRECPE (vector, two-reg-misc, T782 B17): U=0, opc5==0x1B,
+        // b10==0, Rm==1, size 2/3 (S/D only). The architectural
+        // result is a reciprocal ESTIMATE (Newton-Raphson seed); we
+        // return the exact 1.0/x, which is a valid (more accurate)
+        // seed for the guest's refinement loop. .1d undefined.
+        if u == 0 && b21 == 1 && opc5 == 0x1B && b10 == 0 && rm == 1 && (size == 2 || size == 3) {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz: u32 = if size == 3 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                if esz == 64 {
+                    let f = f64::from_bits(lane(a, 64, i));
+                    res = set_lane(res, 64, i, (1.0f64 / f).to_bits());
+                } else {
+                    let f = f32::from_bits(lane(a, 32, i) as u32);
+                    res = set_lane(res, 32, i, (1.0f32 / f).to_bits() as u64);
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FCVTNU / FCVTNS (vector, two-reg-misc, T782 B17): U=1/U=0,
+        // opc5==0x15, b10==0, Rm==1, size 0/1 (S/D source; the dest
+        // is a 32/64-bit integer lane). Round-to-nearest-even, then
+        // a saturating Rust `as` cast (NaN -> 0, out-of-range ->
+        // min/max), matching ARM FCVTN[US]. .1d (size==1, Q==0)
+        // is undefined. FCVTNS is the U=0 twin (0 queue words) as
+        // family completion.
+        if b21 == 1 && opc5 == 0x15 && b10 == 0 && rm == 1 && size <= 1 {
+            if size == 1 && !q {
+                return None; // .1d undefined
+            }
+            let esz: u32 = if size == 1 { 64 } else { 32 };
+            let unsigned = u == 1;
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                if esz == 64 {
+                    let f = f64::from_bits(lane(a, 64, i));
+                    let r = f.round_ties_even();
+                    let out: u64 = if unsigned { r as u64 } else { r as i64 as u64 };
+                    res = set_lane(res, 64, i, out);
+                } else {
+                    let f = f32::from_bits(lane(a, 32, i) as u32);
+                    let r = f.round_ties_even();
+                    let out: u64 = if unsigned { r as u32 as u64 } else { r as i32 as u64 };
+                    res = set_lane(res, 32, i, out);
+                }
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // Halving add/sub (T782 B17): SHADD is the existing
+        // (U=0, 0x00, b10=1) arm; the rest of the family lives
+        // here. UHADD (1,0x00), SRHADD (0,0x02), URHADD (1,0x02),
+        // SHSUB (0,0x04), UHSUB (1,0x04), all b21=1, b10=1.
+        // Signed ops sign-extend; unsigned ops zero-extend.
+        // UHSUB uses i128 signed arithmetic ((a-b)>>1, then mask)
+        // so 0-1 gives 255 (wrapping_sub + logical shift would
+        // give 127). Rounding variants add 1 before shifting.
+        if b21 == 1
+            && b10 == 1
+            && ((u == 0 && (opc5 == 0x02 || opc5 == 0x04))
+                || (u == 1 && (opc5 == 0x00 || opc5 == 0x02 || opc5 == 0x04)))
+        {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            // op: 0=UHADD, 1=URHADD, 2=UHSUB, 3=SRHADD, 4=SHSUB.
+            let op = match (u, opc5) {
+                (1, 0x00) => 0u8,
+                (1, 0x02) => 1,
+                (1, 0x04) => 2,
+                (0, 0x02) => 3,
+                (0, 0x04) => 4,
+                _ => return None,
+            };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let bv = lane(b, esz, i);
+                let out: u64 = match op {
+                    0 => (((av as u128 + bv as u128) >> 1) as u64) & lmask,
+                    1 => (((av as u128 + bv as u128 + 1) >> 1) as u64) & lmask,
+                    2 => (((av as i128 - bv as i128) >> 1) as u64) & lmask,
+                    3 => (((sext(av, esz) as i128 + sext(bv, esz) as i128 + 1) >> 1) as u64)
+                        & lmask,
+                    _ => (((sext(av, esz) as i128 - sext(bv, esz) as i128) >> 1) as u64)
+                        & lmask,
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // Saturating add/sub (T782 B17): SQADD (0,0x01), SQSUB
+        // (0,0x05), UQADD (1,0x01), all b21=1, b10=1. Signed ops
+        // clamp in i128; UQADD clamps to (1<<esz)-1.
+        if b21 == 1 && b10 == 1 && ((u == 0 && (opc5 == 0x01 || opc5 == 0x05)) || (u == 1 && opc5 == 0x01)) {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            // op: 0=SQADD, 1=SQSUB, 2=UQADD.
+            let op = match (u, opc5) {
+                (0, 0x01) => 0u8,
+                (0, 0x05) => 1,
+                (1, 0x01) => 2,
+                _ => return None,
+            };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let bv = lane(b, esz, i);
+                let out: u64 = match op {
+                    0 => {
+                        let s = sext(av, esz) as i128 + sext(bv, esz) as i128;
+                        let lo = -(1i128 << (esz - 1));
+                        let hi = (1i128 << (esz - 1)) - 1;
+                        (s.clamp(lo, hi) as u64) & lmask
+                    }
+                    1 => {
+                        let d = sext(av, esz) as i128 - sext(bv, esz) as i128;
+                        let lo = -(1i128 << (esz - 1));
+                        let hi = (1i128 << (esz - 1)) - 1;
+                        (d.clamp(lo, hi) as u64) & lmask
+                    }
+                    _ => {
+                        let s = av as u128 + bv as u128;
+                        let hi = (1u128 << esz) - 1;
+                        (s.min(hi) as u64) & lmask
+                    }
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // Absolute difference / accumulate (T782 B17): SABD
+        // (0,0x0E), UABD (1,0x0E), SABA (0,0x0F), all b21=1,
+        // b10=1. SABD takes |sext(a)-sext(b)|; SABA adds that
+        // difference (wrapping) into the old dest lane.
+        if b21 == 1 && b10 == 1 && ((u == 0 && (opc5 == 0x0E || opc5 == 0x0F)) || (u == 1 && opc5 == 0x0E)) {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let old = self.q128(rd) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            // op: 0=SABD, 1=UABD, 2=SABA.
+            let op = match (u, opc5) {
+                (0, 0x0E) => 0u8,
+                (1, 0x0E) => 1,
+                (0, 0x0F) => 2,
+                _ => return None,
+            };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let bv = lane(b, esz, i);
+                let diff: u64 = match op {
+                    0 => (sext(av, esz) as i128 - sext(bv, esz) as i128).unsigned_abs() as u64
+                        & lmask,
+                    1 => av.max(bv) - av.min(bv),
+                    _ => lane(old, esz, i)
+                        .wrapping_add(
+                            (sext(av, esz) as i128 - sext(bv, esz) as i128).unsigned_abs()
+                                as u64,
+                        )
+                        & lmask,
+                };
+                res = set_lane(res, esz, i, diff);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SSHL (T782 B17): U=0, opc5==0x08, b21=1, b10=1 — the
+        // signed twin of the existing USHL (U=1) arm. The shift
+        // count is the low byte of the Vm lane as a SIGNED value:
+        // >=0 shifts left (count>=esz -> 0), <0 shifts right
+        // arithmetically (count magnitude>=esz -> all sign bits).
+        if u == 0 && b21 == 1 && opc5 == 0x08 && b10 == 1 {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let av = lane(a, esz, i);
+                let shift = (lane(b, esz, i) as u8) as i8 as i64;
+                let out: u64 = if shift >= 0 {
+                    let m = shift as u64;
+                    if m >= esz as u64 {
+                        0
+                    } else {
+                        (av << m) & lmask
+                    }
+                } else {
+                    let m = shift.unsigned_abs();
+                    if m >= esz as u64 {
+                        if sext(av, esz) < 0 { lmask } else { 0 }
+                    } else {
+                        (sext(av, esz) >> m) as u64 & lmask
+                    }
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SQDMULH / SQRDMULH (three-same, T782 B17): (0,0x16) /
+        // (1,0x16), b21=1, b10=1, 16/32-bit only (size 1/2; size
+        // 0/3 -> None). p = sext(a)*sext(b) in i128, doubled; the
+        // rounding form adds 1<<(esz-1); >>esz (arithmetic), then
+        // saturate to the signed esz range.
+        if b21 == 1 && b10 == 1 && opc5 == 0x16 {
+            if size == 0 || size == 3 {
+                return None; // 16/32-bit only
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let round = u == 1;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let p = sext(lane(a, esz, i), esz) as i128 * sext(lane(b, esz, i), esz) as i128;
+                let mut d = p * 2;
+                if round {
+                    d += 1i128 << (esz - 1);
+                }
+                let r = d >> esz;
+                let lo = -(1i128 << (esz - 1));
+                let hi = (1i128 << (esz - 1)) - 1;
+                let out = (r.clamp(lo, hi) as u64) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // MLS (T782 B17): U=1, opc5==0x12, b21=1, b10=1 — the
+        // subtract twin of MLA (U=1, 0x10): Rd = old - a*b,
+        // wrapping at the element size.
+        if u == 1 && b21 == 1 && opc5 == 0x12 && b10 == 1 {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let old = self.q128(rd) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out = lane(old, esz, i)
+                    .wrapping_sub(lane(a, esz, i).wrapping_mul(lane(b, esz, i)))
+                    & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SMAXP / SMINP (T782 B17): U=0, opc5==0x14/0x15, b21=1,
+        // b10=1 — the signed twins of UMAXP/UMINP. Pairwise: the
+        // first half of the result comes from Vn pairs, the second
+        // half from Vm pairs; comparisons are signed.
+        if u == 0 && b21 == 1 && b10 == 1 && (opc5 == 0x14 || opc5 == 0x15) {
+            if size == 3 && !q {
+                return None; // .1d undefined
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let is_max = opc5 == 0x14;
+            let elements = nlanes / 2;
+            let mut res: u128 = 0;
+            for i in 0..elements {
+                let x = lane(a, esz, i * 2);
+                let y = lane(a, esz, i * 2 + 1);
+                let out = if if is_max {
+                    sext(x, esz) >= sext(y, esz)
+                } else {
+                    sext(x, esz) <= sext(y, esz)
+                } {
+                    x
+                } else {
+                    y
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            for i in 0..elements {
+                let x = lane(b, esz, i * 2);
+                let y = lane(b, esz, i * 2 + 1);
+                let out = if if is_max {
+                    sext(x, esz) >= sext(y, esz)
+                } else {
+                    sext(x, esz) <= sext(y, esz)
+                } {
+                    x
+                } else {
+                    y
+                };
+                res = set_lane(res, esz, elements + i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // ADDHN / RADDHN / SUBHN / RSUBHN (T782 B17): (U=0/1,
+        // opc5==0x08/0x0C), b21=1, b10==0, size<=2. Narrowing:
+        // sources are full 128-bit at 2*esz, the dest lane is
+        // esz bits (the high half of the 2*esz sum/difference);
+        // Q selects the DEST half (Q=0 low, Q=1 high, low
+        // preserved). R variants add 1<<(esz-1) before shifting.
+        // i128 arithmetic + arithmetic shift + mask reproduces
+        // ARM exactly, including negative results (e.g. 0-0x100
+        // rounds to 0xFF at 8-bit).
+        if b21 == 1 && b10 == 0 && ((u == 0 && (opc5 == 0x08 || opc5 == 0x0C)) || (u == 1 && (opc5 == 0x08 || opc5 == 0x0C))) {
+            if size == 3 {
+                return None;
+            }
+            let desz = esize_of(size);
+            let sesz = desz * 2;
+            let nlanes = 128 / sesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            // op: 0=ADDHN, 1=RADDHN, 2=SUBHN, 3=RSUBHN.
+            let op = match (u, opc5) {
+                (0, 0x08) => 0u8,
+                (1, 0x08) => 1,
+                (0, 0x0C) => 2,
+                (1, 0x0C) => 3,
+                _ => return None,
+            };
+            let round: i128 = if op == 1 || op == 3 { 1i128 << (desz - 1) } else { 0 };
+            let mut narrow: u64 = 0;
+            for i in 0..nlanes {
+                let av = lane(vn, sesz, i) as i128;
+                let bv = lane(vm, sesz, i) as i128;
+                let v: i128 = match op {
+                    0 | 1 => av + bv + round,
+                    _ => av - bv + round,
+                };
+                let out = ((v >> desz) as u64) & ((1u64 << desz) - 1);
+                narrow = set_lane(narrow as u128, desz, i, out) as u64;
+            }
+            if q {
+                let lo = self.machine.cpu[0].qregs[rd][0];
+                self.set_q128(rd, lo as u128 | ((narrow as u128) << 64));
+            } else {
+                self.set_q64(rd, narrow);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // UADDL / UADDL2 (T782 B17): U=1, opc5==0x00, b21=1,
+        // b10==0 — the unsigned twin of the existing SADDL arm.
+        // Widening: narrow esz is 8/16/32 (size<=2); Q selects
+        // the SOURCE half; the dest is always the full 128-bit Vd.
+        if u == 1 && b21 == 1 && opc5 == 0x00 && b10 == 0 {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half_n: u128 = if q { vn >> 64 } else { vn & 0xFFFF_FFFF_FFFF_FFFF };
+            let half_m: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let dmask2: u64 = if wesz == 64 { u64::MAX } else { (1u64 << wesz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out = lane(half_n, nesz, i).wrapping_add(lane(half_m, nesz, i)) & dmask2;
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SMLSL / UMLSL (T782 B17): opc5==0x14, b21=1, b10==0 —
+        // the subtract twins of the long MULL/MLAL arm (opc5
+        // 0x04/0x10/0x18): Rd = old - widen(a)*widen(b), exact in
+        // i128/u128, low wesz bits kept. U=0 signed, U=1 unsigned.
+        if b21 == 1 && b10 == 0 && opc5 == 0x14 {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half_n: u128 = if q { vn >> 64 } else { vn & 0xFFFF_FFFF_FFFF_FFFF };
+            let half_m: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let old = self.q128(rd);
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let prod: u64 = if u == 1 {
+                    (lane(half_n, nesz, i) as u128 * lane(half_m, nesz, i) as u128) as u64
+                } else {
+                    (sext(lane(half_n, nesz, i), nesz) as i128
+                        * sext(lane(half_m, nesz, i), nesz) as i128) as u64
+                };
+                let out = lane(old, wesz, i).wrapping_sub(prod);
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SSUBW / USUBW (T782 B17): opc5==0x06, b21=1, b10==0 —
+        // the subtract twins of SADDW/UADDW: Rd = widen(Vn) -
+        // widen(Vm-half). SSUBW (U=0) saturates to the signed
+        // wesz range (i128 clamp); USUBW (U=1) wraps.
+        if b21 == 1 && opc5 == 0x06 && b10 == 0 {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let dmask2: u64 = if wesz == 64 { u64::MAX } else { (1u64 << wesz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out: u64 = if u == 1 {
+                    lane(vn, wesz, i).wrapping_sub(lane(half, nesz, i)) & dmask2
+                } else {
+                    let d = sext(lane(vn, wesz, i), wesz) as i128
+                        - sext(lane(half, nesz, i), nesz) as i128;
+                    let lo = -(1i128 << (wesz - 1));
+                    let hi = (1i128 << (wesz - 1)) - 1;
+                    (d.clamp(lo, hi) as u64) & dmask2
+                };
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // Vector FP three-same (T782 Step 1c build #4). CORRECTED
         // 2026-12-01: all seven forms have bit10==1 (the earlier
         // b10==0 table was wrong — the assembler proves it: fmul
@@ -3369,7 +4183,12 @@ impl Orchestrator {
         // 0x6e62fc20 (fdiv v0.2d), 0x4e62c420 (fmaxnm v0.2d).
         if b21 == 1
             && b10 == 1
-            && ((u == 0 && (opc5 == 0x1A || opc5 == 0x18))
+            && ((u == 0
+                && (opc5 == 0x1A
+                    || opc5 == 0x18
+                    || opc5 == 0x1E
+                    || opc5 == 0x19
+                    || opc5 == 0x1F))
                 || (u == 1 && (opc5 == 0x1A || opc5 == 0x1B || opc5 == 0x1F)))
         {
             let bit23 = (word >> 23) & 1 == 1;
@@ -3381,13 +4200,20 @@ impl Orchestrator {
                 (0, 0x18, false) => 4,    // FMAXNM
                 (0, 0x18, true) => 5,     // FMINNM
                 (1, 0x1A, false) => 6,    // FADDP-vector
-                _ => return None, // bit23==1 with U==1 is unallocated
+                (1, 0x1A, true) => 7,     // FABD (bit23=1)
+                (0, 0x1E, false) => 8,    // FMAX
+                (0, 0x1E, true) => 9,     // FMIN
+                (0, 0x19, false) => 10,   // FMLA
+                (0, 0x19, true) => 11,    // FMLS
+                (0, 0x1F, false) => 12,   // FRECPS
+                _ => return None, // (U=0, 0x1F, bit23=1) unallocated; bit23==1 with U==1 is unallocated
             };
             let esz: u32 = if size & 1 == 1 { 64 } else { 32 };
             let nlanes = datasize / esz as usize;
             let a = self.q128(rn) & dmask;
             let b = self.q128(rm) & dmask;
             let mut res: u128 = 0;
+            let old = self.q128(rd) & dmask;
             if op == 6 {
                 // FADDP-vector: pairwise over BOTH sources.
                 let elements = nlanes / 2;
@@ -3441,6 +4267,18 @@ impl Orchestrator {
                             3 => x / y,
                             4 => x.max(y), // FMAXNM: Rust max ignores a single NaN.
                             5 => x.min(y), // FMINNM: same.
+                            7 => (x - y).abs(), // FABD
+                            8 => {
+                                // FMAX: propagate a canonical NaN (mirror fp_scalar).
+                                if x.is_nan() || y.is_nan() { f64::NAN } else { x.max(y) }
+                            }
+                            9 => {
+                                // FMIN: propagate a canonical NaN.
+                                if x.is_nan() || y.is_nan() { f64::NAN } else { x.min(y) }
+                            }
+                            10 => f64::from_bits(lane(old, 64, i)) + x * y, // FMLA
+                            11 => f64::from_bits(lane(old, 64, i)) - x * y, // FMLS
+                            12 => 2.0 - x * y, // FRECPS
                             _ => unreachable!(),
                         };
                         res = set_lane(res, 64, i, out.to_bits());
@@ -3454,6 +4292,18 @@ impl Orchestrator {
                             3 => x / y,
                             4 => x.max(y),
                             5 => x.min(y),
+                            7 => (x - y).abs(), // FABD
+                            8 => {
+                                // FMAX: propagate a canonical NaN (mirror fp_scalar).
+                                if x.is_nan() || y.is_nan() { f32::NAN } else { x.max(y) }
+                            }
+                            9 => {
+                                // FMIN: propagate a canonical NaN.
+                                if x.is_nan() || y.is_nan() { f32::NAN } else { x.min(y) }
+                            }
+                            10 => f32::from_bits(lane(old, 32, i) as u32) + x * y, // FMLA
+                            11 => f32::from_bits(lane(old, 32, i) as u32) - x * y, // FMLS
+                            12 => 2.0 - x * y, // FRECPS
                             _ => unreachable!(),
                         };
                         res = set_lane(res, 32, i, out.to_bits() as u64);
@@ -4304,6 +5154,132 @@ impl Orchestrator {
                 self.set_q128(rd, res);
             } else {
                 self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SRSHR / URSHR (T782 B17): opc5==0x04, U=0/U=1.
+        // Rounding shift right: shift = 2*esz - imm (1..=esz);
+        // add 1<<(shift-1) before shifting. Signed uses i128
+        // math (shift==64 cannot overflow); unsigned uses u128.
+        if opc5 == 0x04 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let out: u64 = if u == 0 {
+                    (((sext(v, esz) as i128 + (1i128 << (shift - 1))) >> shift) as u64) & lmask
+                } else {
+                    (((v as u128 + (1u128 << (shift - 1))) >> shift) as u64) & lmask
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SRSRA / URSRA (T782 B17): opc5==0x06, U=0/U=1.
+        // Rounding shift right and accumulate into Rd (the old
+        // dest lane is added, wrapping at esz). Same shift
+        // decoding as SRSHR.
+        if opc5 == 0x06 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let shifted: u64 = if u == 0 {
+                    (((sext(v, esz) as i128 + (1i128 << (shift - 1))) >> shift) as u64) & lmask
+                } else {
+                    (((v as u128 + (1u128 << (shift - 1))) >> shift) as u64) & lmask
+                };
+                let out = lane(dst, esz, i).wrapping_add(shifted) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // RSHRN / SQRSHRN / SQRSHRUN / SQSHRUN (T782 B17):
+        // narrowing shifts. Dest esz = esz (8/16/32 only), source
+        // esz = 2*esz (always the full 128-bit Vn), shift =
+        // 2*esz - imm (1..=esz). Rounding variants add
+        // 1<<(shift-1) to the full-width source lane; saturating
+        // variants clamp to the dest range (signed for SQRSHRN,
+        // unsigned for SQRSHRUN/SQSHRUN). Q selects the DEST half
+        // (Q=0 low, Q=1 high, low preserved) — the same write
+        // pattern as the SHRN tail below.
+        if (u == 0 && (opc5 == 0x11 || opc5 == 0x13)) || (u == 1 && (opc5 == 0x11 || opc5 == 0x10)) {
+            if esz > 32 {
+                return None;
+            }
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let src_esz = esz * 2;
+            let src = self.q128(rn);
+            let nsrc = 128 / src_esz as usize;
+            // op: 0=RSHRN, 1=SQRSHRN, 2=SQRSHRUN, 3=SQSHRUN.
+            let op = match (u, opc5) {
+                (0, 0x11) => 0u8,
+                (0, 0x13) => 1,
+                (1, 0x11) => 2,
+                (1, 0x10) => 3,
+                _ => return None,
+            };
+            let mut narrow: u64 = 0;
+            for i in 0..nsrc {
+                let v = lane(src, src_esz, i);
+                let shifted: i128 = match op {
+                    0 | 1 | 2 => (sext(v, src_esz) as i128 + (1i128 << (shift - 1))) >> shift,
+                    _ => sext(v, src_esz) as i128 >> shift,
+                };
+                let out: u64 = match op {
+                    0 => (shifted as u64) & ((1u64 << esz) - 1),
+                    1 => {
+                        let lo = -(1i128 << (esz - 1));
+                        let hi = (1i128 << (esz - 1)) - 1;
+                        (shifted.clamp(lo, hi) as u64) & ((1u64 << esz) - 1)
+                    }
+                    _ => {
+                        let hi = (1i128 << esz) - 1;
+                        (shifted.clamp(0, hi) as u64) & ((1u64 << esz) - 1)
+                    }
+                };
+                narrow = set_lane(narrow as u128, esz, i, out) as u64;
+            }
+            if q {
+                let lo = self.machine.cpu[0].qregs[rd][0];
+                self.set_q128(rd, lo as u128 | ((narrow as u128) << 64));
+            } else {
+                self.set_q64(rd, narrow);
             }
             self.advance_pc(pc);
             return Some(Ok(()));
