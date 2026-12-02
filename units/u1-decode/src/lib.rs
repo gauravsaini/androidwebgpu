@@ -838,6 +838,20 @@ mod tests {
     }
 
     #[test]
+    fn t782b15_fp_regoffset_is_load_store() {
+        // T782 Build 15a (B15-1): FP/SIMD register-offset LDR/STR classify
+        // as LoadStore (V=1, bits[29:24]==111100, bit21==1, bits[11:10]==10).
+        // Words are assembler-verified encodings from the B15 sweep,
+        // incl. the APEX extension (ldr d0, 0xfc687920, rt-libm.so).
+        assert_eq!(ok_kind(0xBC6A_5921), InsnKind::LoadStore); // LDR S1, [X9, W10, UXTW #2]
+        assert_eq!(ok_kind(0xBC6A_7920), InsnKind::LoadStore); // LDR S0, [X9, X10, LSL #2]
+        assert_eq!(ok_kind(0xFC6A_5920), InsnKind::LoadStore); // LDR D0, [X9, W10, UXTW #3]
+        assert_eq!(ok_kind(0x3CAA_5920), InsnKind::LoadStore); // STR Q0, [X9, W10, UXTW #4]
+        assert_eq!(ok_kind(0x3CEA_5920), InsnKind::LoadStore); // LDR Q0, [X9, W10, UXTW #4]
+        assert_eq!(ok_kind(0xFC68_7920), InsnKind::LoadStore); // LDR D0, [X9, X8, LSL #3] (APEX, rt-libm.so)
+    }
+
+    #[test]
     fn atomics_and_exclusives_are_load_store() {
         // SWP variants (32-bit and 64-bit)
         assert_eq!(ok_kind(0xB820_8041), InsnKind::LoadStore); // SWP W0, W1, [X2]

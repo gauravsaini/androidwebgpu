@@ -21,6 +21,19 @@ pub fn decode(word: u32) -> Option<InsnKind> {
         return Some(InsnKind::LoadStore);
     }
 
+    // 0b. Load/store register (register offset), FP/SIMD (T782 Build 15a):
+    // size 111 V 01 opc 1 Rm option S 10 Rn Rt
+    // with bits[29:24] == 0b111100 (V=1), bit 21 == 1, bits[11:10] == 10.
+    // Lives here, not in ldst.rs: classify() routes bits[28:25] == 0b1110
+    // to this module, so an arm in ldst.rs can never fire for these words
+    // (ldst only sees 0b0100/0b1100, where bits[29:24] == 0b111100 is
+    // impossible). The FP word space executes in the U12 fast path
+    // (u12 fp_simd.rs), so U2 never sees it; classification here keeps
+    // the sweep honest.
+    if (word >> 24) & 0x3F == 0b111100 && (word >> 21) & 1 == 1 && (word >> 10) & 0x3 == 0b10 {
+        return Some(InsnKind::LoadStore);
+    }
+
     // 1. Conversion between floating-point and integer (ARM ARM C7.2.14)
     // sf 00 11110 type 1 rmode opcode Rn Rd
     if let Some(kind) = decode_float_int_conversion(word) {

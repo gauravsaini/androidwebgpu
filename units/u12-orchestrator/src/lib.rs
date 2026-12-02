@@ -9863,6 +9863,94 @@ mod tests {
     }
 
     #[test]
+    fn t782b15_fp_regoffset_ldr_str() {
+        // T782 Build 15a (B15-1): FP/SIMD register-offset LDR/STR via
+        // fp_simd (already handled there; these tests pin the behavior
+        // with valid in-RAM addresses instead of wild sweep seeds).
+        // Covers the 77-word B15-1 set and the 45-word APEX extension
+        // (ldr d0 0xfc687920 below is an rt-libm.so word).
+        let dst = RAM_BASE + 0x9000;
+        // ldr s1, [x9, w10, uxtw #2] (0xbc6a5921): addr = dst + 1*4.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xbc6a5921);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        {
+            let s = (dst + 4 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x3F80_0000, 0]);
+        // str q0, [x9, w10, uxtw #4] (0x3caa5920): addr = dst + 1*16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3caa5920);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        t781b_step(&mut o);
+        let s = (dst + 16 - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x1111_2222_3333_4444
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 8..s + 16].try_into().unwrap()),
+            0x5555_6666_7777_8888
+        );
+        // ldr q0, [x9, w10, uxtw #4] (0x3cea5920): addr = dst + 1*16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3cea5920);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        {
+            let s = (dst + 16 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 8].copy_from_slice(&0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+            o.machine_mut().ram[s + 8..s + 16].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444]
+        );
+        // APEX extension: ldr d0, [x9, x8, lsl #3] (0xfc687920):
+        // addr = dst + 1*8.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xfc687920);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[8] = 1;
+        {
+            let s = (dst + 8 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4000_0000_0000_0000, 0]);
+    }
+
+    #[test]
+    fn t782b15_fp_regoffset_undefined_qform_rejected() {
+        // T782 Build 15a (B15-1): Q-form with size != 00 is UNDEFINED
+        // (opc1 == 1 requires size == 00). Word 0x7cea5920 is the ldr-q0
+        // word with size flipped to 01: it must Halt, not execute.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7cea5920);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782b15_sp_relative_str_executes() {
+        // T782 Build 15a (B15-4): str w16, [sp, w11, uxtw #2] (0xb82b5bf0)
+        // executes in the section-23 fast path with cpu.sp as the base.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, dst, 0xb82b5bf0);
+        o.machine_mut().cpu[0].regs[11] = 1;
+        o.machine_mut().cpu[0].regs[16] = 0xDEAD_BEEF;
+        t781b_step(&mut o);
+        let s = (dst + 4 - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+    }
+
+    #[test]
     fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
         // The bn_mul_comba8 pattern (libcrypto.so +0xfbf58, offsets
         // 0xfc08c..0xfc0ac): MRS saves the flags, an ADDS clobbers

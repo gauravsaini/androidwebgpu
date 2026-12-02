@@ -2909,6 +2909,18 @@ mod tests {
     }
 
     #[test]
+    fn t782b15_sp_relative_str_still_traps_in_u2() {
+        // T782 Build 15a (B15-4): `str w16, [sp, w11, uxtw #2]`
+        // (0xb82b5bf0) still traps R_LS_SP in U2 by design: the Wave-4
+        // register file has no SP, so SP-relative forms live in the
+        // U12 fast path only (Build 11 precedent); step_vcpu tries the
+        // fast path first, so this trap is unreachable there. Pinned
+        // so a future IrOp change notices the design.
+        let ops = lift(&insn(0x4000, 0xb82b_5bf0, InsnKind::LoadStore));
+        assert_eq!(ops, vec![IrOp::Trap { reason: R_LS_SP }]);
+    }
+
+    #[test]
     fn trap_msub_stays_unsupported() {
         // MSUB X10, X10, X13, XZR (o0 = 1): out of scope -> honest trap
         let ops = lift(&insn(0x4000, 0x9b0d_fd4a, InsnKind::DataProc));
