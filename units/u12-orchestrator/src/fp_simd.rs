@@ -160,6 +160,12 @@ pub fn is_fp_simd_word(word: u32) -> bool {
     if (word & 0xFF00_0000) == 0xAC00_0000 || (word & 0xFF00_0000) == 0xAD00_0000 {
         return true;
     }
+    // T782 B18: FP/SIMD load/store literal (LDR S/D/Q,
+    // bits[29:24] == 011100). Exec claims opc 00/01/10; opc 11
+    // declines and halts loud via U1 (unallocated).
+    if (word >> 24) & 0x3F == 0x1C {
+        return true;
+    }
     false
 }
 
@@ -804,6 +810,12 @@ impl Orchestrator {
         // LDP / STP S pairs (T782 Step 1c build #4).
         if (word & 0xFF00_0000) == 0x2C00_0000 || (word & 0xFF00_0000) == 0x2D00_0000 {
             if let Some(r) = self.fp_ldp_stp_s(word, pc) {
+                return Some(r);
+            }
+        }
+        // T782 B18: FP LDR literal (LDR S/D/Q, [PC, #imm]).
+        if (word >> 24) & 0x3F == 0x1C {
+            if let Some(r) = self.fp_ldr_literal(word, pc) {
                 return Some(r);
             }
         }
@@ -6283,6 +6295,52 @@ impl Orchestrator {
         }
         if let Some(wbaddr) = wb {
             self.write_gp(rn, wbaddr, true);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 B18: FP LDR literal — LDR S/D/Q, [PC, #imm19*4].
+    // opc 011 V 00 imm19 Rt, bits[29:24] == 011100 (V=1).
+    // opc 00 = S (4 bytes), 01 = D (8), 10 = Q (16); opc 11 is
+    // unallocated and declines (loud U1 halt). Address is PC +
+    // sign_extend(imm19, 19)*4; the load uses the chunked
+    // fp_mem_load (page-straddling safe, fault-order atomic).
+    // Writeback follows the ARM V-register rules: S zeroes
+    // bits[127:32], D zeroes bits[127:64], Q writes all 128.
+    // MMIO (fp_mem_load None) declines to §24/U1, as with the
+    // other FP load arms.
+    // ------------------------------------------------------------------
+    fn fp_ldr_literal(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word >> 24) & 0x3F != 0x1C {
+            return None;
+        }
+        let opc = (word >> 30) & 0x3;
+        let nbytes: usize = match opc {
+            0b00 => 4,  // LDR S
+            0b01 => 8,  // LDR D
+            0b10 => 16, // LDR Q
+            _ => return None, // opc 11 unallocated
+        };
+        let rt = (word & 0x1F) as usize;
+        let imm19 = ((word >> 5) & 0x7FFFF) as i64;
+        let offset = ((imm19 << 45) >> 45) * 4; // sign-extend 19 bits
+        let addr = pc.wrapping_add(offset as u64);
+        let mut buf = [0u8; 16];
+        match self.fp_mem_load(addr, &mut buf[..nbytes]) {
+            Some(Ok(())) => {}
+            Some(Err(r)) => return Some(Err(r)),
+            None => return None,
+        }
+        match opc {
+            0b00 => self.set_q64(rt, u32::from_le_bytes(buf[0..4].try_into().unwrap()) as u64),
+            0b01 => self.set_q64(rt, u64::from_le_bytes(buf[0..8].try_into().unwrap())),
+            _ => {
+                let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                self.set_q128(rt, lo as u128 | ((hi as u128) << 64));
+            }
         }
         self.advance_pc(pc);
         Some(Ok(()))

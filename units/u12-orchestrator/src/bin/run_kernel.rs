@@ -139,6 +139,7 @@ fn print_help() {
     println!("  --enable-guest-quirks Enable legacy memblock/vmemmap guest-state interventions");
     println!("  --survey              Enable survey mode (discovery only, never progress)");
     println!("  --save-snapshot <PATH>  Write emulator snapshot to PATH after the run");
+    println!("                        (T782 B17a: on IllegalInstruction also writes PATH.fault.<step>)");
     println!("  --save-at <STEP>     With --save-snapshot: save when step counter reaches STEP and exit");
     println!("                        (default: save at end of run)");
     println!("  --save-every <N>     With --save-snapshot: auto-save every N steps to PATH.<step>");
@@ -820,6 +821,36 @@ fn main() {
                 break;
             }
             StepOutcome::Halted(reason) => {
+                // T782 B17a: fault snapshot — on IllegalInstruction,
+                // dump the pre-fault architectural state immediately
+                // so the next build resumes at this step instead of
+                // replaying billions of proven steps. At halt the PC
+                // still points at the faulting instruction (never
+                // advanced), the step counter is uncounted for the
+                // faulting instruction, and the halt flag is latched
+                // but cleared by the load path — so the snapshot IS
+                // pre-fault state and resumes AT the faulting word.
+                // Same format as --save-every (u64 LE step header +
+                // snapshot_full blob); path is {base}.fault.{steps}.
+                // Launch note: prune {base}.fault.* to the latest 2
+                // alongside rolling.snap.* (retention cap).
+                if let (Some(ref base), HaltReason::IllegalInstruction { .. }) =
+                    (&save_snapshot, &reason)
+                {
+                    let path = format!("{}.fault.{}", base, orch.steps());
+                    let blob = orch.snapshot_full();
+                    let mut out = Vec::with_capacity(8 + blob.len());
+                    out.extend_from_slice(&orch.steps().to_le_bytes());
+                    out.extend_from_slice(&blob);
+                    if fs::write(&path, &out).is_ok() {
+                        println!(
+                            "[fault-snapshot] Saved {} bytes to {} at step {} (IllegalInstruction)",
+                            out.len(),
+                            path,
+                            orch.steps()
+                        );
+                    }
+                }
                 halt_reason = Some(reason);
                 break;
             }

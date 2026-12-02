@@ -1766,6 +1766,17 @@ fn lift_load_store(insn: &Instruction) -> Vec<IrOp> {
         }];
     }
 
+    // 1F. FP LDR (literal) (T782 Build 18): opc 011 V 00 imm19 Rt
+    // with bits[29:24] == 0b011100 (top byte 0x1C/0x5C/0x9C).
+    // The U12 fast path executes these (fp_ldr_literal); IrOp has
+    // no scalar FP load, so the lifter traps honestly instead of
+    // falling through to the generic R_LS_UNSUPPORTED below.
+    // opc 11 (top byte 0xDC) is unallocated and never reaches the
+    // lifter (U1 Illegal).
+    if top == 0x1C || top == 0x5C || top == 0x9C {
+        return trap(R_FP_UNSUPPORTED);
+    }
+
     // 2Q. AdvSIMD load/store pair (LDP/STP Q, STNP/LDNP Q; Track T631):
     // bits[29:25] == 0b10110 (pins V=1, SIMD registers). Only opc == 0b10
     // (128-bit Q) has architectural state; S/D pair forms are Illegal in
@@ -3003,6 +3014,29 @@ mod tests {
                 size: 4
             }]
         );
+    }
+
+    #[test]
+    fn t782b18_fp_ldr_literal_traps_fp_unsupported() {
+        // T782 Build 18: FP LDR literal is U1-classified but has no
+        // scalar FP load in IrOp; the lifter names the gap (the U12
+        // fast path executes it). Wall word first.
+        for w in [
+            0x1C00_08E8u32, // ldr s8, 0x11c (wall word)
+            0x5C00_08E8,    // ldr d8, 0x11c
+            0x9C00_08E8,    // ldr q8, 0x11c
+            0x1C00_0000,    // ldr s0, #0
+            0x9CFF_FFFF,    // ldr q31, #-0x4
+        ] {
+            let ops = lift(&insn(0x4000, w, InsnKind::LoadStore));
+            assert_eq!(
+                ops,
+                vec![IrOp::Trap {
+                    reason: R_FP_UNSUPPORTED
+                }],
+                "0x{w:08X} must trap R_FP_UNSUPPORTED"
+            );
+        }
     }
 
     #[test]

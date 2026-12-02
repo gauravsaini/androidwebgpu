@@ -447,6 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn t782b18_fp_ldr_literal_wall_word_is_loadstore() {
+        // T782 Build 18: the B17b boot wall word 0x1C0008E8 is
+        // ldr s8, 0x11c (faulting PC 0x709D0E68 at step
+        // 16,727,126,653; opc 00 = S, Rt 8, imm19 0x47).
+        assert_eq!(ok_kind(0x1C00_08E8), InsnKind::LoadStore);
+        assert_eq!(ok_kind(0x5C00_08E8), InsnKind::LoadStore); // ldr d8, 0x11c
+        assert_eq!(ok_kind(0x9C00_08E8), InsnKind::LoadStore); // ldr q8, 0x11c
+        // opc 11 (top byte 0xDC) is unallocated: stays Illegal.
+        assert_illegal(0xDC00_0000);
+        assert_illegal(0xDC00_0020);
+    }
+
+    #[test]
     fn gb1_indexed_ldr_str_are_loadstore() {
         assert_eq!(ok_kind(0xF840_8C20), InsnKind::LoadStore); // ldr x0, [x1, #8]! (pre-index)
         assert_eq!(ok_kind(0xF840_8420), InsnKind::LoadStore); // ldr x0, [x1], #8 (post-index)

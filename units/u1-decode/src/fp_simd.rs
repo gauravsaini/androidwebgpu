@@ -34,6 +34,19 @@ pub fn decode(word: u32) -> Option<InsnKind> {
         return Some(InsnKind::LoadStore);
     }
 
+    // 0c. Load/store literal, FP/SIMD (T782 Build 18):
+    // opc 011 V 00 imm19 Rt with bits[29:24] == 0b011100 (V=1).
+    // opc 00 = LDR S, 01 = LDR D, 10 = LDR Q; opc 11 unallocated.
+    // Lives here, not in ldst.rs: classify() routes bits[28:25] ==
+    // 0b1110 to this module, so an arm in ldst.rs can never fire
+    // for these words (ldst only sees 0b0100/0b1100, where
+    // bits[29:24] == 0b011100 is impossible). The U12 fast path
+    // executes the load (fp_ldr_literal); U2 traps honestly
+    // (R_FP_UNSUPPORTED) — IrOp has no scalar FP load.
+    if let Some(kind) = decode_fp_ldr_literal(word) {
+        return Some(kind);
+    }
+
     // 1. Conversion between floating-point and integer (ARM ARM C7.2.14)
     // sf 00 11110 type 1 rmode opcode Rn Rd
     if let Some(kind) = decode_float_int_conversion(word) {
@@ -107,6 +120,22 @@ pub fn decode(word: u32) -> Option<InsnKind> {
     }
 
     None
+}
+
+/// Decode floating-point load/store literal (LDR S/D/Q):
+/// opc 011 V 00 imm19 Rt, bits[29:24] == 0b011100 (V=1).
+/// opc 00 = S (4 bytes), 01 = D (8 bytes), 10 = Q (16 bytes);
+/// opc 11 is unallocated. Address is PC + sign_extend(imm19, 19)*4.
+/// T782 Build 18: the B17b boot wall word 0x1C0008E8 (ldr s8, 0x11c)
+/// and the whole 72-word B18 sweep matrix were D4 u1-illegal here.
+fn decode_fp_ldr_literal(word: u32) -> Option<InsnKind> {
+    if (word >> 24) & 0x3F != 0b011100 {
+        return None;
+    }
+    match (word >> 30) & 0x3 {
+        0b00 | 0b01 | 0b10 => Some(InsnKind::LoadStore),
+        _ => None, // opc 11 unallocated
+    }
 }
 
 /// Decode conversion between floating-point and integer:
@@ -615,6 +644,42 @@ mod tests {
         assert_eq!(decode(0x7EE0_B800), None); // NEG D0, D0
         assert_eq!(decode(0x7E81_D400), None); // bit21 == 0
         assert_eq!(decode(0x7EA1_D800), None); // FRSQRTE S0, S0 (opcode 110110) — real insn, not FABD
+    }
+
+    #[test]
+    fn t782b18_fp_ldr_literal_classify() {
+        // T782 Build 18: FP LDR literal (S/D/Q) — the B18 sweep
+        // matrix (family-matrix-words.txt, 72 words, each
+        // probe-proven D4 u1-illegal on the B17b decoders).
+        // opc 00 = S, 01 = D, 10 = Q; every Rt, every imm19.
+        for w in [
+            0x1c000000, 0x1c000020, 0x1c0008e0, 0x1c7fffe0, 0x1cffffe0, 0x1cff8000, 0x1cff7fe0, 0x1c800000,
+            0x1c000008, 0x1c000028, 0x1c0008e8, 0x1c7fffe8, 0x1cffffe8, 0x1cff8008, 0x1cff7fe8, 0x1c800008,
+            0x1c00001f, 0x1c00003f, 0x1c0008ff, 0x1c7fffff, 0x1cffffff, 0x1cff801f, 0x1cff7fff, 0x1c80001f,
+            0x5c000000, 0x5c000020, 0x5c0008e0, 0x5c7fffe0, 0x5cffffe0, 0x5cff8000, 0x5cff7fe0, 0x5c800000,
+            0x5c000008, 0x5c000028, 0x5c0008e8, 0x5c7fffe8, 0x5cffffe8, 0x5cff8008, 0x5cff7fe8, 0x5c800008,
+            0x5c00001f, 0x5c00003f, 0x5c0008ff, 0x5c7fffff, 0x5cffffff, 0x5cff801f, 0x5cff7fff, 0x5c80001f,
+            0x9c000000, 0x9c000020, 0x9c0008e0, 0x9c7fffe0, 0x9cffffe0, 0x9cff8000, 0x9cff7fe0, 0x9c800000,
+            0x9c000008, 0x9c000028, 0x9c0008e8, 0x9c7fffe8, 0x9cffffe8, 0x9cff8008, 0x9cff7fe8, 0x9c800008,
+            0x9c00001f, 0x9c00003f, 0x9c0008ff, 0x9c7fffff, 0x9cffffff, 0x9cff801f, 0x9cff7fff, 0x9c80001f,
+        ] {
+            assert_eq!(decode(w), Some(InsnKind::LoadStore), "0x{w:08X} must classify");
+        }
+        // Wall-word field proof: 0x1C0008E8 is ldr s8, 0x11c
+        // (opc 00 = S, Rt 8, imm19 0x47, offset 0x47*4 = 0x11c).
+        let w = 0x1C00_08E8u32;
+        assert_eq!((w >> 30) & 0x3, 0b00); // S
+        assert_eq!(w & 0x1F, 8); // Rt 8
+        let imm19 = ((w >> 5) & 0x7FFFF) as i32;
+        assert_eq!(imm19, 0x47);
+        assert_eq!(((imm19 << 13) >> 13) * 4, 0x11c); // sign-extended offset
+        // opc 11 is unallocated: stays Illegal, never fake-decoded
+        // (sweep negative controls dc000000 / dc000020).
+        assert_eq!(decode(0xDC00_0000), None);
+        assert_eq!(decode(0xDC00_0020), None);
+        // Neighbour check: the GP LDR literal form is ldst's, not
+        // this arm's — it must not classify here.
+        assert_eq!(decode(0x5800_0040), None); // ldr x0, [pc, #8]
     }
 
     #[test]

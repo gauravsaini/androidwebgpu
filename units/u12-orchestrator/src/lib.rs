@@ -10536,6 +10536,93 @@ mod tests {
         assert_eq!(o.machine().cpu[0].qregs[3], [0x3F00_0000, 0]);
     }
 
+    #[test]
+    fn t782b17a_fault_snapshot_resume_primitive() {
+        // T782 B17a: the fault-snapshot resume primitive — an
+        // IllegalInstruction halt (AES word 0x4e286800, deferred
+        // crypto, never implemented) leaves the PC on the faulting
+        // word and the step counter uncounted; snapshot_full +
+        // restore_full + clear_halt reproduces that state, and
+        // overwriting the faulting word with NOP lets the engine
+        // step past it. Mirrors the run_kernel load path exactly
+        // (8-byte LE step header + blob, orch.steps = saved).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x4e28_6800);
+        let outcome = o.step_vcpu();
+        assert!(matches!(outcome, StepOutcome::Halted(_)));
+        // PC still points at the faulting word; the faulting step
+        // is uncounted.
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE);
+        let steps = o.steps();
+        assert_eq!(steps, 0);
+        // Snapshot + restore (mirror run_kernel load: header + blob).
+        let blob = o.snapshot_full();
+        let mut out = Vec::with_capacity(8 + blob.len());
+        out.extend_from_slice(&steps.to_le_bytes());
+        out.extend_from_slice(&blob);
+        let saved_steps = u64::from_le_bytes(out[..8].try_into().unwrap());
+        assert_eq!(saved_steps, steps);
+        let mut o2 = Orchestrator::restore_full(&out[8..]).unwrap();
+        o2.clear_halt();
+        o2.steps = saved_steps;
+        assert_eq!(o2.steps(), steps);
+        assert_eq!(o2.machine().cpu[0].pc, T781B_CODE);
+        // Overwrite the faulting word with NOP: the resumed engine
+        // steps past it (Continue, PC+4).
+        let s = (T781B_CODE - RAM_BASE) as usize;
+        o2.machine_mut().ram[s..s + 4].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+        t781b_step(&mut o2);
+        assert_eq!(o2.machine().cpu[0].pc, T781B_CODE + 4);
+    }
+
+    #[test]
+    fn t782b18_fp_ldr_literal_executes() {
+        // T782 Build 18: FP LDR literal executes in the fast path.
+        // Wall word first: ldr s8, #0x11c at T781B_CODE; the float
+        // 1.5 sits at PC+0x11c and must land in s8 (upper bits zero).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1C00_08E8);
+        let s = (T781B_CODE + 0x11C - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 4].copy_from_slice(&0x3FC0_0000u32.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        assert_eq!(o.machine().cpu[0].qregs[8], [0x3FC0_0000, 0]);
+        // D form: ldr d3, #0x8 (0x5c000043); 3.0 at PC+0x8.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x5C00_0043);
+        let s = (T781B_CODE + 0x8 - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 8].copy_from_slice(&0x4008_0000_0000_0000u64.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x4008_0000_0000_0000, 0]);
+        // Q form: ldr q5, #0x40 (0x9c000205); 16 bytes at
+        // PC+0x40, low half first. (A negative offset would put the
+        // test value over the instruction word itself.)
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9C00_0205);
+        let s = (T781B_CODE + 0x40 - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 8].copy_from_slice(&0x0807_0605_0403_0201u64.to_le_bytes());
+        o.machine_mut().ram[s + 8..s + 16].copy_from_slice(&0x100F_0E0D_0C0B_0A09u64.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        assert_eq!(
+            o.machine().cpu[0].qregs[5],
+            [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09]
+        );
+        // S form, negative offset: ldr s8, #-0x4 (0x1cffffe8) at
+        // PC+0x100; the 4-byte value at PC-0x4 cannot overlap the
+        // instruction word. Proves imm19 sign extension.
+        let pc = T781B_CODE + 0x100;
+        let mut o = sp_test_orchestrator(pc, T781B_USP, 0x1CFF_FFE8);
+        let s = (pc - 0x4 - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 4].copy_from_slice(&0x3FC0_0000u32.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        assert_eq!(o.machine().cpu[0].qregs[8], [0x3FC0_0000, 0]);
+        // S form, Rt 31: ldr s31, #0x4 (0x1c00003f); -2.0 at PC+0x4.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1C00_003F);
+        let s = (T781B_CODE + 0x4 - RAM_BASE) as usize;
+        o.machine_mut().ram[s..s + 4].copy_from_slice(&0xC000_0000u32.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        assert_eq!(o.machine().cpu[0].qregs[31], [0xC000_0000, 0]);
+    }
 
     #[test]
     fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
