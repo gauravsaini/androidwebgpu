@@ -664,6 +664,9 @@ pub fn is_guest_trap_word(word: u32) -> bool {
 #[derive(Clone, Copy, Default)]
 struct TlbEntry {
     valid: bool,
+    /// T782 Build 14: generation the entry was inserted under.
+    /// Must equal SoftTlb::gen to hit (see tlb_lookup_in).
+    gen: u64,
     va_page: u64,
     pa_page: u64,
     ttbr0: u64,
@@ -689,6 +692,11 @@ struct SoftTlb {
     entries: [TlbEntry; 512],
     lookups: u64,
     hits: u64,
+    /// T782 Build 14: invalidation generation. invalidate_tlb()
+    /// bumps this (O(1)) instead of zeroing `entries`; a lookup
+    /// only hits when the entry's generation matches, so stale
+    /// entries can never hit again (see tlb_lookup_in).
+    gen: u64,
 }
 
 impl Default for SoftTlb {
@@ -697,6 +705,7 @@ impl Default for SoftTlb {
             entries: [TlbEntry::default(); 512],
             lookups: 0,
             hits: 0,
+            gen: 0,
         }
     }
 }
@@ -756,6 +765,7 @@ fn tlb_lookup_in(
         El::El1 => 1,
     };
     if e.valid
+        && e.gen == tlb.gen
         && e.va_page == va_page
         && e.ttbr0 == sysregs.ttbr0_el1
         && e.ttbr1 == sysregs.ttbr1_el1
@@ -798,6 +808,7 @@ fn tlb_insert_in(
     };
     tlb.entries[SoftTlb::index(va_page)] = TlbEntry {
         valid: true,
+        gen: tlb.gen,
         va_page,
         pa_page: pa & !0xFFF,
         ttbr0: sysregs.ttbr0_el1,
@@ -1668,20 +1679,30 @@ impl Orchestrator {
     }
 
     /// T774: drop every cached translation (vmemmap installer path).
+    /// T782 Build 14: O(1) generation bump instead of zeroing the
+    /// 512-entry array (the Build 13 native regression: 8.52 vs 8.78
+    /// MIPS; the flush ran on every TLBI + vmemmap install). Stale
+    /// entries keep the old generation and can never hit again:
+    /// tlb_lookup_in requires e.gen == tlb.gen, and tlb_insert_in
+    /// stamps every new entry with the current generation.
     pub fn invalidate_tlb(&self) {
         let mut tlb = self.tlb.borrow_mut();
-        tlb.entries = [TlbEntry::default(); 512];
+        tlb.gen = tlb.gen.wrapping_add(1);
     }
 
     /// T774-hotfix #19.3: drop every cached entry for one VA page
     /// (TLBI VAE1/VAAE1/VALE1/VAALE1). Over-invalidation across
     /// access/EL/TTBR is safe: the next translation just re-walks.
     pub fn tlb_invalidate_va(&self, va_page: u64) {
+        // T782 Build 14: O(1) direct-index invalidation (was a linear
+        // scan of all 512 entries on every single-page TLBI; the
+        // Build 13 native regression: 8.52 vs 8.78 MIPS). The slot
+        // holds at most one page (direct-mapped), so checking the tag
+        // at that index drops exactly the matching page and no other.
         let mut tlb = self.tlb.borrow_mut();
-        for e in tlb.entries.iter_mut() {
-            if e.valid && e.va_page == va_page {
-                *e = TlbEntry::default();
-            }
+        let e = &mut tlb.entries[SoftTlb::index(va_page)];
+        if e.valid && e.va_page == va_page {
+            e.valid = false;
         }
     }
 
@@ -3121,75 +3142,74 @@ fn t768_classify(word: u32) -> usize {
             return Some(Ok(()));
         }
 
-        // 5c. T782 Build 13 (CHS rate fix): long multiply UMULL/SMULL/
-        // UMADDL/SMADDL/UMSUBL/SMSUBL + UMULH/SMULH. Measured 200M-step
-        // window: long_mul = 370,019 (6.7% of fast-path misses); top
-        // words include UMULL 0x9BA17D2A. Guard mirrors U2's 3-source
-        // decode exactly (bits 28:24 == 0x1B; op54 = bits 30:29;
-        // op31 = bits 23:21; o0 = bit 15): long family is o0 == 0,
-        // op31 == 001 (signed) or 101 (unsigned), op54 == 0 (ADD) or
-        // 1 (SUB), sf == 1. UMULH/SMULH are op31 == 110/010, op54 == 0,
-        // o0 == 0, and REQUIRE Ra == 31 (U2 traps otherwise); SUB with
-        // Ra == 31 also traps in U2 (R_MADD_LONG), so both fall through
-        // (None) here and are never claimed. Formulas mirror
-        // interpret_miss_ops exactly (u32 widening; signed via i32->i64;
-        // UMULH/SMULH via u128/i128 high half). No flags, no memory.
+        // 5c. T782 Build 14 (SMSUBL wall fix; Build 13 CHS rate fix):
+        // long multiply UMULL/SMULL/UMADDL/SMADDL/UMSUBL/SMSUBL +
+        // UMULH/SMULH. Measured 200M-step window: long_mul = 370,019
+        // (6.7% of fast-path misses); top words include UMULL
+        // 0x9BA17D2A. Guard mirrors U2's corrected 3-source decode
+        // (bits 28:24 == 0x1B; op54 = bits 30:29; op31 = bits 23:21;
+        // o0 = bit 15): per ARM DDI 0487, op54 is ALWAYS 00 for this
+        // family and o0 is the ADD/SUB select (0 = ADD, 1 = SUB).
+        // Build 13 read SUB from op54 == 1 and gated o0 == 0, so the
+        // live wall word 0x9b28e328 (smsubl x8, w25, w8, x24) fell
+        // through and halted Step 4 at step 4,459,996,924. Ra == 31
+        // with o0 == 1 is the valid SMNEGL/UMNEGL (0 - prod); op54
+        // != 0 falls through (None) to the U2 lift, which traps
+        // honestly. UMULH/SMULH are op31 == 110/010, op54 == 0,
+        // o0 == 0, and REQUIRE Ra == 31 (U2 traps otherwise).
+        // Formulas mirror interpret_miss_ops exactly (u32 widening;
+        // signed via i32->i64; UMULH/SMULH via u128/i128 high half).
+        // No flags, no memory.
         if (word >> 24) & 0x1F == 0x1B {
             let op54 = (word >> 29) & 0x3;
             let op31 = (word >> 21) & 0x7;
             let o0 = (word >> 15) & 1;
             let sf = (word >> 31) & 1;
-            if sf == 1 && o0 == 0 && (op54 == 0 || op54 == 1) && (op31 == 0b001 || op31 == 0b101) {
+            if sf == 1 && op54 == 0 && (op31 == 0b001 || op31 == 0b101) {
                 let rm = ((word >> 16) & 0x1F) as usize;
                 let ra = ((word >> 10) & 0x1F) as usize;
                 let rn = ((word >> 5) & 0x1F) as usize;
                 let rd = (word & 0x1F) as usize;
                 let is_unsigned = op31 == 0b101;
-                let is_sub = op54 == 1;
-                if ra != 31 || !is_sub {
-                    let n = if rn == 31 {
-                        0
+                let is_sub = o0 == 1;
+                let n = if rn == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                let m = if rm == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rm]
+                };
+                // Ra == 31 reads as 0 (XZR), so the SUB form with
+                // Ra == 31 is the valid SMNEGL/UMNEGL (0 - prod).
+                let a = if ra == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[ra]
+                };
+                let val = if is_unsigned {
+                    let prod = (n as u32 as u64).wrapping_mul(m as u32 as u64);
+                    if is_sub {
+                        a.wrapping_sub(prod)
                     } else {
-                        self.machine.cpu[0].regs[rn]
-                    };
-                    let m = if rm == 31 {
-                        0
-                    } else {
-                        self.machine.cpu[0].regs[rm]
-                    };
-                    let val = if is_unsigned {
-                        let prod = (n as u32 as u64).wrapping_mul(m as u32 as u64);
-                        if ra == 31 {
-                            prod
-                        } else {
-                            let a = self.machine.cpu[0].regs[ra];
-                            if is_sub {
-                                a.wrapping_sub(prod)
-                            } else {
-                                a.wrapping_add(prod)
-                            }
-                        }
-                    } else {
-                        let prod = (((n as u32 as i32) as i64)
-                            .wrapping_mul((m as u32 as i32) as i64))
-                            as u64;
-                        if ra == 31 {
-                            prod
-                        } else {
-                            let a = self.machine.cpu[0].regs[ra];
-                            if is_sub {
-                                a.wrapping_sub(prod)
-                            } else {
-                                a.wrapping_add(prod)
-                            }
-                        }
-                    };
-                    if rd != 31 {
-                        self.machine.cpu[0].regs[rd] = val;
+                        a.wrapping_add(prod)
                     }
-                    self.machine.cpu[0].pc = pc.wrapping_add(4);
-                    return Some(Ok(()));
+                } else {
+                    let prod =
+                        (((n as u32 as i32) as i64).wrapping_mul((m as u32 as i32) as i64)) as u64;
+                    if is_sub {
+                        a.wrapping_sub(prod)
+                    } else {
+                        a.wrapping_add(prod)
+                    }
+                };
+                if rd != 31 {
+                    self.machine.cpu[0].regs[rd] = val;
                 }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
             }
             if sf == 1 && o0 == 0 && op54 == 0 && (op31 == 0b110 || op31 == 0b010) {
                 let rm = ((word >> 16) & 0x1F) as usize;
@@ -7055,6 +7075,11 @@ fn t768_classify(word: u32) -> usize {
             if self.survey_mode {
                 return self.survey_skip_instruction(pc, word, Some(kind));
             }
+            // T782 Build 14: print the faulting word with the halt.
+            // The Build 13 SMSUBL wall was diagnosed from the halt PC
+            // alone; the word makes the next wall diagnosable from
+            // the log line itself (run_kernel prints it too).
+            eprintln!("[halt] Unsupported at {pc:#018x}: word {word:#010x} reason: {reason}");
             let halt = HaltReason::Unsupported { addr: pc, reason };
             self.halted = Some(halt.clone());
             return StepOutcome::Halted(halt);
@@ -9650,6 +9675,191 @@ mod tests {
         assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
         assert_eq!(o.machine().cpu[0].regs[0], 1);
         assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    // ---- T782 Build 14: SMSUBL/UMSUBL/SMNEGL/UMNEGL fix + SoftTlb O(1)
+    // flush ----
+    //
+    // Expert #61: Build 13 read SUB from op54 == 1 and gated o0 == 0,
+    // but per ARM DDI 0487 op54 is always 00 and o0 (bit 15) is the
+    // ADD/SUB select, so the live wall word 0x9b28e328 (smsubl x8, w25,
+    // w8, x24) trapped. Every word below was verified against the real
+    // assembler (aarch64-linux-gnu-as + objdump) before authoring.
+
+    #[test]
+    fn t782b14_smsubl_halt_word_round_trip() {
+        // smsubl x8, w25, w8, x24 (0x9b28e328): x8 = x24 - w25 * w8
+        // = 100 - 3 * 2 = 94. The live Step 4 wall word.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9B28_E328);
+        o.machine_mut().cpu[0].regs[25] = 3;
+        o.machine_mut().cpu[0].regs[8] = 2;
+        o.machine_mut().cpu[0].regs[24] = 100;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 94);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b14_smsubl_negative_operands_round_trip() {
+        // smsubl x8, w25, w12, x8 (0x9b2ca328): w25 = -2, w12 = 3,
+        // x8 = 10 -> x8 = 10 - (-2 * 3) = 16. Rd == Ra aliasing.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9B2C_A328);
+        o.machine_mut().cpu[0].regs[25] = 0xFFFF_FFFE;
+        o.machine_mut().cpu[0].regs[12] = 3;
+        o.machine_mut().cpu[0].regs[8] = 10;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 16);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b14_umsubl_round_trip() {
+        // umsubl x8, w25, w8, x24 (0x9ba8e328): w25 = 0xFFFFFFFF,
+        // w8 = 2, x24 = 5 -> x8 = 5 - 0x1_FFFF_FFFE
+        // = 0xFFFF_FFFE_0000_0007 (wrapping).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9BA8_E328);
+        o.machine_mut().cpu[0].regs[25] = 0xFFFF_FFFF;
+        o.machine_mut().cpu[0].regs[8] = 2;
+        o.machine_mut().cpu[0].regs[24] = 5;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 0xFFFF_FFFE_0000_0007);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b14_smnegl_ra31_zero_minus_prod() {
+        // smnegl x8, w25, w8 (0x9b28ff28): Ra = XZR, w25 = -3, w8 = 4
+        // -> x8 = 0 - (-3 * 4) = 12.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9B28_FF28);
+        o.machine_mut().cpu[0].regs[25] = 0xFFFF_FFFD;
+        o.machine_mut().cpu[0].regs[8] = 4;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 12);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b14_umnegl_ra31_zero_minus_prod() {
+        // umnegl x8, w25, w8 (0x9ba8ff28): Ra = XZR, w25 = 3, w8 = 4
+        // -> x8 = 0 - 12 = 0xFFFF_FFFF_FFFF_FFF4.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9BA8_FF28);
+        o.machine_mut().cpu[0].regs[25] = 3;
+        o.machine_mut().cpu[0].regs[8] = 4;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 0xFFFF_FFFF_FFFF_FFF4);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b14_op54_nonzero_halts_unsupported() {
+        // 0xbb2ca328 (op54 = 01) is not a multiply form: the step must
+        // halt Unsupported (reason pinned to R_DP_UNSUPPORTED by the
+        // U2 test t782b14_op54_nonzero_rejected), never execute.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xBB2C_A328);
+        assert!(matches!(
+            o.step_vcpu(),
+            StepOutcome::Halted(HaltReason::Unsupported { .. })
+        ));
+        assert_eq!(o.machine().cpu[0].pc, pc);
+    }
+
+    #[test]
+    fn t782b14_tlb_invalidate_va_drops_only_matching_page() {
+        // Build 14 O(1) invalidate_va: dropping va must not drop va2
+        // (neighbouring page, same 2M block). Stats prove it: va
+        // misses again after the invalidate, va2 still hits.
+        let o = t774_tlb_orchestrator();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        let va2 = va + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (4, 2));
+        o.tlb_invalidate_va(va & !0xFFF);
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (5, 2), "va must miss after invalidate_va");
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (6, 3), "va2 must still hit");
+        // Invalidating an uncached page is a no-op, not a flush.
+        o.tlb_invalidate_va(0xFFFF_FF80_096A_D000);
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(o.tlb_stats(), (7, 4), "va re-cached above, must hit");
+    }
+
+    #[test]
+    fn t782b14_tlb_generation_bump_invalidates_all() {
+        // Build 14 O(1) invalidate_tlb: the generation bump must make
+        // every stale entry miss (a stale hit would show extra hits
+        // below), and the re-walk must still return the right PA.
+        let o = t774_tlb_orchestrator();
+        let va = 0xFFFF_FF80_096A_B158u64;
+        let va2 = va + 0x1000;
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (4, 2));
+        o.invalidate_tlb();
+        assert_eq!(
+            o.translate_va_detailed(va, Access::Read).unwrap(),
+            0x416A_B158
+        );
+        assert_eq!(
+            o.tlb_stats(),
+            (5, 2),
+            "stale va entry must miss after generation bump"
+        );
+        assert_eq!(
+            o.translate_va_detailed(va2, Access::Read).unwrap(),
+            0x416A_C158
+        );
+        assert_eq!(o.tlb_stats(), (6, 2), "stale va2 entry must miss too");
     }
 
     #[test]

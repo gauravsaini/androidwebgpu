@@ -976,6 +976,13 @@ fn main() {
     match halt_reason {
         Some(ref reason) => {
             println!("[halt] Reason: {reason:?}");
+            // T782 Build 14: print the faulting word for an
+            // Unsupported halt (same word as the lib.rs eprintln).
+            if let HaltReason::Unsupported { addr, .. } = reason {
+                if let Some((_, Ok(w))) = orch.debug_fetch_around(*addr, 1).into_iter().next() {
+                    println!("[halt] Faulting word at {addr:#018x}: {w:#010x}");
+                }
+            }
             println!("[cpu] Registers at halt:");
             for r in 0..31 {
                 print!("  x{:02}={:#018x}", r, orch.machine().cpu[0].regs[r]);

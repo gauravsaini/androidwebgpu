@@ -82,8 +82,6 @@ const R_SUB_SHIFT: &str = "DataProc: shifted SUB register operand is not express
 const R_CLZ32: &str = "DataProc: 32-bit CLZ width is not expressible in IrOp::Clz";
 const R_MADD32: &str = "DataProc: 32-bit MADD width is not expressible in IrOp::Madd";
 const R_MSUB: &str = "DataProc: MSUB is not implemented (GB-8 is MADD-64 only)";
-const R_MADD_LONG: &str =
-    "DataProc: long-multiply (SMADDL/UMADDL/SMSUBL/UMSUBL/SMULH/UMULH) is not implemented";
 const R_ADD32_REG: &str = "DataProc: 32-bit ADD register width is not expressible in IrOp::Add";
 const R_ADD_SHIFT: &str =
     "DataProc: shifted or extended ADD register operand is not expressible in IrOp";
@@ -1382,24 +1380,36 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
         }
         // SMADDL/SMSUBL/UMADDL/UMSUBL + SMULL/UMULL (2026-10-03):
         // 32-bit to 64-bit multiply long, with optional accumulate.
-        // op31=001 (signed) or 101 (unsigned), o0=0, sf=1.
-        // op54=00 (ADD) or 01 (SUB). Ra=31 (XZR) means no accumulate.
+        // T782 Build 14 (expert #61): per ARM DDI 0487 (Data-processing,
+        // 3 source), op54 (bits 30:29) is ALWAYS 00 for this family;
+        // o0 (bit 15) is the ADD/SUB select (0 = ADD, 1 = SUB). Build 13
+        // read SUB from op54 == 1 and gated o0 == 0, so every genuine
+        // SMSUBL/UMSUBL trapped: the live wall word 0x9b28e328
+        // (smsubl x8, w25, w8, x24; op54 = 00, o0 = 1) halted the
+        // Step 4 forward run at step 4,459,996,924. Ra = 31 (XZR) with
+        // o0 = 0 is SMULL/UMULL; with o0 = 1 it is the valid
+        // SMNEGL/UMNEGL (Xd = 0 - prod), NOT a trap. op54 != 0 is not
+        // a multiply form: it falls through to the honest traps below.
+        // All four SUB words were verified against
+        // aarch64-linux-gnu-as + objdump before authoring.
         // (2026-10-03: SMADDL 0x9B2C2328 at 0xffffff8008355394 halted boot
         // at 20,555,721 steps; Ra=x8 was trapping as R_DP_UNSUPPORTED.)
-        if o0 == 0 && (op31 == 0b101 || op31 == 0b001) && (op54 == 0 || op54 == 1) {
-            if word >> 31 == 0 {
-                return trap(R_DP_UNSUPPORTED);
-            }
+        if word >> 31 == 1 && op54 == 0 && (op31 == 0b101 || op31 == 0b001) {
             let rm = ((word >> 16) & 0x1F) as u8;
             let ra = ((word >> 10) & 0x1F) as u8;
             let rn = ((word >> 5) & 0x1F) as u8;
             let rd = (word & 0x1F) as u8;
             let is_unsigned = op31 == 0b101;
-            let is_sub = op54 == 1;
+            let is_sub = o0 == 1;
             if ra == 31 {
-                // No accumulate: SMULL/UMULL. SUB with Ra=XZR is unusual; trap.
+                // No accumulate: SMULL/UMULL (ADD) or SMNEGL/UMNEGL
+                // (SUB: Xd = 0 - prod; the interpreter reads XZR as 0).
                 if is_sub {
-                    return trap(R_MADD_LONG);
+                    if is_unsigned {
+                        return vec![IrOp::Umsubl { dst: rd, n: rn, m: rm, a: 31 }];
+                    } else {
+                        return vec![IrOp::Smsubl { dst: rd, n: rn, m: rm, a: 31 }];
+                    }
                 }
                 if is_unsigned {
                     return vec![IrOp::Umull { dst: rd, n: rn, m: rm }];
@@ -1420,9 +1430,8 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
                 return vec![IrOp::Smaddl { dst: rd, n: rn, m: rm, a: ra }];
             }
         }
-        if op54 == 0b10 {
-            return trap(R_MADD_LONG);
-        }
+        // op54 != 0 is not a multiply form at all (DDI 0487: op54 is
+        // always 00 here); it falls through to R_DP_UNSUPPORTED below.
         if op54 != 0 || op31 != 0 || o0 != 0 {
             return trap(R_DP_UNSUPPORTED);
         }
@@ -2802,8 +2811,10 @@ mod tests {
 
     #[test]
     fn smsubl_lift() {
-        // SMSUBL X8, W25, W12, X8 (word 0xBB2C2328). Xd = Xa - (i64)Wn * (i64)Wm.
-        let ops = lift(&insn(0x4000, 0xBB2C_2328, InsnKind::DataProc));
+        // SMSUBL X8, W25, W12, X8 (word 0x9B2CA328, assembler-verified).
+        // Xd = Xa - (i64)Wn * (i64)Wm. The old word 0xBB2C2328 (op54=01)
+        // was never an SMSUBL: objdump prints it as a raw .word.
+        let ops = lift(&insn(0x4000, 0x9B2C_A328, InsnKind::DataProc));
         assert_eq!(
             ops,
             vec![IrOp::Smsubl { dst: 8, n: 25, m: 12, a: 8 }]
@@ -2822,11 +2833,71 @@ mod tests {
 
     #[test]
     fn umsubl_lift() {
-        // UMSUBL X8, W25, W12, X8 (word 0xBBAC2328). Xd = Xa - (u64)Wn * (u64)Wm.
-        let ops = lift(&insn(0x4000, 0xBBAC_2328, InsnKind::DataProc));
+        // UMSUBL X8, W25, W12, X8 (word 0x9BACA328, assembler-verified).
+        // Xd = Xa - (u64)Wn * (u64)Wm. (Old word 0xBBAC2328: op54=01,
+        // not a UMSUBL; objdump prints it as a raw .word.)
+        let ops = lift(&insn(0x4000, 0x9BAC_A328, InsnKind::DataProc));
         assert_eq!(
             ops,
             vec![IrOp::Umsubl { dst: 8, n: 25, m: 12, a: 8 }]
+        );
+    }
+
+    #[test]
+    fn t782b14_smsubl_halt_word_lift() {
+        // T782 Build 14: the live Step 4 wall word 0x9b28e328
+        // (smsubl x8, w25, w8, x24; halt step 4,459,996,924).
+        // Assembler-verified: op54 = 00, o0 = 1 (SUB).
+        let ops = lift(&insn(0x4000, 0x9B28_E328, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Smsubl { dst: 8, n: 25, m: 8, a: 24 }]
+        );
+    }
+
+    #[test]
+    fn t782b14_umsubl_lift() {
+        // UMSUBL X8, W25, W8, X24 (word 0x9ba8e328, assembler-verified).
+        let ops = lift(&insn(0x4000, 0x9BA8_E328, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Umsubl { dst: 8, n: 25, m: 8, a: 24 }]
+        );
+    }
+
+    #[test]
+    fn t782b14_smnegl_lift() {
+        // SMNEGL X8, W25, W8 (word 0x9b28ff28, assembler-verified):
+        // Ra = XZR with o0 = 1 is the valid SMNEGL, Xd = 0 - prod.
+        let ops = lift(&insn(0x4000, 0x9B28_FF28, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Smsubl { dst: 8, n: 25, m: 8, a: 31 }]
+        );
+    }
+
+    #[test]
+    fn t782b14_umnegl_lift() {
+        // UMNEGL X8, W25, W8 (word 0x9ba8ff28, assembler-verified).
+        let ops = lift(&insn(0x4000, 0x9BA8_FF28, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Umsubl { dst: 8, n: 25, m: 8, a: 31 }]
+        );
+    }
+
+    #[test]
+    fn t782b14_op54_nonzero_rejected() {
+        // T782 Build 14: op54 = 01 is not a multiply form (DDI 0487:
+        // op54 is always 00 here). 0xbb2ca328 is the old, wrong
+        // "smsubl" word from the pre-fix test: objdump prints it as a
+        // raw .word. It must trap, never lift.
+        let ops = lift(&insn(0x4000, 0xBB2C_A328, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Trap {
+                reason: R_DP_UNSUPPORTED
+            }]
         );
     }
 
@@ -2845,13 +2916,17 @@ mod tests {
     }
 
     #[test]
-    fn trap_madd_long_stays_unsupported() {
-        // SMADDL X10, W10, W13, XZR (op54 = 01): out of scope -> honest trap
+    fn t782b14_op54_nonzero_traps_unsupported() {
+        // T782 Build 14: 0xdb0d7d4a was misread as "SMADDL X10, W10,
+        // W13, XZR (op54 = 01)". Per ARM DDI 0487 op54 is ALWAYS 00
+        // for the 3-source multiply family, so this word (op54 = 01)
+        // is not a multiply at all (aarch64-linux-gnu-objdump prints
+        // it as a raw .word, no decode). Honest trap: R_DP_UNSUPPORTED.
         let ops = lift(&insn(0x4000, 0xdb0d_7d4a, InsnKind::DataProc));
         assert_eq!(
             ops,
             vec![IrOp::Trap {
-                reason: R_MADD_LONG
+                reason: R_DP_UNSUPPORTED
             }]
         );
     }
