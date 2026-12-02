@@ -4,8 +4,35 @@
 use std::fs;
 use u12_orchestrator::{Orchestrator, StepOutcome};
 
-const KERNEL_PATH: &str = "/home/hatch/workspace/.cache-aosp/Image";
-const DTB_PATH: &str = "/home/hatch/workspace/androidwebgpu/guest-image/minimal-virt.dtb";
+// Kernel Image + DTB are host files, not repo files: resolve them from a
+// candidate list so the same test runs on the sandbox and on the box.
+// Precedent: vmemmap_l2_verify.rs in this directory. The in-tree DTB is
+// anchored at CARGO_MANIFEST_DIR so it resolves in any worktree regardless
+// of the process working directory (a bare relative path would not: cargo
+// runs integration tests with cwd = the package dir).
+const KERNEL_CANDIDATES: &[&str] = &[
+    "/mnt/sdb1/aosp/Image",
+    "/mnt/sdc3/muse/kernel-primary/guest-inputs/Image",
+    "/home/hatch/workspace/.cache-aosp/Image",
+];
+
+const DTB_CANDIDATES: &[&str] = &[
+    "/mnt/sdb1/wt-boot150m/guest-image/minimal-virt.dtb",
+    "/home/hatch/workspace/androidwebgpu/guest-image/minimal-virt.dtb",
+];
+
+fn manifest_dtb() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest-image/minimal-virt.dtb")
+}
+
+fn find_file(candidates: &[&str]) -> Option<String> {
+    for c in candidates {
+        if std::path::Path::new(c).exists() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
 
 const KERNEL_LOAD_PA: u64 = 0x4008_0000;
 const DTB_PA: u64 = 0x4820_0000;
@@ -24,8 +51,14 @@ fn read_u64(ram: &[u8], pa: u64) -> Option<u64> {
 
 #[test]
 fn debug_fetchfault_walk() {
-    let kernel_bytes = fs::read(KERNEL_PATH).expect("kernel Image not found");
-    let dtb_bytes = fs::read(DTB_PATH).expect("DTB not found");
+    let kernel_path = find_file(KERNEL_CANDIDATES).expect("kernel Image not found");
+    let dtb_path = manifest_dtb()
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| find_file(DTB_CANDIDATES))
+        .expect("DTB not found");
+    let kernel_bytes = fs::read(&kernel_path).expect("kernel Image not found");
+    let dtb_bytes = fs::read(&dtb_path).expect("DTB not found");
     let mut orch = Orchestrator::new();
     {
         let k_off = (KERNEL_LOAD_PA - RAM_BASE) as usize;
