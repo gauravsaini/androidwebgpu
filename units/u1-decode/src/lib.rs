@@ -710,11 +710,15 @@ mod tests {
     fn madd_family_is_dataproc() {
         // MADD X10, X10, X13, XZR (real kernel step 5217 word: 0x9b0d7d4a)
         assert_eq!(ok_kind(0x9B0D_7D4A), InsnKind::DataProc);
-        // MADD W10, W10, W13, WZR (32-bit): recognized, trapped in U2
+        // MADD W10, W10, W13, WZR (32-bit): recognized, lifts in U2
+        // (T782 Build 15, H-3: is_32).
         assert_eq!(ok_kind(0x1B0D_7D4A), InsnKind::DataProc);
-        // MSUB X10, X10, X13, XZR (o0 = 1): recognized, trapped in U2
+        // MSUB X10, X10, X13, XZR (o0 = 1): recognized, lifts in U2
+        // (T782 Build 15, H-3: IrOp::Msub).
         assert_eq!(ok_kind(0x9B0D_FD4A), InsnKind::DataProc);
-        // SMADDL X10, W10, W13, XZR (op54 = 01): recognized, trapped in U2
+        // 0xDB0D_7D4A (op54 = 10, unallocated in the 3-source class):
+        // recognized by the coarse classifier, rejected in U2. It is NOT
+        // a SMADDL (the old comment misread the word).
         assert_eq!(ok_kind(0xDB0D_7D4A), InsnKind::DataProc);
     }
 
@@ -835,6 +839,18 @@ mod tests {
         assert_eq!(ok_kind(0xD50B_7E20), InsnKind::System); // DC CIVAC, X0
         assert_eq!(ok_kind(0xD508_751F), InsnKind::System); // IC IALLU
         assert_eq!(ok_kind(0xD508_711F), InsnKind::System); // IC IALLUIS
+    }
+
+    #[test]
+    fn t782b15_fp_regoffset_is_load_store() {
+        // T782 Build 15 (B15-1): FP/SIMD register-offset LDR/STR classify
+        // as LoadStore (V=1, bits[29:24]==111100, bit21==1, bits[11:10]==10).
+        // Words are assembler-verified encodings from the B15 sweep.
+        assert_eq!(ok_kind(0xBC68_5941), InsnKind::LoadStore); // LDR S1, [X9, W10, UXTW #2]
+        assert_eq!(ok_kind(0xBC69_7940), InsnKind::LoadStore); // LDR S0, [X9, X10, LSL #2]
+        assert_eq!(ok_kind(0xFC68_5940), InsnKind::LoadStore); // LDR D0, [X9, W10, UXTW #3]
+        assert_eq!(ok_kind(0x3CA9_7B80), InsnKind::LoadStore); // STR Q0, [X9, W10, UXTW #4]
+        assert_eq!(ok_kind(0x3CE8_5B60), InsnKind::LoadStore); // LDR Q0, [X9, W10, UXTW #4]
     }
 
     #[test]

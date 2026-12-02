@@ -80,8 +80,6 @@ fn daif_imm_mask(imm: u32) -> u64 {
 }
 const R_SUB_SHIFT: &str = "DataProc: shifted SUB register operand is not expressible in IrOp";
 const R_CLZ32: &str = "DataProc: 32-bit CLZ width is not expressible in IrOp::Clz";
-const R_MADD32: &str = "DataProc: 32-bit MADD width is not expressible in IrOp::Madd";
-const R_MSUB: &str = "DataProc: MSUB is not implemented (GB-8 is MADD-64 only)";
 const R_ADD32_REG: &str = "DataProc: 32-bit ADD register width is not expressible in IrOp::Add";
 const R_ADD_SHIFT: &str =
     "DataProc: shifted or extended ADD register operand is not expressible in IrOp";
@@ -560,6 +558,13 @@ fn lift_system(word: u32) -> Vec<IrOp> {
                         // 0. No DPB, no APA, no JSCVT, no FCMA. Same
                         // alternatives-framework reasoning as ISAR0.
                         (3, 0, 0, 6, 1) => 0,
+                        // ID_AA64ISAR2_EL1 (T782 Build 15, H-2): 0 = no
+                        // FEAT_CPA (MADDPT/MSUBPT), no FEAT_PACQARMA3,
+                        // no FEAT_GCS. Was unlisted -> R_SYSTEM trap.
+                        (3, 0, 0, 6, 2) => 0,
+                        // ID_AA64ISAR3_EL1 (T782 Build 15, H-2): 0 = no
+                        // FEAT_CPA. Was unlisted -> R_SYSTEM trap.
+                        (3, 0, 0, 6, 3) => 0,
                         // ID_AA64MMFR2_EL1 (GB-16: was mislabeled ID_AA64MMFR1_EL1;
                         // (3,0,0,7,1) is the real ID_AA64MMFR1_EL1 -- see below)
                         (3, 0, 0, 7, 2) => 0,
@@ -1348,28 +1353,37 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
         return vec![IrOp::Clz { dst: rd, src: rn }];
     }
     // MADD / MSUB / long-multiply (3 source): sf op54 11011 op31 Rm o0 Ra Rn Rd
-    // (bits 28:24 = 0x1B) — Track GB-8. Only 64-bit MADD
-    // (op54 = 00, op31 = 000, o0 = 0) lifts; 32-bit MADD, MSUB and the
-    // long-multiply family trap with explicit reasons.
+    // (bits 28:24 = 0x1B) — Track GB-8. T782 Build 15 (H-3): MADD/MSUB
+    // lift in both widths (IrOp::Madd/Msub carry is_32); the long-multiply
+    // family lifts as before. Only genuinely unallocated forms trap.
     if (word >> 24) & 0x1F == 0x1B {
         let op54 = (word >> 29) & 0x3;
         let op31 = (word >> 21) & 0x7;
         let o0 = (word >> 15) & 1;
+        let rm = ((word >> 16) & 0x1F) as u8;
+        let ra = ((word >> 10) & 0x1F) as u8;
+        let rn = ((word >> 5) & 0x1F) as u8;
+        let rd = (word & 0x1F) as u8;
         if op54 == 0 && op31 == 0 && o0 == 1 {
-            return trap(R_MSUB);
+            // T782 Build 15 (H-3): MSUB lifts (was R_MSUB; the trap was
+            // unreachable in step_vcpu because the U12 fast path executes
+            // MSUB, but became a wall if the fast path ever narrowed).
+            return vec![IrOp::Msub {
+                dst: rd,
+                n: rn,
+                m: rm,
+                a: ra,
+                is_32: word >> 31 == 0,
+            }];
         }
         // UMULH / SMULH (2026-10-03): 64-bit multiply high.
         // UMULH: op54=00, op31=110, o0=0. SMULH: op54=00, op31=010, o0=0.
-        // Both require sf=1 and Ra=XZR (31).
+        // Both require sf=1. T782 Build 15 (H-1): Ra != 31 is
+        // CONSTRAINED UNPREDICTABLE (DDI 0487 permits UNDEF), and
+        // lenient decoders / hardware execute it as SMULH/UMULH
+        // ignoring Ra, so the Ra guard is deleted (was R_DP_UNSUPPORTED).
         if op54 == 0 && o0 == 0 && (op31 == 0b110 || op31 == 0b010) {
             if word >> 31 == 0 {
-                return trap(R_DP_UNSUPPORTED);
-            }
-            let rm = ((word >> 16) & 0x1F) as u8;
-            let ra = ((word >> 10) & 0x1F) as u8;
-            let rn = ((word >> 5) & 0x1F) as u8;
-            let rd = (word & 0x1F) as u8;
-            if ra != 31 {
                 return trap(R_DP_UNSUPPORTED);
             }
             if op31 == 0b110 {
@@ -1395,10 +1409,6 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
         // (2026-10-03: SMADDL 0x9B2C2328 at 0xffffff8008355394 halted boot
         // at 20,555,721 steps; Ra=x8 was trapping as R_DP_UNSUPPORTED.)
         if word >> 31 == 1 && op54 == 0 && (op31 == 0b101 || op31 == 0b001) {
-            let rm = ((word >> 16) & 0x1F) as u8;
-            let ra = ((word >> 10) & 0x1F) as u8;
-            let rn = ((word >> 5) & 0x1F) as u8;
-            let rd = (word & 0x1F) as u8;
             let is_unsigned = op31 == 0b101;
             let is_sub = o0 == 1;
             if ra == 31 {
@@ -1435,18 +1445,14 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
         if op54 != 0 || op31 != 0 || o0 != 0 {
             return trap(R_DP_UNSUPPORTED);
         }
-        if word >> 31 == 0 {
-            return trap(R_MADD32);
-        }
-        let rm = ((word >> 16) & 0x1F) as u8;
-        let ra = ((word >> 10) & 0x1F) as u8;
-        let rn = ((word >> 5) & 0x1F) as u8;
-        let rd = (word & 0x1F) as u8;
+        // T782 Build 15 (H-3): 32-bit MADD lifts with is_32 (was
+        // R_MADD32; same unreachable-trap reasoning as MSUB above).
         return vec![IrOp::Madd {
             dst: rd,
             n: rn,
             m: rm,
             a: ra,
+            is_32: word >> 31 == 0,
         }];
     }
     // Logical (shifted register): sf opc 01010 shift N Rm imm6 Rn Rd  (bits 28:24 = 0x0A) — Track GB-4
@@ -2763,7 +2769,8 @@ mod tests {
                 dst: 10,
                 n: 10,
                 m: 13,
-                a: 31
+                a: 31,
+                is_32: false
             },]
         );
     }
@@ -2902,17 +2909,101 @@ mod tests {
     }
 
     #[test]
-    fn trap_madd_32bit() {
-        // MADD W10, W10, W13, WZR: 32-bit width not expressible
+    fn t782b15_madd_32bit_lifts() {
+        // T782 Build 15 (H-3): MADD W10, W10, W13, WZR lifts with
+        // is_32 (was R_MADD32; the trap was unreachable in step_vcpu).
         let ops = lift(&insn(0x4000, 0x1b0d_7d4a, InsnKind::DataProc));
-        assert_eq!(ops, vec![IrOp::Trap { reason: R_MADD32 }]);
+        assert_eq!(
+            ops,
+            vec![IrOp::Madd {
+                dst: 10,
+                n: 10,
+                m: 13,
+                a: 31,
+                is_32: true
+            }]
+        );
     }
 
     #[test]
-    fn trap_msub_stays_unsupported() {
-        // MSUB X10, X10, X13, XZR (o0 = 1): out of scope -> honest trap
+    fn t782b15_msub_lifts() {
+        // T782 Build 15 (H-3): MSUB X10, X10, X13, XZR (o0 = 1) lifts
+        // to IrOp::Msub (was R_MSUB).
         let ops = lift(&insn(0x4000, 0x9b0d_fd4a, InsnKind::DataProc));
-        assert_eq!(ops, vec![IrOp::Trap { reason: R_MSUB }]);
+        assert_eq!(
+            ops,
+            vec![IrOp::Msub {
+                dst: 10,
+                n: 10,
+                m: 13,
+                a: 31,
+                is_32: false
+            }]
+        );
+    }
+
+    #[test]
+    fn t782b15_msub_32bit_lifts() {
+        // T782 Build 15 (H-3): MSUB W10, W10, W13, WZR lifts with
+        // is_32 (word 0x1b0d_fd4a, assembler-verified).
+        let ops = lift(&insn(0x4000, 0x1b0d_fd4a, InsnKind::DataProc));
+        assert_eq!(
+            ops,
+            vec![IrOp::Msub {
+                dst: 10,
+                n: 10,
+                m: 13,
+                a: 31,
+                is_32: true
+            }]
+        );
+    }
+
+    #[test]
+    fn t782b15_smulh_ra_non31_lifts() {
+        // T782 Build 15 (H-1): SMULH X0, X1, X2 with Ra = 5 (word
+        // 0x9b421420, assembler-verified CONSTRAINED UNPREDICTABLE)
+        // lifts as SMULH ignoring Ra (was R_DP_UNSUPPORTED).
+        let ops = lift(&insn(0x4000, 0x9b42_1420, InsnKind::DataProc));
+        assert_eq!(ops, vec![IrOp::Smulh { dst: 0, n: 1, m: 2 }]);
+    }
+
+    #[test]
+    fn t782b15_umulh_ra_non31_lifts() {
+        // T782 Build 15 (H-1): UMULH X0, X1, X2 with Ra = 5 (word
+        // 0x9bc21420) lifts as UMULH ignoring Ra.
+        let ops = lift(&insn(0x4000, 0x9bc2_1420, InsnKind::DataProc));
+        assert_eq!(ops, vec![IrOp::Umulh { dst: 0, n: 1, m: 2 }]);
+    }
+
+    #[test]
+    fn t782b15_mrs_isar2_isar3_lift_zero() {
+        // T782 Build 15 (H-2): MRS X0, ID_AA64ISAR2_EL1 (0xd5380640)
+        // and MRS X0, ID_AA64ISAR3_EL1 (0xd5380660) lift to Mov 0
+        // (were R_SYSTEM traps: unlisted in the MRS table).
+        for (word, name) in [
+            (0xd538_0640u32, "ISAR2"),
+            (0xd538_0660u32, "ISAR3"),
+        ] {
+            let ops = lift(&insn(0x4000, word, InsnKind::System));
+            assert_eq!(
+                ops,
+                vec![IrOp::Mov { dst: 0, imm: 0 }],
+                "{name} must lift to Mov 0"
+            );
+        }
+    }
+
+    #[test]
+    fn t782b15_sp_relative_str_still_traps_in_u2() {
+        // T782 Build 15 (B15-4): `str w16, [sp, w11, uxtw #2]`
+        // (0xb82b5bf0) still traps R_LS_SP in U2 by design: the Wave-4
+        // register file has no SP, so SP-relative forms live in the
+        // U12 fast path only (Build 11 precedent); step_vcpu tries the
+        // fast path first, so this trap is unreachable there. Pinned
+        // so a future IrOp change notices the design.
+        let ops = lift(&insn(0x4000, 0xb82b_5bf0, InsnKind::LoadStore));
+        assert_eq!(ops, vec![IrOp::Trap { reason: R_LS_SP }]);
     }
 
     #[test]

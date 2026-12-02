@@ -587,10 +587,27 @@ pub enum IrOp {
     /// Register 31 reads as 0 (XZR), so CLZ Xd, XZR yields 64.
     Clz { dst: u8, src: u8 },
     /// Added 2026-09-30 (Track GB-8): multiply-add.
-    /// `dst = a + n * m` (all 64-bit). 64-bit MADD only; the 32-bit form
-    /// traps in the lifter (upper-bit zeroing is not expressible).
-    /// Register 31 reads as 0 (XZR), so with `a = 31` this is a plain multiply.
-    Madd { dst: u8, n: u8, m: u8, a: u8 },
+    /// `dst = a + n * m`. `is_32` (T782 Build 15, H-3): the 32-bit form
+    /// (operands truncated to u32, result zero-extended); false is the
+    /// 64-bit form. Register 31 reads as 0 (XZR), so with `a = 31` this
+    /// is a plain multiply.
+    Madd {
+        dst: u8,
+        n: u8,
+        m: u8,
+        a: u8,
+        is_32: bool,
+    },
+    /// Added 2026-12-02 (T782 Build 15, H-3): multiply-subtract.
+    /// `dst = a - n * m`. Same `is_32` rule as `Madd`. Register 31
+    /// reads as 0 (XZR), so with `a = 31` this is a plain negate-multiply.
+    Msub {
+        dst: u8,
+        n: u8,
+        m: u8,
+        a: u8,
+        is_32: bool,
+    },
     /// Added 2026-10-03: Unsigned multiply high (UMULH).
     /// `dst = ((regs[n] as u128 * regs[m] as u128) >> 64) as u64`
     /// (128-bit unsigned product, high 64 bits). Register 31 reads as 0.

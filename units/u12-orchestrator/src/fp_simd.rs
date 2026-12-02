@@ -5279,6 +5279,15 @@ impl Orchestrator {
                 _ => return None, // 00 = §24 unscaled; 10 = reserved.
             }
         }
+        // T782 Build 15 (B15-1): opc1 == 1 (the Q form) is UNDEFINED
+        // unless size == 00. Without this guard an UNDEFINED word with
+        // size != 00 would execute as a plain STR/LDR instead of
+        // faulting (pre-existing leniency, fail-closed here). The
+        // encoding rule does not depend on regoff, so the guard covers
+        // the unscaled/immediate forms too.
+        if opc1 == 1 && size != 0 {
+            return None;
+        }
         let nbytes: u64 = match (size, opc1) {
             (0, 1) => 16, // Q
             (0, 0) => 1,  // B (was 16: silent B→Q corruption)

@@ -188,14 +188,38 @@ pub fn compile(block: &IrBlock) -> WasmModule {
                 body.push(OP_I64_CLZ);
                 reg_set(&mut body, *dst);
             }
-            IrOp::Madd { dst, n, m, a } => {
+            IrOp::Madd { dst, n, m, a, is_32 } => {
                 // Xd = Ra + Rn * Rm: stack holds a, n, m; mul -> n*m;
                 // add -> a + (n*m). reg_get/reg_set give XZR semantics free.
+                // is_32 (T782 Build 15, H-3): the low 32 bits of the
+                // 64-bit computation equal the 32-bit computation, so
+                // mask the result to 32 bits (zero-extended). The
+                // 64-bit path emits byte-identical code to before.
                 reg_get(&mut body, *a);
                 reg_get(&mut body, *n);
                 reg_get(&mut body, *m);
                 body.push(OP_I64_MUL);
                 body.push(OP_I64_ADD);
+                if *is_32 {
+                    body.push(OP_I64_CONST);
+                    sleb(0xFFFF_FFFF_i64, &mut body);
+                    body.push(OP_I64_AND);
+                }
+                reg_set(&mut body, *dst);
+            }
+            IrOp::Msub { dst, n, m, a, is_32 } => {
+                // Xd = Ra - Rn * Rm (T782 Build 15, H-3): mirrors Madd
+                // with SUB; same is_32 masking rule as Madd.
+                reg_get(&mut body, *a);
+                reg_get(&mut body, *n);
+                reg_get(&mut body, *m);
+                body.push(OP_I64_MUL);
+                body.push(OP_I64_SUB);
+                if *is_32 {
+                    body.push(OP_I64_CONST);
+                    sleb(0xFFFF_FFFF_i64, &mut body);
+                    body.push(OP_I64_AND);
+                }
                 reg_set(&mut body, *dst);
             }
             IrOp::Umulh { dst, n, m } => {
@@ -1380,6 +1404,7 @@ mod tests {
                     n: 1,
                     m: 2,
                     a: 3,
+                    is_32: false,
                 },
                 IrOp::Mov {
                     dst: 3,
@@ -1451,6 +1476,7 @@ mod tests {
                     n: 1,
                     m: 2,
                     a: 3,
+                    is_32: false,
                 }],
                 vec![BlockExit::FallThrough(0x4)],
             ),
@@ -2105,6 +2131,7 @@ mod tests {
                 n: 6,
                 m: 7,
                 a: 8,
+                is_32: false,
             }],
             exits: vec![],
         };

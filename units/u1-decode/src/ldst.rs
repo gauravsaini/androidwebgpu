@@ -84,6 +84,15 @@ pub fn decode(word: u32) -> Option<InsnKind> {
         return Some(InsnKind::LoadStore);
     }
 
+    // 5b. Load/store register (register offset), FP/SIMD (T782 Build 15):
+    // size 111 V 01 opc 1 Rm option S 10 Rn Rt
+    // with bits[29:24] == 0b111100 (V=1), bit 21 == 1, bits[11:10] == 10.
+    // The FP word space lives entirely in the U12 fast path (fp_simd.rs),
+    // so U2 never sees it; classification here keeps the sweep honest.
+    if (word >> 24) & 0x3F == 0b111100 && (word >> 21) & 1 == 1 && (word >> 10) & 0x3 == 0b10 {
+        return Some(InsnKind::LoadStore);
+    }
+
     // 6. Load/store exclusive, load-acquire / store-release, and compare-and-swap:
     // bits[29:24] == 0b001000 (V=0)
     if (word >> 24) & 0x3F == 0b001000 {

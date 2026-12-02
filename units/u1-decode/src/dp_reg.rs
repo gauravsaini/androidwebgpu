@@ -93,9 +93,11 @@ pub fn decode(word: u32) -> Option<InsnKind> {
             }
         }
         // Data-processing (3 source): sf op54 11011 op31 Rm o0 Ra Rn Rd (GB-8).
-        // The defined multiply class (op54 == 00/01/10) is recognized and the
-        // lifter sorts it out: 64-bit MADD lifts, 32-bit MADD / MSUB /
-        // long-multiply trap with explicit reasons. op54 == 11 is unallocated.
+        // T782 Build 15 (T-1): only op54 == 00 is defined here; 01/10/11
+        // are unallocated. The classifier still accepts 00/01/10 (the
+        // lifter sorts it out: MADD/MSUB lift in both widths, the
+        // long-multiply family lifts, unallocated forms trap).
+        // SMADDL/SMSUBL/UMADDL/UMSUBL are op54 == 00, op31 == 001/011/101/111.
         0b11011 => {
             let op54 = (word >> 29) & 0x3;
             if op54 < 0b11 {

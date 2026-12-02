@@ -3156,7 +3156,8 @@ fn t768_classify(word: u32) -> usize {
         // with o0 == 1 is the valid SMNEGL/UMNEGL (0 - prod); op54
         // != 0 falls through (None) to the U2 lift, which traps
         // honestly. UMULH/SMULH are op31 == 110/010, op54 == 0,
-        // o0 == 0, and REQUIRE Ra == 31 (U2 traps otherwise).
+        // o0 == 0. T782 Build 15 (H-1): Ra is unused here (CONSTRAINED
+        // UNPREDICTABLE when != 31); the old Ra == 31 guard is deleted.
         // Formulas mirror interpret_miss_ops exactly (u32 widening;
         // signed via i32->i64; UMULH/SMULH via u128/i128 high half).
         // No flags, no memory.
@@ -3211,33 +3212,34 @@ fn t768_classify(word: u32) -> usize {
                 self.machine.cpu[0].pc = pc.wrapping_add(4);
                 return Some(Ok(()));
             }
+            // T782 Build 15 (H-1): SMULH/UMULH execute regardless of Ra.
+            // Ra is architecturally unused here (CONSTRAINED UNPREDICTABLE
+            // when != 31); the old `if ra == 31` guard made valid words
+            // fall through to a U2 R_DP_UNSUPPORTED halt.
             if sf == 1 && o0 == 0 && op54 == 0 && (op31 == 0b110 || op31 == 0b010) {
                 let rm = ((word >> 16) & 0x1F) as usize;
-                let ra = ((word >> 10) & 0x1F) as usize;
                 let rn = ((word >> 5) & 0x1F) as usize;
                 let rd = (word & 0x1F) as usize;
-                if ra == 31 {
-                    let n = if rn == 31 {
-                        0
-                    } else {
-                        self.machine.cpu[0].regs[rn]
-                    };
-                    let m = if rm == 31 {
-                        0
-                    } else {
-                        self.machine.cpu[0].regs[rm]
-                    };
-                    let val = if op31 == 0b110 {
-                        ((n as u128).wrapping_mul(m as u128) >> 64) as u64
-                    } else {
-                        (((n as i64 as i128).wrapping_mul(m as i64 as i128)) >> 64) as u64
-                    };
-                    if rd != 31 {
-                        self.machine.cpu[0].regs[rd] = val;
-                    }
-                    self.machine.cpu[0].pc = pc.wrapping_add(4);
-                    return Some(Ok(()));
+                let n = if rn == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                let m = if rm == 31 {
+                    0
+                } else {
+                    self.machine.cpu[0].regs[rm]
+                };
+                let val = if op31 == 0b110 {
+                    ((n as u128).wrapping_mul(m as u128) >> 64) as u64
+                } else {
+                    (((n as i64 as i128).wrapping_mul(m as i64 as i128)) >> 64) as u64
+                };
+                if rd != 31 {
+                    self.machine.cpu[0].regs[rd] = val;
                 }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
             }
         }
 
@@ -3571,6 +3573,13 @@ fn t768_classify(word: u32) -> usize {
         // Encoding: size 001000 o2 L o1 Rs o0 11111 Rn Rt --
         // bits[29:24] == 0b001000 pins the class; o2=bit23=0,
         // bits[14:10] == 0b11111 select the non-pair form. L=bit22:
+        // T782 Build 15 (CASP): o1=bit21 MUST be 0 here. Without it
+        // this arm claimed CASP store words (bit21==1, bits 14:10==
+        // 11111) and executed them as failed STXR: Rs clobbered with
+        // 1, no memory write, PC+4 -- a silent misdecode of a valid
+        // instruction, found by probing 0x08247d26 (casp w4, w5, w6,
+        // w7, [x9]). CASP now falls through to a loud U2 R_EXCLUSIVE
+        // halt; STXP with Rt2==31 (same overlap) now reaches 6c3.
         // 1=load, 0=store. o0=bit15 is acquire/release (LDAXR/STLXR):
         // a NOP for single-vCPU ordering. size: 00=B, 01=H, 10=W, 11=X.
         // LDXR: Rt = zero-extended [Rn]; monitor = (addr, size).
@@ -3583,6 +3592,7 @@ fn t768_classify(word: u32) -> usize {
         // monitor lives in the orchestrator, not the contract state.
         if (word >> 24) & 0x3F == 0b001000
             && (word >> 23) & 1 == 0
+            && (word >> 21) & 1 == 0
             && (word >> 10) & 0x1F == 0b11111
         {
             let size = (word >> 30) & 0x3;
@@ -5411,6 +5421,124 @@ fn t768_classify(word: u32) -> usize {
             }
         }
 
+        // 21g. T782 Build 15 (B15-3): MTE tag instructions + MRS/MSR TCO.
+        // Tags are NOT modelled (single-vCPU guest, no tag checking):
+        // - STG (op 00): address-only NOP + writeback. No address
+        //   validation: leniency, documented in the findings.
+        // - STZG (op 01, bits 11:10 != 00): writes 16 zero bytes at
+        //   addr & ~15 (fault-atomic) + writeback. The zeroing matters:
+        //   a NOP here would be silent data corruption.
+        // - LDG (op 01, bits 11:10 == 00, unsigned offset only, no
+        //   writeback forms exist): Xt = AddressWithAllocationTag(Xt, tag)
+        //   (ARM ASL1) = Xt[63:60]::tag::Xt[55:0]; with tag 0 that clears
+        //   bits 59:56 of the OLD destination value, preserving the rest.
+        // - IRG (mask 0xFFE0E800 == 0x9AC00000, op bits 12:10 == 100):
+        //   Xd = Xn with tag bits 59:56 cleared, rest preserved.
+        //   SUBP (000) and GMI (101) fall through to a loud U2 halt.
+        // - MSR TCO = NOP, MRS TCO = 0 (masks 0xD51B42E0 / 0xD53B42E0).
+        // STG/LDG/STZG share bits 31:24 == 0xD9, bit 21 == 1; opc is
+        // bits 23:22 (00 STG, 01 LDG-or-STZG, 10 ST2G NOT claimed,
+        // 11 unallocated NOT claimed); op2 is bits 11:10 (01 post-index,
+        // 10 signed offset, 11 pre-index; 00 is LDG for opc 01 and the
+        // STGM class for opc 00, which is NOT claimed).
+        // imm9 bits 20:12 signed, scaled by 16.
+        if ((word >> 24) & 0xFF) == 0xD9 && ((word >> 21) & 1) == 1 {
+            let mte_op = (word >> 22) & 0x3;
+            let mode = (word >> 10) & 0x3;
+            // STG: op2 01/10/11 only (op2 00 is STGM). LDG/STZG: any op2.
+            let claim = match mte_op {
+                0 => mode != 0b00,
+                1 => true,
+                _ => false,
+            };
+            if claim {
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rt = (word & 0x1F) as usize;
+                let base = if rn == 31 {
+                    self.machine.cpu[0].sp
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                let imm9 = ((word >> 12) & 0x1FF) as i64;
+                let imm9 = if imm9 & 0x100 != 0 { imm9 - 0x200 } else { imm9 };
+                let off = imm9 * 16;
+                // op2 01 (post-index) and 11 (pre-index) write back;
+                // op2 00 (LDG) and 10 (signed offset) use imm9 as the offset.
+                let (addr, wb) = match mode {
+                    0b01 => (base, Some(base.wrapping_add(off as u64))),
+                    0b11 => {
+                        let a = base.wrapping_add(off as u64);
+                        (a, Some(a))
+                    }
+                    _ => (base.wrapping_add(off as u64), None),
+                };
+                let is_ldg = mte_op == 1 && mode == 0b00;
+                if is_ldg {
+                    // Tag 0 merged into the OLD destination value.
+                    if rt != 31 {
+                        let old = self.machine.cpu[0].regs[rt];
+                        self.machine.cpu[0].regs[rt] = old & 0xF0FF_FFFF_FFFF_FFFF;
+                    }
+                } else if mte_op == 1 {
+                    // STZG: zero 16 bytes at the 16-byte-aligned address.
+                    let zaddr = addr & !15u64;
+                    let pa = match self.translate_data_orch(zaddr, Access::Write) {
+                        Ok(pa) => pa,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    let woff = match self.ram_offset(pa, 16) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            return Some(Err(HaltReason::WasmTrap {
+                                addr: zaddr,
+                                message: "stzg outside RAM".to_string(),
+                            }));
+                        }
+                    };
+                    self.machine.ram[woff..woff + 16].copy_from_slice(&[0u8; 16]);
+                }
+                // STG: NOP (tag write unmodelled); LDG/STZG handled above.
+                if let Some(wb) = wb {
+                    if rn == 31 {
+                        self.machine.cpu[0].sp = wb;
+                    } else {
+                        self.machine.cpu[0].regs[rn] = wb;
+                    }
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+        if (word & 0xFFE0_E800) == 0x9AC0_0000 && ((word >> 10) & 0x7) == 0b100 {
+            // IRG: Xd = Xn with tag bits 59:56 cleared.
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rd = (word & 0x1F) as usize;
+            let n = if rn == 31 {
+                0
+            } else {
+                self.machine.cpu[0].regs[rn]
+            };
+            if rd != 31 {
+                self.machine.cpu[0].regs[rd] = n & 0xF0FF_FFFF_FFFF_FFFF;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFFFF_FC1F) == 0xD51B_42E0 {
+            // MSR TCO, XZ: tag-check override disable = NOP (tags unmodelled).
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFFFF_FC1F) == 0xD53B_42E0 {
+            // MRS TCO, Xt: tag-check override is 0 (checking enabled).
+            let rt = (word & 0x1F) as usize;
+            if rt != 31 {
+                self.machine.cpu[0].regs[rt] = 0;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
         // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
         // The valley's five system words split 3 MRS / 2 MSR (bit21 is
         // the direction: 1 = MRS read, 0 = MSR write). MRS: TPIDR_EL0 /
@@ -5481,6 +5609,190 @@ fn t768_classify(word: u32) -> usize {
                     }
                     _ => return None,
                 }
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 22b. T782 Build 15 (B15-2): LSE atomics + CAS + SWP.
+        // Single-vCPU guest: plain load-op-store; A (bit 23/22) and
+        // L (bit 22/15) release/acquire bits are ignored (ordering is
+        // unobservable with one vCPU). Placed BEFORE §23: §23 guards
+        // only on bits[29:24]==111000 and bit21==1 and does NOT check
+        // bits 11:10, so it silently misdecoded LSE ops 100-111
+        // (SMAX/SMIN/UMAX/UMIN) as plain LDR/STR (option 010/011).
+        // That misdecode is the headline fix of this build; the
+        // regression test is t782b15_smax_not_shadowed_by_section23.
+        // - LSE (bits 29:24 == 111000, bit 21 == 1, bits 11:10 == 00,
+        //   bit 15 == 0): op = bits 14:12 (000 ADD, 001 CLR, 010 EOR,
+        //   011 SET, 100 SMAX, 101 SMIN, 110 UMAX, 111 UMIN).
+        //   STADD is LDADD with Rt == 31 (assembler-verified), so the
+        //   LSE arm handles it by dropping the loaded value.
+        // - SWP (same class, bit 15 == 1, bits 14:10 == 0): swap.
+        // - CAS (bits 29:24 == 001000, bit 23 == 1, bit 21 == 1,
+        //   bits 14:10 == 11111): old = mem[Rn]; if old == Rt then
+        //   mem[Rn] = Rs; Rt = old. CASP (bit 23 == 0) is NOT claimed
+        //   and stays a loud U2 R_EXCLUSIVE halt. LDAPR (Rs == 31)
+        //   is NOT claimed either: it falls through to §23, which
+        //   correctly executes it as a plain load today.
+        // Sizes: B/H/W/X from bits 31:30 (LSE/SWP) or 31:30 (CAS).
+        // Rn == 31 reads SP as the base. Unaligned addresses fault
+        // (mirror §6c2 STLR/LDLR). All accesses go through
+        // translate_data_orch (fault-atomic: translate first, then
+        // read+write the same physical page; a cross-page atomic
+        // still faults honestly via ram_offset).
+        if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 && ((word >> 10) & 0x3) == 0b00 {
+            let size_bits = (word >> 30) & 0x3;
+            let nbytes: usize = 1usize << size_bits;
+            let is_swp = ((word >> 15) & 1) == 1;
+            let is_lse = ((word >> 15) & 1) == 0;
+            let swp_ok = is_swp && ((word >> 10) & 0x1F) == 0;
+            if is_lse || swp_ok {
+                let rs = ((word >> 16) & 0x1F) as usize;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rt = (word & 0x1F) as usize;
+                let addr = if rn == 31 {
+                    self.machine.cpu[0].sp
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                if addr % (nbytes as u64) != 0 {
+                    return Some(Err(self.alignment_fault(addr, Access::Read)));
+                }
+                let pa = match self.translate_data_orch(addr, Access::Write) {
+                    Ok(pa) => pa,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                let off = match self.ram_offset(pa, nbytes as u64) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        return Some(Err(HaltReason::WasmTrap {
+                            addr,
+                            message: "atomic outside RAM".to_string(),
+                        }));
+                    }
+                };
+                let old = match nbytes {
+                    1 => self.machine.ram[off] as u64,
+                    2 => u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap()) as u64,
+                    4 => u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap()) as u64,
+                    _ => u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap()),
+                };
+                let opnd = if rs == 31 { 0 } else { self.machine.cpu[0].regs[rs] };
+                let new = if swp_ok {
+                    opnd
+                } else {
+                    let op = (word >> 12) & 0x7;
+                    match (op, nbytes) {
+                        (0b000, 8) => old.wrapping_add(opnd),
+                        (0b000, 4) => (old as u32).wrapping_add(opnd as u32) as u64,
+                        (0b000, 2) => (old as u16).wrapping_add(opnd as u16) as u64,
+                        (0b000, 1) => (old as u8).wrapping_add(opnd as u8) as u64,
+                        (0b001, 8) => old & !opnd,
+                        (0b001, 4) => (old as u32 & !(opnd as u32)) as u64,
+                        (0b001, 2) => (old as u16 & !(opnd as u16)) as u64,
+                        (0b001, 1) => (old as u8 & !(opnd as u8)) as u64,
+                        (0b010, 8) => old ^ opnd,
+                        (0b010, 4) => (old as u32 ^ opnd as u32) as u64,
+                        (0b010, 2) => (old as u16 ^ opnd as u16) as u64,
+                        (0b010, 1) => (old as u8 ^ opnd as u8) as u64,
+                        (0b011, 8) => old | opnd,
+                        (0b011, 4) => (old as u32 | opnd as u32) as u64,
+                        (0b011, 2) => (old as u16 | opnd as u16) as u64,
+                        (0b011, 1) => (old as u8 | opnd as u8) as u64,
+                        (0b100, 8) => (old as i64).max(opnd as i64) as u64,
+                        (0b100, 4) => ((old as i32).max(opnd as i32) as u32) as u64,
+                        (0b100, 2) => ((old as i16).max(opnd as i16) as u16) as u64,
+                        (0b100, 1) => ((old as i8).max(opnd as i8) as u8) as u64,
+                        (0b101, 8) => (old as i64).min(opnd as i64) as u64,
+                        (0b101, 4) => ((old as i32).min(opnd as i32) as u32) as u64,
+                        (0b101, 2) => ((old as i16).min(opnd as i16) as u16) as u64,
+                        (0b101, 1) => ((old as i8).min(opnd as i8) as u8) as u64,
+                        // UMAX/UMIN compare at the access width: the
+                        // operand must be truncated first, else a 64-bit
+                        // value with high bits set wins a 32-bit compare
+                        // and the truncated store lands wrong.
+                        (0b110, 8) => old.max(opnd),
+                        (0b110, 4) => (old as u32).max(opnd as u32) as u64,
+                        (0b110, 2) => (old as u16).max(opnd as u16) as u64,
+                        (0b110, 1) => (old as u8).max(opnd as u8) as u64,
+                        (0b111, 8) => old.min(opnd),
+                        (0b111, 4) => (old as u32).min(opnd as u32) as u64,
+                        (0b111, 2) => (old as u16).min(opnd as u16) as u64,
+                        (0b111, 1) => (old as u8).min(opnd as u8) as u64,
+                        _ => old,
+                    }
+                };
+                match nbytes {
+                    1 => self.machine.ram[off] = new as u8,
+                    2 => self.machine.ram[off..off + 2].copy_from_slice(&(new as u16).to_le_bytes()),
+                    4 => self.machine.ram[off..off + 4].copy_from_slice(&(new as u32).to_le_bytes()),
+                    _ => self.machine.ram[off..off + 8].copy_from_slice(&new.to_le_bytes()),
+                };
+                if rt != 31 {
+                    self.machine.cpu[0].regs[rt] = old;
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+        if ((word >> 24) & 0x3F) == 0b001000
+            && ((word >> 23) & 1) == 1
+            && ((word >> 21) & 1) == 1
+            && ((word >> 10) & 0x1F) == 0b11111
+        {
+            // CAS / CASA / CASL / CASAL (bit 23 == 1 selects CAS over
+            // CASP; A = bit 22, L = bit 15, both ignored here).
+            let size_bits = (word >> 30) & 0x3;
+            let nbytes: usize = 1usize << size_bits;
+            let rs = ((word >> 16) & 0x1F) as usize;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rt = (word & 0x1F) as usize;
+            let addr = if rn == 31 {
+                self.machine.cpu[0].sp
+            } else {
+                self.machine.cpu[0].regs[rn]
+            };
+            if addr % (nbytes as u64) != 0 {
+                return Some(Err(self.alignment_fault(addr, Access::Read)));
+            }
+            let pa = match self.translate_data_orch(addr, Access::Write) {
+                Ok(pa) => pa,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let off = match self.ram_offset(pa, nbytes as u64) {
+                Ok(o) => o,
+                Err(_) => {
+                    return Some(Err(HaltReason::WasmTrap {
+                        addr,
+                        message: "cas outside RAM".to_string(),
+                    }));
+                }
+            };
+            let old = match nbytes {
+                1 => self.machine.ram[off] as u64,
+                2 => u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap()) as u64,
+                4 => u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap()) as u64,
+                _ => u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap()),
+            };
+            let expect = if rt == 31 { 0 } else { self.machine.cpu[0].regs[rt] };
+            let masked_expect = match nbytes {
+                1 => expect & 0xFF,
+                2 => expect & 0xFFFF,
+                4 => expect & 0xFFFF_FFFF,
+                _ => expect,
+            };
+            if old == masked_expect {
+                let desired = if rs == 31 { 0 } else { self.machine.cpu[0].regs[rs] };
+                match nbytes {
+                    1 => self.machine.ram[off] = desired as u8,
+                    2 => self.machine.ram[off..off + 2].copy_from_slice(&(desired as u16).to_le_bytes()),
+                    4 => self.machine.ram[off..off + 4].copy_from_slice(&(desired as u32).to_le_bytes()),
+                    _ => self.machine.ram[off..off + 8].copy_from_slice(&desired.to_le_bytes()),
+                };
+            }
+            if rt != 31 {
+                self.machine.cpu[0].regs[rt] = old;
             }
             self.machine.cpu[0].pc = pc.wrapping_add(4);
             return Some(Ok(()));
@@ -6475,11 +6787,37 @@ fn t768_classify(word: u32) -> usize {
                     let val = r(regs, scratch, *src).leading_zeros() as u64;
                     w(regs, &mut scratch, *dst, val);
                 }
-                IrOp::Madd { dst, n, m, a } => {
+                IrOp::Madd { dst, n, m, a, is_32 } => {
                     self.t777_interp_alu += 1;
                     t776_only = false;
-                    let val = r(regs, scratch, *a)
-                        .wrapping_add(r(regs, scratch, *n).wrapping_mul(r(regs, scratch, *m)));
+                    // T782 Build 15 (H-3): is_32 truncates operands to
+                    // u32 and zero-extends the result (low 32 bits of the
+                    // 64-bit computation equal the 32-bit computation).
+                    let val = if *is_32 {
+                        let a32 = r(regs, scratch, *a) & 0xFFFF_FFFF;
+                        let n32 = r(regs, scratch, *n) & 0xFFFF_FFFF;
+                        let m32 = r(regs, scratch, *m) & 0xFFFF_FFFF;
+                        a32.wrapping_add(n32.wrapping_mul(m32)) & 0xFFFF_FFFF
+                    } else {
+                        r(regs, scratch, *a)
+                            .wrapping_add(r(regs, scratch, *n).wrapping_mul(r(regs, scratch, *m)))
+                    };
+                    w(regs, &mut scratch, *dst, val);
+                }
+                IrOp::Msub { dst, n, m, a, is_32 } => {
+                    // T782 Build 15 (H-3): Xd = Ra - Rn * Rm, same
+                    // is_32 rule as Madd.
+                    self.t777_interp_alu += 1;
+                    t776_only = false;
+                    let val = if *is_32 {
+                        let a32 = r(regs, scratch, *a) & 0xFFFF_FFFF;
+                        let n32 = r(regs, scratch, *n) & 0xFFFF_FFFF;
+                        let m32 = r(regs, scratch, *m) & 0xFFFF_FFFF;
+                        a32.wrapping_sub(n32.wrapping_mul(m32)) & 0xFFFF_FFFF
+                    } else {
+                        r(regs, scratch, *a)
+                            .wrapping_sub(r(regs, scratch, *n).wrapping_mul(r(regs, scratch, *m)))
+                    };
                     w(regs, &mut scratch, *dst, val);
                 }
                 IrOp::Bitfield {
@@ -9860,6 +10198,534 @@ mod tests {
             0x416A_C158
         );
         assert_eq!(o.tlb_stats(), (6, 2), "stale va2 entry must miss too");
+    }
+
+    #[test]
+    fn t782b15_smax_not_shadowed_by_section23() {
+        // T782 Build 15 (B15-2): ldsmax w5, w6, [x7] (0xb82540e6) must
+        // execute as an atomic max, NOT as the section-23 register-offset
+        // STR it is shadowed by today (LSE op 100 -> option 010, opc 00
+        // -> store). mem = 10, Rs = w5 = 20: mem becomes 20, Rt w6 gets
+        // the old value 10. The section-23 misdecode would store regs[6]
+        // (0) at [x7] and leave Rt at 0 instead.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb82540e6);
+        o.machine_mut().cpu[0].regs[5] = 20; // Rs
+        o.machine_mut().cpu[0].regs[6] = 0; // Rt (gets old value)
+        o.machine_mut().cpu[0].regs[7] = dst; // Rn
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].regs[6],
+            10,
+            "Rt must hold the old value"
+        );
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            20,
+            "memory must hold max(old, Rs)"
+        );
+    }
+
+    #[test]
+    fn t782b15_ldadd_adds_and_returns_old() {
+        // T782 Build 15 (B15-2): ldadd w5, w6, [x7] (0xb82500e6):
+        // mem 10, Rs 20 -> mem 30, Rt gets old value 10.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb82500e6);
+        o.machine_mut().cpu[0].regs[5] = 20;
+        o.machine_mut().cpu[0].regs[6] = 0;
+        o.machine_mut().cpu[0].regs[7] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[6], 10, "Rt must hold the old value");
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            30,
+            "memory must hold old + Rs"
+        );
+    }
+
+    #[test]
+    fn t782b15_ldadd_64bit_wraps() {
+        // T782 Build 15 (B15-2): ldadd x5, x6, [x7] (0xf82500e6):
+        // mem u64::MAX, Rs 1 -> mem 0 (wrapping), Rt gets old value.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xf82500e6);
+        o.machine_mut().cpu[0].regs[5] = 1;
+        o.machine_mut().cpu[0].regs[6] = 0;
+        o.machine_mut().cpu[0].regs[7] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[6], u64::MAX);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn t782b15_ldclr_eor_set() {
+        // T782 Build 15 (B15-2): ldclr/ldeor/ldset, 32-bit, op 001/010/011.
+        // mem 0b1010 (10), Rs 0b1100 (12): CLR -> 0b0010, EOR -> 0b0110,
+        // SET -> 0b1110; Rt gets the old value 10 in each case.
+        for (word, expect) in [
+            (0xb82510e6u32, 2u32),  // ldclr w5, w6, [x7]
+            (0xb82520e6u32, 6u32),  // ldeor w5, w6, [x7]
+            (0xb82530e6u32, 14u32), // ldset w5, w6, [x7]
+        ] {
+            let dst = RAM_BASE + 0x9000;
+            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
+            o.machine_mut().cpu[0].regs[5] = 12;
+            o.machine_mut().cpu[0].regs[6] = 0;
+            o.machine_mut().cpu[0].regs[7] = dst;
+            {
+                let s = (dst - RAM_BASE) as usize;
+                o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+            }
+            t781b_step(&mut o);
+            assert_eq!(o.machine().cpu[0].regs[6], 10, "word {word:#x}: Rt old");
+            let s = (dst - RAM_BASE) as usize;
+            assert_eq!(
+                u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+                expect,
+                "word {word:#x}: memory result"
+            );
+        }
+    }
+
+    #[test]
+    fn t782b15_ldumax_ldumin_and_width_truncation() {
+        // T782 Build 15 (B15-2): ldumax/ldumin 32-bit, op 110/111.
+        // mem 10, Rs 20: UMAX -> 20, UMIN -> 10.
+        for (word, expect) in [
+            (0xb82560e6u32, 20u32), // ldumax w5, w6, [x7]
+            (0xb82570e6u32, 10u32), // ldumin w5, w6, [x7]
+        ] {
+            let dst = RAM_BASE + 0x9000;
+            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
+            o.machine_mut().cpu[0].regs[5] = 20;
+            o.machine_mut().cpu[0].regs[6] = 0;
+            o.machine_mut().cpu[0].regs[7] = dst;
+            {
+                let s = (dst - RAM_BASE) as usize;
+                o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+            }
+            t781b_step(&mut o);
+            assert_eq!(o.machine().cpu[0].regs[6], 10);
+            let s = (dst - RAM_BASE) as usize;
+            assert_eq!(
+                u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+                expect
+            );
+        }
+        // Width truncation: 32-bit UMAX must compare (Rs as u32), not
+        // the full 64-bit register. mem 10, Rs 0x1_0000_0001 (low 32 = 1):
+        // true max is 10; an untruncated compare stores 1.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb82560e6);
+        o.machine_mut().cpu[0].regs[5] = 0x1_0000_0001;
+        o.machine_mut().cpu[0].regs[6] = 0;
+        o.machine_mut().cpu[0].regs[7] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            10,
+            "32-bit UMAX must truncate Rs before comparing"
+        );
+    }
+
+    #[test]
+    fn t782b15_stadd_drops_loaded_value() {
+        // T782 Build 15 (B15-2): stadd w5, [x7] (0xb82500ff, LDADD with
+        // Rt == 31): mem 10, Rs 20 -> mem 30, no register written.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb82500ff);
+        o.machine_mut().cpu[0].regs[5] = 20;
+        o.machine_mut().cpu[0].regs[6] = 0xAB;
+        o.machine_mut().cpu[0].regs[7] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[6], 0xAB, "no register may change");
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            30
+        );
+    }
+
+    #[test]
+    fn t782b15_swp_swaps() {
+        // T782 Build 15 (B15-2): swp w0, w1, [x2] (0xb8208020) and
+        // swp x0, x1, [x2] (0xf8208020): mem <-> Rs, Rt gets old mem.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb8208020);
+        o.machine_mut().cpu[0].regs[0] = 0;
+        o.machine_mut().cpu[0].regs[1] = 20;
+        o.machine_mut().cpu[0].regs[2] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 10);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            20
+        );
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xf8208020);
+        o.machine_mut().cpu[0].regs[0] = 0;
+        o.machine_mut().cpu[0].regs[1] = 0x2222_2222_2222_2222;
+        o.machine_mut().cpu[0].regs[2] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 8]
+                .copy_from_slice(&0x1111_1111_1111_1111u64.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0x1111_1111_1111_1111);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x2222_2222_2222_2222
+        );
+    }
+
+    #[test]
+    fn t782b15_cas_swaps_on_match_only() {
+        // T782 Build 15 (B15-2): cas w0, w1, [x2] (0x88207c41):
+        // Rs w0 = new value, Rt w1 = expected. Match: mem <- Rs,
+        // Rt <- old. Mismatch: mem unchanged, Rt <- old.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x88207c41);
+        o.machine_mut().cpu[0].regs[0] = 20; // Rs: new value
+        o.machine_mut().cpu[0].regs[1] = 10; // Rt: expected (matches)
+        o.machine_mut().cpu[0].regs[2] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[1], 10, "Rt gets old value");
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            20,
+            "match: memory takes Rs"
+        );
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x88207c41);
+        o.machine_mut().cpu[0].regs[0] = 20;
+        o.machine_mut().cpu[0].regs[1] = 99; // Rt: expected (mismatch)
+        o.machine_mut().cpu[0].regs[2] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[1], 10, "Rt gets old value");
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            10,
+            "mismatch: memory unchanged"
+        );
+    }
+
+    #[test]
+    fn t782b15_ldapr_loads_small_value() {
+        // T782 Build 15 (B15-3 follow-up note): ldapr w5, [x7]
+        // (0xb8bfc0e5) executes via section 23 as LDRSW today. For a
+        // small positive value that agrees with LDAPR (both give 10).
+        // KNOWN DIVERGENCE, pinned here, not fixed: LDRSW
+        // sign-extends, LDAPR zero-extends, so values with bit 31 set
+        // load wrong. LDAPR proper (and LDAPURH, 0x59524320, 2 occ in
+        // libcrypto, loud halt) belong in Build 16.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb8bfc0e5);
+        o.machine_mut().cpu[0].regs[7] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[5], 10);
+    }
+
+    #[test]
+    fn t782b15_casp_halts_loudly_not_stxr() {
+        // T782 Build 15 (CASP, found by probing): casp w4, w5, w6, w7,
+        // [x9] (0x08247d26) and caspal (0x0864fd26) must Halt via the
+        // U2 R_EXCLUSIVE trap. Before the section-6c tightening, the
+        // store form executed as a failed STXR: w4 clobbered with 1,
+        // no memory write, PC+4 -- a silent misdecode. Zero CASP
+        // words occur in the swept corpora (latent-only), but silent
+        // is silent: fail closed.
+        for word in [0x08247d26u32, 0x0864fd26u32] {
+            let dst = RAM_BASE + 0x9000;
+            let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, word);
+            o.machine_mut().cpu[0].regs[4] = 0xAAAA;
+            o.machine_mut().cpu[0].regs[5] = 0xBBBB;
+            o.machine_mut().cpu[0].regs[6] = 10;
+            o.machine_mut().cpu[0].regs[7] = 10;
+            o.machine_mut().cpu[0].regs[9] = dst;
+            {
+                let s = (dst - RAM_BASE) as usize;
+                o.machine_mut().ram[s..s + 4].copy_from_slice(&10u32.to_le_bytes());
+                o.machine_mut().ram[s + 4..s + 8].copy_from_slice(&10u32.to_le_bytes());
+            }
+            assert!(
+                matches!(o.step_vcpu(), StepOutcome::Halted(_)),
+                "word {word:#x}: CASP must halt, not execute as STXR"
+            );
+            // No register clobbered, no memory written.
+            assert_eq!(o.machine().cpu[0].regs[4], 0xAAAA);
+            let s = (dst - RAM_BASE) as usize;
+            assert_eq!(
+                u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+                10
+            );
+        }
+    }
+
+    #[test]
+    fn t782b15_atomic_unaligned_halts() {
+        // T782 Build 15 (B15-2): unaligned ldadd faults (mirror section 6c2).
+        let dst = RAM_BASE + 0x9002; // 2 mod 4
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xb82500e6);
+        o.machine_mut().cpu[0].regs[5] = 20;
+        o.machine_mut().cpu[0].regs[6] = 0;
+        o.machine_mut().cpu[0].regs[7] = dst;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782b15_stg_nop_with_writeback() {
+        // T782 Build 15 (B15-3): stg x8, [x9], #16 (0xd9201508):
+        // tag store unmodelled (memory unchanged), base writes back +16.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd9201508);
+        o.machine_mut().cpu[0].regs[8] = 0xAB00_0000_0000_0000;
+        o.machine_mut().cpu[0].regs[9] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&[0x5Au8; 16]);
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[9], dst + 16, "post-index writeback");
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(o.machine().ram[s..s + 16], [0x5Au8; 16], "memory untouched");
+        // Unsigned offset form: no writeback.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd9201928);
+        o.machine_mut().cpu[0].regs[8] = 0xAB00_0000_0000_0000;
+        o.machine_mut().cpu[0].regs[9] = dst;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[9], dst, "signed offset: no writeback");
+    }
+
+    #[test]
+    fn t782b15_stzg_zeroes_16_bytes() {
+        // T782 Build 15 (B15-3): stzg x8, [x9] (0xd9600928) zeroes the
+        // 16-byte granule at addr & ~15; post-index form writes back.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd9600928);
+        o.machine_mut().cpu[0].regs[8] = 0;
+        o.machine_mut().cpu[0].regs[9] = dst + 4; // unaligned base
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&[0x5Au8; 16]);
+        }
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(o.machine().ram[s..s + 16], [0u8; 16], "granule zeroed");
+        assert_eq!(o.machine().cpu[0].regs[9], dst + 4, "no writeback, offset form");
+        // Post-index: zeroes at base, writes back base + 16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd9601528);
+        o.machine_mut().cpu[0].regs[8] = 0;
+        o.machine_mut().cpu[0].regs[9] = dst;
+        {
+            let s = (dst - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 16].copy_from_slice(&[0x5Au8; 16]);
+        }
+        t781b_step(&mut o);
+        let s = (dst - RAM_BASE) as usize;
+        assert_eq!(o.machine().ram[s..s + 16], [0u8; 16]);
+        assert_eq!(o.machine().cpu[0].regs[9], dst + 16);
+    }
+
+    #[test]
+    fn t782b15_ldg_merges_tag_zero() {
+        // T782 Build 15 (B15-3): ldg x10, [x9] (0xd960012a), ARM ASL1:
+        // Xt = Xt[63:60]::tag::Xt[55:0]; tag 0 clears bits 59:56 of the
+        // OLD destination value, preserving the rest.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd960012a);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 0xAB00_0000_0000_1234;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0xA000_0000_0000_1234);
+        // Offset form: ldg x10, [x9, #16] (0xd960112a), same merge.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd960112a);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 0x0F00_0000_0000_0000;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0x0000_0000_0000_0000);
+    }
+
+    #[test]
+    fn t782b15_irg_clears_tag() {
+        // T782 Build 15 (B15-3): irg x8, x9, x10 (0x9ac812c8): Xd = Xn
+        // with tag bits 59:56 cleared (tag generation unmodelled: 0).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9ac812c8);
+        o.machine_mut().cpu[0].regs[9] = 0xAB00_0000_0000_1234;
+        o.machine_mut().cpu[0].regs[10] = 0x7777_7777_7777_7777;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[8], 0xA000_0000_0000_1234);
+    }
+
+    #[test]
+    fn t782b15_tco_nop_and_zero() {
+        // T782 Build 15 (B15-3): msr tco, x8 (0xd51b42e8) is a NOP;
+        // mrs tco, x10 (0xd53b42e8) reads 0 (checking enabled).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd51b42e8);
+        o.machine_mut().cpu[0].regs[8] = 0xFFFF_FFFF_FFFF_FFFF;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].pc, T781B_CODE + 4);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xd53b42e8);
+        o.machine_mut().cpu[0].regs[10] = 0xDEAD_BEEF_DEAD_BEEF;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[10], 0);
+    }
+
+    #[test]
+    fn t782b15_fp_regoffset_ldr_str() {
+        // T782 Build 15 (B15-1): FP/SIMD register-offset LDR/STR via
+        // fp_simd (already handled there; these tests pin the behavior
+        // with valid in-RAM addresses instead of wild sweep seeds).
+        let dst = RAM_BASE + 0x9000;
+        // ldr s1, [x9, w10, uxtw #2] (0xbc685941): addr = dst + 1*4.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0xbc685941);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        {
+            let s = (dst + 4 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 4].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[1], [0x3F80_0000, 0]);
+        // str q0, [x9, w10, uxtw #4] (0x3ca97b80): addr = dst + 1*16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3ca97b80);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        o.machine_mut().cpu[0].qregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        t781b_step(&mut o);
+        let s = (dst + 16 - RAM_BASE) as usize;
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
+            0x1111_2222_3333_4444
+        );
+        assert_eq!(
+            u64::from_le_bytes(o.machine().ram[s + 8..s + 16].try_into().unwrap()),
+            0x5555_6666_7777_8888
+        );
+        // ldr q0, [x9, w10, uxtw #4] (0x3ce85b60): addr = dst + 1*16.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x3ce85b60);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        {
+            let s = (dst + 16 - RAM_BASE) as usize;
+            o.machine_mut().ram[s..s + 8].copy_from_slice(&0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+            o.machine_mut().ram[s + 8..s + 16].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        }
+        t781b_step(&mut o);
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444]
+        );
+    }
+
+    #[test]
+    fn t782b15_fp_regoffset_undefined_qform_rejected() {
+        // T782 Build 15 (B15-1): Q-form with size != 00 is UNDEFINED
+        // (opc1 == 1 requires size == 00). Word 0x7ce85b60 is the ldr-q0
+        // word with size flipped to 01: it must Halt, not execute.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7ce85b60);
+        o.machine_mut().cpu[0].regs[9] = dst;
+        o.machine_mut().cpu[0].regs[10] = 1;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Halted(_)));
+    }
+
+    #[test]
+    fn t782b15_sp_relative_str_executes() {
+        // T782 Build 15 (B15-4): str w16, [sp, w11, uxtw #2] (0xb82b5bf0)
+        // executes in the section-23 fast path with cpu.sp as the base.
+        let dst = RAM_BASE + 0x9000;
+        let mut o = sp_test_orchestrator(T781B_CODE, dst, 0xb82b5bf0);
+        o.machine_mut().cpu[0].regs[11] = 1;
+        o.machine_mut().cpu[0].regs[16] = 0xDEAD_BEEF;
+        t781b_step(&mut o);
+        let s = (dst + 4 - RAM_BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+    }
+
+    #[test]
+    fn t782b15_smulh_umulh_ra_non31_execute() {
+        // T782 Build 15 (H-1): SMULH/UMULH with Ra != 31 execute in 5c.
+        // smulh x0, x1, x2, Ra=5 (0x9b421420): (-2^63 * 2) >> 64 = -1.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9b421420);
+        o.machine_mut().cpu[0].regs[1] = 0x8000_0000_0000_0000;
+        o.machine_mut().cpu[0].regs[2] = 2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFF_FFFF_FFFF);
+        // umulh x0, x1, x2, Ra=5 (0x9bc21420): (2^63 * 2) >> 64 = 1.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9bc21420);
+        o.machine_mut().cpu[0].regs[1] = 0x8000_0000_0000_0000;
+        o.machine_mut().cpu[0].regs[2] = 2;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 1);
+    }
+
+    #[test]
+    fn t782b15_madd_32bit_and_msub_execute() {
+        // T782 Build 15 (H-3): msub x0, x1, x2, x3 (0x9b028c20):
+        // x0 = 100 - 10*3 = 70. madd w0, w1, w2, w3 (0x1b020c20):
+        // w0 = (1 + 0xFFFFFFFF*2) mod 2^32 = 0xFFFFFFFD.
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x9b028c20);
+        o.machine_mut().cpu[0].regs[1] = 10;
+        o.machine_mut().cpu[0].regs[2] = 3;
+        o.machine_mut().cpu[0].regs[3] = 100;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 70);
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x1b020c20);
+        o.machine_mut().cpu[0].regs[1] = 0xFFFF_FFFF;
+        o.machine_mut().cpu[0].regs[2] = 2;
+        o.machine_mut().cpu[0].regs[3] = 1;
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[0], 0xFFFF_FFFD);
     }
 
     #[test]
@@ -18176,6 +19042,7 @@ mod t777_tests_direct2 {
                 n: 1,
                 m: 2,
                 a: 3,
+                is_32: false,
             }],
         );
         assert_eq!(o.machine.cpu[0].regs[0], 142);

@@ -121,7 +121,7 @@ fn t777_decode_table_pins_lifts() {
     assert_eq!(lift_ops(0xdac0_1020), vec![IrOp::Clz { dst: 0, src: 1 }]);
     assert_eq!(
         lift_ops(0x9b02_0c20),
-        vec![IrOp::Madd { dst: 0, n: 1, m: 2, a: 3 }]
+        vec![IrOp::Madd { dst: 0, n: 1, m: 2, a: 3, is_32: false }]
     );
     // Shifted-register logical.
     assert_eq!(
