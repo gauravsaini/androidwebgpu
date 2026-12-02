@@ -83,6 +83,13 @@ const PID1_MARKER: &[u8] = b"[PATHN-TRACK-B] ARM64 STATIC /INIT LAUNCHED (PID 1)
 // Step at which the kernel halted on the UXN FetchFault before the fix.
 const FETCHFAULT_HALT_STEP: u64 = 20_738_874;
 
+// D21: floor for the boot-to-init step count, re-measured under the
+// patched in-tree DTB from a boot that reaches init (marker step
+// 148,000,000; floor = measured step minus 8M margin for probe
+// granularity + boot-path jitter).
+const INIT_MARKER_STEP_FLOOR: u64 = 140_000_000;
+
+
 fn find_in_ram(ram: &[u8], needle: &[u8]) -> Option<usize> {
     ram.windows(needle.len()).position(|w| w == needle)
 }
@@ -126,7 +133,7 @@ fn test_full_boot_past_fetchfault_halt_no_panic() {
         cpu.pstate = FLAG_Z;
     }
 
-    let max_steps = 30_000_000u64;
+    let max_steps = 160_000_000u64;
     let mut halted_at = None;
     for _ in 0..max_steps {
         match orch.step_vcpu() {
@@ -171,6 +178,20 @@ fn test_full_boot_past_fetchfault_halt_no_panic() {
     assert!(
         steps > FETCHFAULT_HALT_STEP,
         "boot did not pass the FetchFault halt point ({} steps)",
+        steps
+    );
+
+    // D21 re-measured threshold: the PID1 marker lands at step
+    // 148,000,000 under the patched in-tree DTB (scratch probe
+    // b21-marker-probe-patched-dtb3.log, 1M-step granularity, so the
+    // true marker step is in (147M, 148M]). The floor is the measured
+    // step minus an 8M margin. A boot that stalls at ~46M (no timer)
+    // or halts at 22.37M (machine_halt, no init) cannot pass this;
+    // the old sub-22.37M halt-step constants pass vacuously on such
+    // boots and are kept only as the historical fault-point record.
+    assert!(
+        steps > INIT_MARKER_STEP_FLOOR,
+        "boot did not run to the init marker region ({} steps; marker measured at 148M)",
         steps
     );
 
