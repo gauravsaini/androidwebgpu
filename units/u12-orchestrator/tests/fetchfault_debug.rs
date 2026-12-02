@@ -39,6 +39,31 @@ const DTB_PA: u64 = 0x4820_0000;
 const RAM_BASE: u64 = 0x4000_0000;
 const FLAG_Z: u64 = 0x4000_0000;
 
+// T782 Lane H: the DTB promises an initrd at 0x48000000-0x48001a00 and
+// rdinit=/init. With nothing loaded there the kernel halts by design at
+// ~22.37M steps (machine_halt) before any fault point, so the test
+// cannot observe what it claims (adjudication
+// findings-t782-translationfault-adjudication.md, Verdict:
+// TEST-HARNESS ISSUE). Load the T773 golden static initramfs
+// (guest-inputs/initramfs.cpio, SHA-256 49b60742..., 6,656 B -- exactly
+// the DTB-claimed window) at the claimed range so the boot proceeds past
+// machine_halt.
+const INITRAMFS_CANDIDATES: &[&str] = &[
+    "/mnt/sdc3/muse/kernel-primary/guest-inputs/initramfs.cpio",
+    "/mnt/sdb1/guest-inputs/initramfs.cpio",
+];
+const INITRD_LOAD_PA: u64 = 0x4800_0000;
+const INITRD_END_PA: u64 = 0x4800_1a00; // DTB /chosen linux,initrd-end
+
+// machine_halt tail: the kernel deliberate self-branch at the end of
+// machine_halt (0xffffff80081842c0). The emulator parks it as a WFI
+// yield. A halt here means no init ran: a harness failure, not a boot
+// failure.
+const MACHINE_HALT_PC: u64 = 0xffffff80_0818_42c0;
+
+// Marker the T773 static /init prints on the UART when it starts.
+const PID1_MARKER: &[u8] = b"[PATHN-TRACK-B] ARM64 STATIC /INIT LAUNCHED (PID 1)";
+
 const FAULT_VA: u64 = 0xffffff80_0945_6158;
 
 fn read_u64(ram: &[u8], pa: u64) -> Option<u64> {
@@ -59,12 +84,24 @@ fn debug_fetchfault_walk() {
         .expect("DTB not found");
     let kernel_bytes = fs::read(&kernel_path).expect("kernel Image not found");
     let dtb_bytes = fs::read(&dtb_path).expect("DTB not found");
+    let initramfs_path =
+        find_file(INITRAMFS_CANDIDATES).expect("initramfs not found (T773 golden static initramfs.cpio)");
+    let initramfs_bytes = fs::read(&initramfs_path).expect("initramfs not found");
+    assert!(
+        INITRD_LOAD_PA + initramfs_bytes.len() as u64 <= INITRD_END_PA,
+        "initramfs ({} bytes) overflows the DTB-claimed initrd window 0x48000000-0x48001a00",
+        initramfs_bytes.len()
+    );
     let mut orch = Orchestrator::new();
+    orch.set_guest_quirks_enabled(true);
     {
         let k_off = (KERNEL_LOAD_PA - RAM_BASE) as usize;
         orch.machine_mut().ram[k_off..k_off + kernel_bytes.len()].copy_from_slice(&kernel_bytes);
         let d_off = (DTB_PA - RAM_BASE) as usize;
         orch.machine_mut().ram[d_off..d_off + dtb_bytes.len()].copy_from_slice(&dtb_bytes);
+        let i_off = (INITRD_LOAD_PA - RAM_BASE) as usize;
+        orch.machine_mut().ram[i_off..i_off + initramfs_bytes.len()]
+            .copy_from_slice(&initramfs_bytes);
     }
     {
         let cpu = &mut orch.machine_mut().cpu[0];
@@ -88,7 +125,14 @@ fn debug_fetchfault_walk() {
         }
     }
     let steps = orch.steps();
-    println!("booted {} steps, halt: {:?}", steps, halted_at);
+    let pc = orch.machine().cpu[0].pc;
+    let uart = &orch.console().tx_bytes;
+    println!("booted {} steps, halt: {:?}, pc={:#x}", steps, halted_at, pc);
+    println!("UART: {} bytes", uart.len());
+    println!(
+        "UART tail: {}",
+        String::from_utf8_lossy(&uart[uart.len().saturating_sub(2000)..])
+    );
 
     let m = orch.machine();
     let sr = &m.cpu[0].sysregs;
@@ -178,6 +222,24 @@ fn debug_fetchfault_walk() {
 
     // What do neighboring kernel-text VAs translate to? Sanity: VA just below.
     println!("--- done ---");
+
+    // Lane H harness guards (same as the boot-verify tests): a halt at the
+    // machine_halt tail means no init ran, and the PID1 marker is the
+    // positive control that init actually ran.
+    assert!(
+        pc != MACHINE_HALT_PC,
+        "kernel halted: no init (halt pc {:#x} is the machine_halt tail; the initramfs did not run)",
+        pc
+    );
+    let pid1 = uart
+        .windows(PID1_MARKER.len())
+        .any(|w| w == PID1_MARKER);
+    println!("PID1 marker in UART: {}", pid1);
+    assert!(
+        pid1,
+        "init did not run: PID1 marker not in UART ({} bytes captured)",
+        uart.len()
+    );
 }
 
 fn describe_desc(d: u64, level: u32) -> String {

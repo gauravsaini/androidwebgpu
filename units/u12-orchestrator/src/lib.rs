@@ -1749,9 +1749,21 @@ impl Orchestrator {
             ttbr1: sysregs.ttbr1_el1,
         };
         // T632: current EL from PSTATE mode bits (0x00 = EL0t, else EL1).
-        // MMU-off early boot returns above, so a 0x00 mode here is
-        // genuine EL0, not uninitialized state.
+        // T782 Build 20: kernel-space EL1 fallback, mirroring the
+        // take_prefetch_abort_exception / take_data_abort_exception /
+        // take_svc_exception handlers. PSTATE mode is 0x00 (EL0t) from
+        // kernel entry and the EL1-entry boot path performs no ERET
+        // before paging_init, so the whole early boot would translate
+        // as EL0; map_kernel then splits the running __inittext block
+        // into 4K pages with UXN=1 and the next fetch faults as EL0
+        // (spurious prefetch abort, ESR 0x8600000f). A VA in the upper
+        // (TTBR1) half is kernel space, so mode 0x00 + upper-half VA
+        // translates as EL1. Genuine EL0 code never legitimately
+        // targets TTBR1 VAs. (The T632 comment above was wrong: a 0x00
+        // mode here is uninitialized state, not genuine EL0.)
+        // MMU-off early boot returns above, so SCTLR.M == 1 here.
         let el = match self.machine.cpu[0].pstate & 0x1F {
+            0x00 if (va >> 63) == 1 => El::El1, // Kernel space with uninitialized mode bits -> EL1
             0x00 => El::El0,
             _ => El::El1,
         };
