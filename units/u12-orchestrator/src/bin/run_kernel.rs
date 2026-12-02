@@ -18,6 +18,15 @@ const FUTEX_NULL_ESR: u64 = 0x9600_0005;
 const FUTEX_NULL_FAR: u64 = 0;
 const FUTEX_FIXUP_RESUME: u64 = 0xffff_ff80_08c8_5a8c;
 
+// T782 Build 16: SIGTERM flag — the handler only sets this atomic; the
+// step loop checks it and breaks so a watchdog/timeout kill still
+// flushes --save-snapshot (the save runs after the loop exits).
+static SIGTERM_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_sigterm(_sig: libc::c_int) {
+    SIGTERM_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// T759: rewrite /chosen linux,initrd-start/end (u64 BE) in the in-RAM DTB
 /// copy so the kernel unpacks the initramfs from the loader window.
 /// Panics if /chosen or either property is absent, or a property is not u64.
@@ -565,6 +574,10 @@ fn main() {
     let mut last_10k_count = 0;
     let mut last_marker_check_len = 0;
     let mut reported_data_abort_count = 0;
+    // T782 Build 16: [data-abort] print gating (see the print site).
+    let data_abort_verbose = env::var_os("T782_DATA_ABORT_LOG").is_some();
+    let mut last_data_abort_pair = (0u64, 0u64);
+    let mut data_abort_pair_repeats = 0u64;
     let mut futex_exact_occurrences = 0u64;
     let mut futex_resume_count = 0u64;
     let mut futex_mismatch_count = 0u64;
@@ -585,7 +598,14 @@ fn main() {
     // --save-every modulo below is untouched (only active when that
     // flag is passed).
     let mut next_progress: u64 = (step_base / 2_000_000 + 1) * 2_000_000;
+    // T782 Build 16: SIGTERM (watchdog/timeout kill) breaks the loop so
+    // --save-snapshot flushes instead of dying mid-run with no snapshot.
+    unsafe { libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t); }
     for _ in 0..max_steps {
+        if SIGTERM_SEEN.load(std::sync::atomic::Ordering::SeqCst) {
+            println!("[sigterm] SIGTERM seen at step {}, flushing snapshot", orch.steps());
+            break;
+        }
         let step = orch.steps();
         let is_el0 = (orch.machine().cpu[0].pstate & 0x1f) == 0;
         if is_el0 {
@@ -819,11 +839,28 @@ fn main() {
                     futex_mismatch_count += 1;
                 }
             }
-            println!(
-                "[data-abort] step={s} count={data_abort_count} ESR_EL1={esr:#010x} FAR_EL1={far:#018x} ELR_EL1={elr:#018x} vector_pc={:#018x} resume_lr={:#018x}",
-                cpu.pc,
-                cpu.regs[30]
-            );
+            // T782 Build 16: per-fault [data-abort] lines are log-spam
+            // at boot scale; print every fault only with
+            // T782_DATA_ABORT_LOG set, else a summary every 1,000
+            // faults and once when the same (FAR, ELR) repeats past
+            // 10 consecutive faults.
+            let same_pair = (far, elr) == last_data_abort_pair;
+            data_abort_pair_repeats = if same_pair {
+                data_abort_pair_repeats + 1
+            } else {
+                1
+            };
+            last_data_abort_pair = (far, elr);
+            if data_abort_verbose
+                || data_abort_count % 1000 == 0
+                || data_abort_pair_repeats == 11
+            {
+                println!(
+                    "[data-abort] step={s} count={data_abort_count} ESR_EL1={esr:#010x} FAR_EL1={far:#018x} ELR_EL1={elr:#018x} vector_pc={:#018x} resume_lr={:#018x}",
+                    cpu.pc,
+                    cpu.regs[30]
+                );
+            }
             reported_data_abort_count = data_abort_count;
         }
         if s >= next_progress {

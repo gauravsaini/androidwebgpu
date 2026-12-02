@@ -852,6 +852,17 @@ mod tests {
     }
 
     #[test]
+    fn t782b16_fabd_scalar_is_data_proc() {
+        // T782 Build 16: FABD (scalar) classifies as DataProc.
+        // Assembler-verified: fabd s0,s0,s1 = 0x7ea1d400 (halt word),
+        // fabd d0,d0,d1 = 0x7ee1d400.
+        assert_eq!(ok_kind(0x7EA1_D400), InsnKind::DataProc); // FABD S0, S0, S1
+        assert_eq!(ok_kind(0x7EE1_D400), InsnKind::DataProc); // FABD D0, D0, D1
+        assert_eq!(ok_kind(0x7EA2_D420), InsnKind::DataProc); // FABD S0, S1, S2
+        assert_eq!(ok_kind(0x7EE5_D483), InsnKind::DataProc); // FABD D3, D4, D5
+    }
+
+    #[test]
     fn atomics_and_exclusives_are_load_store() {
         // SWP variants (32-bit and 64-bit)
         assert_eq!(ok_kind(0xB820_8041), InsnKind::LoadStore); // SWP W0, W1, [X2]

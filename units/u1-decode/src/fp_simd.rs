@@ -77,6 +77,17 @@ pub fn decode(word: u32) -> Option<InsnKind> {
         return Some(kind);
     }
 
+    // 8. FABD (scalar) (T782 Build 16): AdvSIMD scalar two-register
+    // miscellaneous — top byte 0x7E, type 10 = S / 11 = D, opcode
+    // bits[15:10] 110101. Assembler-verified: fabd s0,s0,s1 =
+    // 0x7ea1d400 (the
+    // halt word), fabd d0,d0,d1 = 0x7ee1d400; no H form (assembler
+    // rejects fabd h). Reachable: classify() routes
+    // bits[28:25] == 1111 to this module.
+    if let Some(kind) = decode_fabd_scalar(word) {
+        return Some(kind);
+    }
+
     None
 }
 
@@ -287,6 +298,29 @@ fn decode_fp_data_proc_3source(word: u32) -> Option<InsnKind> {
     Some(InsnKind::DataProc)
 }
 
+/// Decode FABD (scalar): Rd = |Rn - Rm|.
+/// Top byte 0x7E, bit21 == 1, type bits[23:22] 10 (S) / 11 (D),
+/// opcode bits[15:10] == 110101. CORRECTED 2026-12-02: the opcode
+/// is 6 bits, not 4+2 — bits[11:10] are 01 here, not 10 (the FP
+/// 2-source value); the first draft used opcode 1101 + bits[11:10]
+/// 10 and missed every FABD word (found by the failing
+/// t782b16_fabd_scalar_is_data_proc test). The 6-bit opcode pins
+/// the cell against its 0x7E neighbours (assembler-verified: NEG
+/// 101110, CMEQ 100011, FCMGT 111001, ABS 101110 at top byte 0x5E).
+fn decode_fabd_scalar(word: u32) -> Option<InsnKind> {
+    if (word >> 24) != 0x7E || ((word >> 21) & 1) != 1 {
+        return None;
+    }
+    let type_bits = (word >> 22) & 0x3;
+    if type_bits < 0b10 {
+        return None;
+    }
+    if ((word >> 10) & 0x3F) != 0b110101 {
+        return None;
+    }
+    Some(InsnKind::DataProc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +347,26 @@ mod tests {
         assert_eq!(decode(0x1E62_2820), Some(InsnKind::DataProc)); // FADD D0, D1, D2
         assert_eq!(decode(0x1E22_3820), Some(InsnKind::DataProc)); // FSUB S0, S1, S2
         assert_eq!(decode(0x1E62_3820), Some(InsnKind::DataProc)); // FSUB D0, D1, D2
+    }
+
+    #[test]
+    fn test_decode_fabd_scalar() {
+        // T782 Build 16: FABD (scalar), assembler-verified words.
+        assert_eq!(decode(0x7EA1_D400), Some(InsnKind::DataProc)); // FABD S0, S0, S1 (halt word)
+        assert_eq!(decode(0x7EE1_D400), Some(InsnKind::DataProc)); // FABD D0, D0, D1
+        assert_eq!(decode(0x7EA2_D420), Some(InsnKind::DataProc)); // FABD S0, S1, S2
+        assert_eq!(decode(0x7EE2_D420), Some(InsnKind::DataProc)); // FABD D0, D1, D2
+        assert_eq!(decode(0x7EE5_D483), Some(InsnKind::DataProc)); // FABD D3, D4, D5
+        assert_eq!(decode(0x7EAC_D56A), Some(InsnKind::DataProc)); // FABD S10, S11, S12
+        // Negatives: type 00/01 (no H form / unallocated), opcode
+        // != 1101 (FCMGT 1110, CMEQ 1000, NEG 1011), bit21 == 0.
+        assert_eq!(decode(0x7E21_D400), None); // type 00
+        assert_eq!(decode(0x7E61_D400), None); // type 01
+        assert_eq!(decode(0x7EE1_E400), None); // FCMGT D0, D0, D1
+        assert_eq!(decode(0x7EE1_8C00), None); // CMEQ D0, D0, D1
+        assert_eq!(decode(0x7EE0_B800), None); // NEG D0, D0
+        assert_eq!(decode(0x7E81_D400), None); // bit21 == 0
+        assert_eq!(decode(0x7EA1_D800), None); // FRSQRTE S0, S0 (opcode 110110) — real insn, not FABD
     }
 
     #[test]

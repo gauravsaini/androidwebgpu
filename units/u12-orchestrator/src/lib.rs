@@ -9951,6 +9951,37 @@ mod tests {
     }
 
     #[test]
+    fn t782b16_fabd_scalar_executes() {
+        // T782 Build 16: FABD (scalar) — Rd = |Rn - Rm|. Halt word
+        // 0x7ea1d400 (fabd s0, s0, s1, surfaceflinger pid 436) plus
+        // the D twin 0x7ee1d400. All words assembler-verified.
+        // S: |3.0 - 2.0| = 1.0 (fabd s0, s1, s2 = 0x7ea2d420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7ea2d420);
+        o.machine_mut().cpu[0].qregs[1] = [0x4040_0000, 0]; // 3.0f
+        o.machine_mut().cpu[0].qregs[2] = [0x4000_0000, 0]; // 2.0f
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x3F80_0000, 0]); // 1.0f
+        // S, negative difference: |2.0 - 5.0| = 3.0 (fabd s0, s2, s1 = 0x7ea1d440).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7ea1d440);
+        o.machine_mut().cpu[0].qregs[2] = [0x4000_0000, 0]; // 2.0f
+        o.machine_mut().cpu[0].qregs[1] = [0x40A0_0000, 0]; // 5.0f
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4040_0000, 0]); // 3.0f
+        // D: |5.5 - 2.5| = 3.0 (fabd d0, d1, d2 = 0x7ee2d420).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7ee2d420);
+        o.machine_mut().cpu[0].qregs[1] = [0x4016_0000_0000_0000, 0]; // 5.5
+        o.machine_mut().cpu[0].qregs[2] = [0x4004_0000_0000_0000, 0]; // 2.5
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[0], [0x4008_0000_0000_0000, 0]); // 3.0
+        // D, register variant: |1.5 - 4.5| = 3.0 (fabd d3, d4, d5 = 0x7ee5d483).
+        let mut o = sp_test_orchestrator(T781B_CODE, T781B_USP, 0x7ee5d483);
+        o.machine_mut().cpu[0].qregs[4] = [0x3FF8_0000_0000_0000, 0]; // 1.5
+        o.machine_mut().cpu[0].qregs[5] = [0x4012_0000_0000_0000, 0]; // 4.5
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].qregs[3], [0x4008_0000_0000_0000, 0]); // 3.0
+    }
+
+    #[test]
     fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
         // The bn_mul_comba8 pattern (libcrypto.so +0xfbf58, offsets
         // 0xfc08c..0xfc0ac): MRS saves the flags, an ADDS clobbers

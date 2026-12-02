@@ -117,6 +117,7 @@ pub const R_ATOMIC_LSE: &str = "LoadStore: atomic LSE operation (unsupported in 
 pub const R_FP_FMOV: &str = "FloatingPoint: FMOV scalar registers not yet expressible in IrOp";
 pub const R_FP_FADD: &str = "FloatingPoint: FADD scalar arithmetic not yet expressible in IrOp";
 pub const R_FP_FSUB: &str = "FloatingPoint: FSUB scalar arithmetic not yet expressible in IrOp";
+pub const R_FP_FABD: &str = "FloatingPoint: FABD scalar arithmetic not yet expressible in IrOp";
 pub const R_FP_FMUL: &str = "FloatingPoint: FMUL scalar arithmetic not yet expressible in IrOp";
 pub const R_FP_FDIV: &str = "FloatingPoint: FDIV scalar arithmetic not yet expressible in IrOp";
 pub const R_FP_FCMP: &str = "FloatingPoint: FCMP scalar compare not yet expressible in IrOp";
@@ -2520,6 +2521,20 @@ fn lift_fp(word: u32) -> Option<Vec<IrOp>> {
     // 7. Floating-point data-processing (3 sources): FMADD, FMSUB, etc.
     if (word >> 24) == 0x1F && ((word >> 22) & 0x3) <= 1 {
         return Some(trap(R_FP_UNSUPPORTED));
+    }
+
+    // 8. FABD (scalar) (T782 Build 16): Rd = |Rn - Rm|; the U12 fast
+    // path executes it, U2 traps honestly like FADD/FSUB. Top byte
+    // 0x7E (NOT the 0x1E FP 2-source class), type 10 = S / 11 = D,
+    // opcode bits[15:10] 110101 (6-bit opcode; bits[11:10] are 01,
+    // not the FP 2-source 10 — see u1 decode_fabd_scalar).
+    // Assembler-verified: fabd s0,s0,s1 = 0x7ea1d400.
+    if (word >> 24) == 0x7E
+        && ((word >> 21) & 1) == 1
+        && ((word >> 22) & 0x3) >= 0b10
+        && ((word >> 10) & 0x3F) == 0b110101
+    {
+        return Some(trap(R_FP_FABD));
     }
 
     None
@@ -5337,6 +5352,20 @@ mod tests {
         // FSUB D0, D1, D2 (0x1E623820)
         let ops = lift(&insn(0x4000, 0x1E62_3820, InsnKind::DataProc));
         assert_eq!(ops, vec![IrOp::Trap { reason: R_FP_FSUB }]);
+    }
+
+    #[test]
+    fn t782b16_fabd_lifts_to_trap() {
+        // T782 Build 16: FABD traps honestly in U2 (U12 executes it).
+        // FABD S0, S0, S1 (0x7EA1D400) — the Build 16 halt word.
+        let ops = lift(&insn(0x4000, 0x7EA1_D400, InsnKind::DataProc));
+        assert_eq!(ops, vec![IrOp::Trap { reason: R_FP_FABD }]);
+        // FABD D0, D0, D1 (0x7EE1D400).
+        let ops = lift(&insn(0x4000, 0x7EE1_D400, InsnKind::DataProc));
+        assert_eq!(ops, vec![IrOp::Trap { reason: R_FP_FABD }]);
+        // FABD S0, S1, S2 (0x7EA2D420).
+        let ops = lift(&insn(0x4000, 0x7EA2_D420, InsnKind::DataProc));
+        assert_eq!(ops, vec![IrOp::Trap { reason: R_FP_FABD }]);
     }
 
     #[test]

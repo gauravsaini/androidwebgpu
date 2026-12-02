@@ -22,6 +22,7 @@ u11-snapshot = { path = "../u11-snapshot" }
 u13-adapters = { path = "../u13-adapters" }
 u15-exec-wasmi = { path = "../u15-exec-wasmi" }
 sha2 = "0.10"
+libc = "0.2"  # T782 Build 16: SIGTERM handler in run_kernel.rs (already in Cargo.lock)
 
 # wasmtime cannot target wasm32 (Cranelift JIT needs native codegen), so the
 # native backend is cfg'd out there; wasm32 uses the wasmi backend (default).

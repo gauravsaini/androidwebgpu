@@ -1827,6 +1827,7 @@ name = "u12-orchestrator"
 version = "0.1.0"
 dependencies = [
  "guest-image",
+ "libc",
  "pathn-contracts",
  "serde",
  "serde_json",

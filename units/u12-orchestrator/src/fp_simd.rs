@@ -671,6 +671,28 @@ impl Orchestrator {
                 return Some(r);
             }
         }
+        // T782 Build 16: FABD (scalar) — Rd = |Rn - Rm|. Top byte
+        // 0x7E, NOT the 0x1E FP 2-source class: bits[31:29] == 011,
+        // type bits[23:22] == 10 (S) / 11 (D), opcode bits[15:10]
+        // 110101 (6-bit opcode; bits[11:10] are 01).
+        // Assembler-verified: fabd s0,s0,s1 = 0x7ea1d400 (the halt
+        // word), fabd d0,d0,d1 = 0x7ee1d400; no H form. Reachable:
+        // is_fp_simd_word already admits 0x7E via the scalar-copy
+        // class gate ((word>>24)&0x1F == 0x1E, bits[28:24] == 11110),
+        // and this arm sits BEFORE that block so FABD is claimed
+        // here instead of being declined into the section-24/U1 halt.
+        // CORRECTED 2026-12-02: the first-draft guard used mask
+        // 0xFF80_0000 against 0x7E00_0000, but the mask includes
+        // bit23, which is 1 in every FABD word (type 10/11), so the
+        // masked value is 0x7E80_0000 and the arm never fired (found
+        // by the failing t782b16_fabd_scalar_executes test — the
+        // word fell through to the U2 R_FP_FABD trap). Top-byte
+        // mask now; fp_fabd_scalar applies the exact mask.
+        if (word & 0xFF00_0000) == 0x7E00_0000 {
+            if let Some(r) = self.fp_fabd_scalar(word, pc) {
+                return Some(r);
+            }
+        }
         // T782 Step 1c build #4: FP 3-source (FMADD/FMSUB/FNMADD/
         // FNMSUB, top byte 0x1F) and scalar by-element (FMUL, top
         // bytes 0x5F/0x7F). The scalar-shift class shares 0x5F/0x7F;
@@ -1382,6 +1404,45 @@ impl Orchestrator {
             return Some(Ok(()));
         }
         None
+    }
+
+    // T782 Build 16: FABD (scalar) — Rd = |Rn - Rm|.
+    // Exact mask: top byte 0x7E, bit21 == 1, type bits[23:22]
+    // 10 = S / 11 = D, opcode bits[15:10] == 110101 (6-bit
+    // opcode; bits[11:10] are 01 — see u1 decode_fabd_scalar).
+    // Assembler-verified: fabd s0,s0,s1 = 0x7ea1d400
+    // (the halt word), fabd d0,d0,d1 = 0x7ee1d400; no H form
+    // (assembler rejects fabd h). S/D read the low 64 bits of
+    // qregs and write via set_q64, exactly like the FP 2-source
+    // arm in fp_scalar. NaN propagates (|NaN| is NaN); a -0.0
+    // difference becomes +0.0 via abs().
+    fn fp_fabd_scalar(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        if (word >> 24) != 0x7E || ((word >> 21) & 1) != 1 {
+            return None;
+        }
+        let type_bits = (word >> 22) & 0x3;
+        let is_d = match type_bits {
+            0b10 => false,
+            0b11 => true,
+            _ => return None,
+        };
+        if ((word >> 10) & 0x3F) != 0b110101 {
+            return None;
+        }
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rm = ((word >> 16) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let a_lo = self.machine.cpu[0].qregs[rn][0];
+        let b_lo = self.machine.cpu[0].qregs[rm][0];
+        if is_d {
+            let r = (f64::from_bits(a_lo) - f64::from_bits(b_lo)).abs();
+            self.set_q64(rd, r.to_bits());
+        } else {
+            let r = (f32::from_bits(a_lo as u32) - f32::from_bits(b_lo as u32)).abs();
+            self.set_q64(rd, r.to_bits() as u64);
+        }
+        self.advance_pc(pc);
+        Some(Ok(()))
     }
 
     // FP 3-source (T782 Step 1c build #4): FMADD/FMSUB/FNMADD/FNMSUB
