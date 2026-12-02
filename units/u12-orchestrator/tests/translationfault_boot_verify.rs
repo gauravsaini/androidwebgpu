@@ -66,7 +66,7 @@ fn find_in_ram(ram: &[u8], needle: &[u8]) -> Option<usize> {
 #[test]
 fn test_full_boot_past_translationfault_halt_no_panic() {
     let kernel_path = find_file(KERNEL_CANDIDATES).expect("kernel Image not found");
-    let dtb_path = manifest_dtb()
+    let dtb_path = Some(manifest_dtb())
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| find_file(DTB_CANDIDATES))

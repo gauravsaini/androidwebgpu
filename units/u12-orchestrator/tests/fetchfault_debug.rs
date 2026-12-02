@@ -52,7 +52,7 @@ fn read_u64(ram: &[u8], pa: u64) -> Option<u64> {
 #[test]
 fn debug_fetchfault_walk() {
     let kernel_path = find_file(KERNEL_CANDIDATES).expect("kernel Image not found");
-    let dtb_path = manifest_dtb()
+    let dtb_path = Some(manifest_dtb())
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| find_file(DTB_CANDIDATES))
