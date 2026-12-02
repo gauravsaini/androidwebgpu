@@ -346,6 +346,98 @@ fn sext(v: u64, esize: u32) -> i64 {
     }
 }
 
+/// Saturating signed add at `wesz` bits (SADDL/SADDW, Build #13):
+/// (a + b) clamped to the signed `wesz`-bit range. Computed in
+/// i128 so a 64-bit-wide sum cannot wrap before the clamp; the
+/// result is masked to `wesz` bits (two's complement).
+fn sat_add_wide(a: i64, b: i64, wesz: u32) -> u64 {
+    let sum = a as i128 + b as i128;
+    let lo = -(1i128 << (wesz - 1));
+    let hi = (1i128 << (wesz - 1)) - 1;
+    let c = sum.clamp(lo, hi);
+    c as u64 & if wesz == 64 { u64::MAX } else { (1u64 << wesz) - 1 }
+}
+
+/// Convert f32 to f16 bit pattern, round-to-nearest-even. The box
+/// toolchain (rustc 1.98.1) rejects the `f16` type as unstable
+/// (E0658, probed standalone 2026-12-02), so half-precision is done
+/// by hand here; B12 uses no `f16` anywhere. NaN -> quiet NaN
+/// (0x7E00, sign preserved), Inf preserved, overflow -> Inf,
+/// underflow -> subnormal or zero.
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x7F_FFFF;
+    if exp == 0xFF {
+        return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
+    }
+    // f16 exponent field, biased by 15: e = exp - 127 + 15.
+    let e = exp - 112;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        // Subnormal f16 (or zero): value = mant10 * 2^-24 with
+        // mant10 = round((mant | 0x800000) >> (14 - e)). e < -10
+        // rounds to zero; e == 0 can round up to 0x400, which is
+        // exactly the normal encoding with exponent field 1.
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let mut v = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        if rem > half || (rem == half && (v & 1) == 1) {
+            v += 1;
+        }
+        return sign | (v as u16);
+    }
+    // Normal f16: round the 23-bit mantissa to 10 bits, ties to even.
+    let mut v = (mant >> 13) as u16;
+    let rem = mant & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (v & 1) == 1) {
+        v += 1;
+        if v == 0x400 {
+            // Mantissa overflow bumps the exponent; 31 means Inf.
+            if e + 1 >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | (((e + 1) as u16) << 10);
+        }
+    }
+    sign | (((e as u16) << 10) | v)
+}
+
+/// Expand an f16 bit pattern to f32 (exact). Inverse of
+/// `f32_to_f16_bits` for every finite value; NaN/Inf preserved.
+fn f16_bits_to_f32(b: u16) -> f32 {
+    let sign = ((b as u32) & 0x8000) << 16;
+    let exp = ((b as u32) >> 10) & 0x1F;
+    let mant = (b as u32) & 0x3FF;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: normalize by shifting left until bit 10 sets.
+        let mut e = -14i32;
+        let mut m = mant;
+        while m & 0x400 == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        let fexp = (e + 127) as u32;
+        return f32::from_bits(sign | (fexp << 23) | ((m & 0x3FF) << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let fexp = exp + 112; // exp - 15 + 127
+    f32::from_bits(sign | (fexp << 23) | (mant << 13))
+}
+
 /// Carryless (GF(2) polynomial) product of two 8-bit values -> 16-bit.
 /// PMULL (T782 Step 1c build #7): the 8-bit form multiplies each
 /// source byte pair as a polynomial over GF(2) (XOR instead of add,
@@ -662,6 +754,10 @@ impl Orchestrator {
             if let Some(r) = self.fp_faddp_scalar(word, pc) {
                 return Some(r);
             }
+            // Build #13: CMHI (scalar, D) — the scalar compare arm.
+            if let Some(r) = self.fp_scalar_cmp(word, pc) {
+                return Some(r);
+            }
         }
         // LDP / STP D pairs.
         if (word & 0xFF00_0000) == 0x6C00_0000 || (word & 0xFF00_0000) == 0x6D00_0000 {
@@ -964,6 +1060,45 @@ impl Orchestrator {
                     f32::from_bits(self.machine.cpu[0].qregs[rm][0] as u32)
                 };
                 fcmp_nzcv_lt_eq_gt_unordered(a.partial_cmp(&b))
+            };
+            let p = &mut self.machine.cpu[0].pstate;
+            *p = (*p & !FLAGS_NZCV_MASK) | nzcv;
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+        // FCCMP / FCCMPE (T782 Step 1c build #13, build7-queue
+        // 09-fccmp.md): b11_10==1, cond in bits[15:12], nzcv
+        // immediate in bits[3:0], bit4 selects FCCMPE (signalling
+        // NaN — same behaviour here, the engine models no FP
+        // exceptions, as for FCMP/FCMPE above). If the condition
+        // holds, NZCV is set from the FP comparison (quiet NaN ->
+        // unordered, via fcmp_nzcv_lt_eq_gt_unordered); if it does
+        // NOT hold, ARM64 sets NZCV from the 4-bit immediate:
+        // NZCV = nzcv << 28 (CORRECTED 2026-12-02: the queue
+        // sketch's "NZCV is unchanged" is wrong — DDI 0487 FCCMP:
+        // "if the condition is FALSE, PSTATE.<N,Z,C,V> is set to
+        // the nzcv immediate"). Assembler-verified: fccmp s0, s0,
+        // #1, pl = 0x1e205401, fccmp d0, d1, #8, lt = 0x1e61b408,
+        // fccmpe s0, s1, #0, eq = 0x1e210410. cond 14/15 (AL/NV)
+        // are unallocated for FCCMP and decline (loud halt).
+        if b11_10 == 1 {
+            let cond = ((word >> 12) & 0xF) as u8;
+            if cond >= 14 {
+                return None;
+            }
+            let nzcv = if condition_holds(cond, self.machine.cpu[0].pstate) {
+                let a_lo = self.machine.cpu[0].qregs[rn][0];
+                if is_d {
+                    let a = f64::from_bits(a_lo);
+                    let b = f64::from_bits(self.machine.cpu[0].qregs[rm][0]);
+                    fcmp_nzcv_lt_eq_gt_unordered(a.partial_cmp(&b))
+                } else {
+                    let a = f32::from_bits(a_lo as u32);
+                    let b = f32::from_bits(self.machine.cpu[0].qregs[rm][0] as u32);
+                    fcmp_nzcv_lt_eq_gt_unordered(a.partial_cmp(&b))
+                }
+            } else {
+                ((word & 0xF) << 28) as u64
             };
             let p = &mut self.machine.cpu[0].pstate;
             *p = (*p & !FLAGS_NZCV_MASK) | nzcv;
@@ -1562,8 +1697,13 @@ impl Orchestrator {
         }
 
         // ADD (vector): U=0, bit21=1, opc5=0x10, bit10=1. Per-lane
-        // wrapping add, no flags. (SUB is U=1 and stays unclaimed.)
+        // wrapping add, no flags. (SUB is U=1, claimed at L2413.)
+        // esz==64 with Q==0 declines (.1d is UNDEFINED for
+        // 3-reg-same; sweep item S3, Build 13 guard fix).
         if u == 0 && b21 == 1 && opc5 == 0x10 && b10 == 1 {
+            if size == 3 && !q {
+                return None;
+            }
             let esz = match size {
                 0 => 8u32,
                 1 => 16,
@@ -1764,7 +1904,14 @@ impl Orchestrator {
             return Some(Ok(()));
         }
         // CNT: U=0, bit21=1, opc5=0x0B, bit10=0, bits[20:16]==0.
+        // CNT exists only with size==0 (8-bit elements); size 1/2
+        // words are architecturally UNDEFINED (objdump prints
+        // `.inst ... ; undefined`), so they decline instead of
+        // mis-executing (sweep item S2, Build 13 guard fix).
         if u == 0 && b21 == 1 && opc5 == 0x0B && b10 == 0 && rm == 0 {
+            if size != 0 {
+                return None;
+            }
             let esz = match size {
                 0 => 8u32,
                 1 => 16,
@@ -1895,7 +2042,9 @@ impl Orchestrator {
         // full 128-bit Vn (same shape as SHRN in fp_shift_imm);
         // Q=0 writes the low 64 bits (upper zeroed), Q=1 writes
         // the high 64 bits (low half preserved). SQXTN/UQXTN have
-        // opc5==0x0C; SQXTUN has U=1; SHLL has opc5==0x07.
+        // opc5==0x09 (the old comment here claimed 0x0C — wrong;
+        // 0x0C is SUBHN, probed by the sweep); SQXTUN has U=1,
+        // opc5==0x05. SHLL has opc5==0x07.
         if ((word >> 31) & 1) == 0 && u == 0 && b21 == 1 && opc5 == 0x05 && b10 == 0 && rm == 0b00001 {
             let src_esz = match size {
                 0 => 16u32,
@@ -1911,6 +2060,79 @@ impl Orchestrator {
             for i in 0..nlanes {
                 let v = lane(src, src_esz, i) & dmask2;
                 res = set_lane(res, dst_esz, i, v);
+            }
+            if q {
+                let lo = self.machine.cpu[0].qregs[rd][0];
+                self.set_q128(rd, lo as u128 | ((res as u128) << 64));
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SQXTN / UQXTN / SQXTUN (T782 Step 1c build #13, sweep
+        // item 5): bit21=1, opc5==0x09 (SQXTN U=0, UQXTN U=1) or
+        // opc5==0x05 (SQXTUN U=1), bit10=0, bits[20:16]==0b00001.
+        // Saturating narrow, same shape as XTN above: each source
+        // lane (2x dest width) saturates to the dest range — SQXTN
+        // signed source to signed dest, UQXTN unsigned source to
+        // unsigned dest, SQXTUN signed source to unsigned dest
+        // (negative saturates to 0). Q=0 writes the low 64 bits
+        // (upper zeroed), Q=1 writes the high 64 bits (low half
+        // preserved). Sweep probe words: 0x0e214800 (sqxtn v0.8b,
+        // v0.8h), 0x4e214800 (sqxtn2 v0.16b, v0.8h), 0x2e212800
+        // (sqxtun v0.8b, v0.8h).
+        if ((word >> 31) & 1) == 0
+            && b21 == 1
+            && b10 == 0
+            && rm == 0b00001
+            && ((u == 0 && opc5 == 0x09)
+                || (u == 1 && opc5 == 0x09)
+                || (u == 1 && opc5 == 0x05))
+        {
+            let src_esz = match size {
+                0 => 16u32,
+                1 => 32,
+                2 => 64,
+                _ => return None,
+            };
+            let dst_esz = src_esz / 2;
+            let src = self.q128(rn);
+            let nlanes = 128 / src_esz as usize;
+            let dmask2: u64 = if dst_esz == 32 {
+                u64::MAX
+            } else {
+                (1u64 << dst_esz) - 1
+            };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, src_esz, i);
+                let out: u64 = if u == 0 && opc5 == 0x09 {
+                    // SQXTN: signed source, signed dest range.
+                    let sv = sext(v, src_esz);
+                    let lo = -(1i64 << (dst_esz - 1));
+                    let hi = (1i64 << (dst_esz - 1)) - 1;
+                    (sv.clamp(lo, hi) as u64) & dmask2
+                } else if u == 1 && opc5 == 0x09 {
+                    // UQXTN: unsigned source, unsigned dest range.
+                    let hi = if dst_esz == 32 {
+                        u32::MAX as u64
+                    } else {
+                        (1u64 << dst_esz) - 1
+                    };
+                    v.min(hi) & dmask2
+                } else {
+                    // SQXTUN: signed source, unsigned dest range.
+                    let sv = sext(v, src_esz);
+                    let hi = if dst_esz == 32 {
+                        u32::MAX as i64
+                    } else {
+                        (1i64 << dst_esz) - 1
+                    };
+                    (sv.clamp(0, hi) as u64) & dmask2
+                };
+                res = set_lane(res, dst_esz, i, out);
             }
             if q {
                 let lo = self.machine.cpu[0].qregs[rd][0];
@@ -2059,8 +2281,13 @@ impl Orchestrator {
         }
 
         // Compare / pairwise: U=1, bit21=1, bit10=1 for the register forms.
+        // esz==64 with Q==0 declines (.1d is UNDEFINED for
+        // 3-reg-same; sweep item S4, Build 13 guard fix).
         if u == 1 && b21 == 1 && b10 == 1 && (opc5 == 0x11 || opc5 == 0x07 || opc5 == 0x14 || opc5 == 0x15)
         {
+            if size == 3 && !q {
+                return None;
+            }
             let esz = match size {
                 0 => 8u32,
                 1 => 16,
@@ -2175,17 +2402,92 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
-        // CMGE (zero, T782 Step 1c build #4): U=1, bit21=1, opc5=0x11,
-        // bit10=0, bits[20:16]==0. Unsigned compare >= 0 is always
-        // true, so every lane is all-ones. Sweep word 0x2e208800
-        // (cmge v0.8b, v0.8b, #0, libart). CMGT (zero) is U=0 with
-        // the same opc5 and CMLE (zero) is U=1 opc5==0x13; neither
-        // is in the residual, so they stay unclaimed.
-        if u == 1 && b21 == 1 && opc5 == 0x11 && b10 == 0 && rm == 0 {
+        // CMLE (zero, T782 Step 1c build #13): U=1, bit21=1,
+        // opc5=0x13, bit10=0, bits[20:16]==0. Signed compare less
+        // than or equal to zero: per lane, Rd = all-ones if
+        // (signed) Vn <= 0 else 0 (the U=1 twin of the CMEQ arm
+        // above; the U=0 opc5==0x15 twin is the existing CMLT
+        // arm). Assembler-verified: cmle v0.4s, v0.4s, #0 =
+        // 0x6ea09800. esz==64 with Q==0 declines (.1d invalid).
+        if u == 1 && b21 == 1 && opc5 == 0x13 && b10 == 0 && rm == 0 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = sext(lane(a, esz, i), esz) <= 0;
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
+            }
             if q {
-                self.set_q128(rd, dmask);
+                self.set_q128(rd, res);
             } else {
-                self.set_q64(rd, dmask as u64);
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // CMGE (zero, T782 Step 1c build #4; CORRECTED build #13,
+        // expert #60 / DDI 0487 C7.2.26): U=1, bit21=1, opc5=0x11,
+        // bit10=0, bits[20:16]==0. The zero compare is SIGNED:
+        // per lane, Rd = all-ones if (signed) Vn >= 0 else 0. The
+        // Build #4 draft read it as an unsigned compare ("unsigned
+        // >= 0 is always true, so every lane is all-ones"), which
+        // is wrong for CMGE #0 — a negative lane is NOT >= 0. The
+        // old all-ones body is replaced by the signed per-lane
+        // compare below. Sweep word 0x2e208800 (cmge v0.8b, v0.8b,
+        // #0, libart). Assembler-verified: cmge v0.4s, v0.4s, #0
+        // = 0x6ea08800.
+        if u == 1 && b21 == 1 && opc5 == 0x11 && b10 == 0 && rm == 0 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = sext(lane(a, esz, i), esz) >= 0;
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // CMGT (zero, T782 Step 1c build #13): U=0, bit21=1,
+        // opc5=0x11, bit10=0, bits[20:16]==0. Signed compare
+        // greater than zero: per lane, Rd = all-ones if (signed)
+        // Vn > 0 else 0 (the signed twin of the corrected CMGE
+        // arm above; the U=1 opc5==0x13 twin is CMLE below).
+        // Assembler-verified: cmgt v0.4s, v0.4s, #0 = 0x4ea08800.
+        // esz==64 with Q==0 declines (.1d invalid).
+        if u == 0 && b21 == 1 && opc5 == 0x11 && b10 == 0 && rm == 0 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = sext(lane(a, esz, i), esz) > 0;
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
             }
             self.advance_pc(pc);
             return Some(Ok(()));
@@ -2280,6 +2582,45 @@ impl Orchestrator {
                 };
                 res = set_lane(res, esz, i * 2, x);
                 res = set_lane(res, esz, i * 2 + 1, y);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // CMGT / CMGE (register, T782 Step 1c build #13,
+        // build7-queue 03-cmgt.md + 07-cmge-saddl.md): U=0,
+        // bit21=1, opc5=0x06 (CMGT) / 0x07 (CMGE), bit10=1.
+        // Signed per-lane compare: Rd = all-ones if Rn > Rm
+        // (CMGT) or Rn >= Rm (CMGE), else 0. The signed twins of
+        // the CMHI (U=1, opc5=0x06) and CMHS (U=1, opc5=0x07)
+        // arms. The live wall word 0x4ee33400 is CMGT v0.2d,
+        // v0.2d, v3.2d (Step 4 forward run b12, halt step
+        // 4,422,906,558). Assembler-verified: cmgt v1.16b,
+        // v5.16b, v0.16b = 0x4e2034a1, cmge v0.4s, v2.4s, v0.4s
+        // = 0x4ea03c40. esz==64 with Q==0 (.1d) has no valid
+        // form (assembler rejects it) and declines, as CMHI.
+        if u == 0 && b21 == 1 && (opc5 == 0x06 || opc5 == 0x07) && b10 == 1 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = if opc5 == 0x06 {
+                    sext(lane(a, esz, i), esz) > sext(lane(b, esz, i), esz)
+                } else {
+                    sext(lane(a, esz, i), esz) >= sext(lane(b, esz, i), esz)
+                };
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
             }
             if q {
                 self.set_q128(rd, res);
@@ -2590,6 +2931,35 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // ABS (vector, T782 Step 1c build #13, sweep item 5): U=0,
+        // bit21=1, opc5=0x17, bit10=0, bits[20:16]==0. Per-lane
+        // absolute value; the most negative value maps to itself
+        // (wraps, same as two's-complement NEG of INT_MIN). NEG is
+        // the U=1 twin of this key. Sweep word 0x4ea0b800 (abs
+        // v0.4s, v0.4s). esz==64 with Q==0 declines (.1d invalid).
+        if u == 0 && b21 == 1 && opc5 == 0x17 && b10 == 0 && rm == 0 {
+            if size == 3 && !q {
+                return None;
+            }
+            let esz = esize_of(size);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = sext(lane(a, esz, i), esz);
+                let out = (v.wrapping_abs() as u64) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // MVN (T782 Step 1c build #3): U=1, bit21=1, opc5=0x0B,
         // bit10=0, bits[20:16]==0, size==0. Bitwise NOT over the
         // datasize (an alias of NOT). CNT is U=0 with the same opc5,
@@ -2661,6 +3031,63 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // REV16 (T782 Step 1c build #13, build7-queue
+        // 08-rev16-clz-cmhi.md): U=0, bit21=1, opc5=0x03,
+        // bit10=0, bits[20:16]==0, size==0. Reverses the bytes
+        // within each 16-bit halfword: each 16-bit unit has its
+        // two bytes swapped. Only the .8b/.16b forms exist
+        // (size==0); REV32 (U=1, opc5=0x01) and REV64 (U=0,
+        // opc5=0x01) are the neighbouring arms. Sweep word:
+        // 0x0e201800 (rev16 v0.8b, v0.8b, libicuuc).
+        if u == 0 && b21 == 1 && opc5 == 0x03 && b10 == 0 && rm == 0 && size == 0 {
+            let src = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..datasize / 16 {
+                let h = lane(src, 16, i) as u16;
+                res = set_lane(res, 16, i, h.swap_bytes() as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // CLZ (vector, T782 Step 1c build #13, build7-queue
+        // 08-rev16-clz-cmhi.md): U=1, bit21=1, opc5=0x09,
+        // bit10=0, bits[20:16]==0. Per-lane count-leading-zeros:
+        // each lane is replaced by the number of leading zero
+        // bits in that lane (an all-zero lane counts esize). The
+        // U=0 twin is CLS and stays unclaimed; size==3 has no
+        // valid form (the assembler rejects .1d/.2d) and declines.
+        // Sweep words: 0x2ea04801 (clz v1.2s, v0.2s), 0x6ea04801
+        // (clz v1.4s, v0.4s, libart-compiler).
+        if u == 1 && b21 == 1 && opc5 == 0x09 && b10 == 0 && rm == 0 {
+            let esz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let c = v.leading_zeros() - (64 - esz);
+                res = set_lane(res, esz, i, c as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // TBL (T782 Step 1c build #3): U=0, bit21=0, bit10=0,
         // size==0, (opc5 & 0b10011)==0. Table lookup: the table is
         // registers Vn..Vn+len (len = opc5>>2, 0..3), each a full
@@ -2692,6 +3119,84 @@ impl Orchestrator {
             } else {
                 self.set_q64(rd, res as u64);
             }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SADDL / SADDL2 (T782 Step 1c build #13, build7-queue
+        // 07-cmge-saddl.md): U=0, bit21=1, opc5=0x00, bit10=0.
+        // Signed add long: BOTH sources are narrow (size 0/1/2 =
+        // 8/16/32; size==3 has no valid form), each lane is
+        // sign-extended to the wide size and added; Q selects the
+        // low (Q=0) or high (Q=1, SADDL2) narrow half of both
+        // sources and the destination is ALWAYS the full 128-bit
+        // Vd (set_q128). The sum of two sign-extended narrow lanes
+        // always fits the wide lane, so the saturating helper is
+        // a no-op here — it is shared with SADDW below, where the
+        // wide + narrow sum CAN overflow. Sweep words: 0x0ea00043
+        // (saddl v3.2d, v2.2s, v0.2s) etc. (libandroid_runtime
+        // SkRegion translate).
+        if u == 0 && b21 == 1 && opc5 == 0x00 && b10 == 0 {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half_n: u128 = if q { vn >> 64 } else { vn & 0xFFFF_FFFF_FFFF_FFFF };
+            let half_m: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out = sat_add_wide(
+                    sext(lane(half_n, nesz, i), nesz),
+                    sext(lane(half_m, nesz, i), nesz),
+                    wesz,
+                );
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SADDW / SADDW2 (T782 Step 1c build #13, build7-queue
+        // 07-cmge-saddl.md): U=0, bit21=1, opc5=0x02, bit10=0.
+        // Signed saturating add wide: the destination is ALWAYS
+        // the full 128-bit Vd (set_q128); Vn is wide (wesz lanes)
+        // and the narrow source is the LOW half (Q=0, SADDW) or
+        // HIGH half (Q=1, SADDW2) of Vm at the narrow esize,
+        // sign-extended and added with saturation at the wide
+        // width. The signed twin of the UADDW/UADDW2 arm below
+        // (which wraps; SADDW saturates per the ARM ARM).
+        // size 0/1/2 = narrow 8/16/32; size==3 has no valid
+        // form. Sweep word: 0x4ea01021 (saddw2 v1.2d, v1.2d,
+        // v0.4s, libandroid_runtime SkRegion translate).
+        if u == 0 && b21 == 1 && opc5 == 0x02 && b10 == 0 {
+            let nesz = match size {
+                0 => 8u32,
+                1 => 16,
+                2 => 32,
+                _ => return None,
+            };
+            let wesz = nesz * 2;
+            let nlanes = 128 / wesz as usize;
+            let vn = self.q128(rn);
+            let vm = self.q128(rm);
+            let half: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out = sat_add_wide(
+                    sext(lane(vn, wesz, i), wesz),
+                    sext(lane(half, nesz, i), nesz),
+                    wesz,
+                );
+                res = set_lane(res, wesz, i, out);
+            }
+            self.set_q128(rd, res);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -2903,6 +3408,122 @@ impl Orchestrator {
             return Some(Ok(()));
         }
 
+        // FCMGT / FCMGE / FCMEQ (register, T782 Step 1c build #13,
+        // build7-queue 05-fcmgt-fcmeq.md): bit21=1, opc5==0x1C,
+        // bit10=1. The FP element size is bit22 ONLY (0=S, 1=D);
+        // bit23 is an opcode bit, as for FADD/FSUB: FCMGT is
+        // (U=1, bit23=1), FCMGE is (U=1, bit23=0), FCMEQ is
+        // (U=0, bit23=0). (U=0, bit23=1) is FACGT and stays
+        // unclaimed. Per-lane FP compare with the usual
+        // NaN-quiet semantics: a NaN lane compares false (Rust
+        // `>` / `>=` / `==` already do this; -0.0 == +0.0).
+        // Assembler-verified: fcmgt v1.4s, v1.4s, v2.4s =
+        // 0x6ea2e421, fcmge v0.4s, v0.4s, v0.4s = 0x6e20e400,
+        // fcmeq v2.4s, v2.4s, v0.4s = 0x4e20e442. FCMGE-register
+        // is family completion in the same arm (0 queue words).
+        if b21 == 1 && opc5 == 0x1C && b10 == 1 {
+            let op: u8 = match (u, size) {
+                (1, 2) | (1, 3) => 0, // FCMGT: a > b
+                (1, 0) | (1, 1) => 1, // FCMGE: a >= b
+                (0, 0) | (0, 1) => 2, // FCMEQ: a == b
+                _ => return None,     // (U=0, size 2/3): FACGT
+            };
+            let esz: u32 = if size & 1 == 1 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let b = self.q128(rm) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = if esz == 64 {
+                    let x = f64::from_bits(lane(a, 64, i));
+                    let y = f64::from_bits(lane(b, 64, i));
+                    match op {
+                        0 => x > y,
+                        1 => x >= y,
+                        _ => x == y,
+                    }
+                } else {
+                    let x = f32::from_bits(lane(a, 32, i) as u32);
+                    let y = f32::from_bits(lane(b, 32, i) as u32);
+                    match op {
+                        0 => x > y,
+                        1 => x >= y,
+                        _ => x == y,
+                    }
+                };
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FCMGT / FCMGE / FCMEQ / FCMLE / FCMLT (zero, T782 Step 1c
+        // build #13, build7-queue 05-fcmgt-fcmeq.md): bit21=1,
+        // bit10=0, bits[20:16]==0, size==2/3 (bit23==1 is part of
+        // the opcode; bit22 selects S/D). Compare each lane against
+        // +0.0; a NaN lane compares false. The queue word is FCMEQ
+        // #0.0 (0x4ea0d842, fcmeq v2.4s, v2.4s, #0.0); the other
+        // four are the same-arm family completion. Assembler-
+        // verified: fcmgt #0.0 = 0x4ea0c800 (U=0, opc5=0x19),
+        // fcmge #0.0 = 0x6ea0c800 (U=1, opc5=0x19), fcmeq #0.0
+        // = 0x4ea0d842 (U=0, opc5=0x1B), fcmle #0.0 = 0x6ea0d800
+        // (U=1, opc5=0x1B), fcmlt #0.0 = 0x4ea0e800 (U=0,
+        // opc5=0x1D). (U=1, opc5=0x1D) is unallocated and declines.
+        if b21 == 1 && (opc5 == 0x19 || opc5 == 0x1B || opc5 == 0x1D) && b10 == 0 && rm == 0
+        {
+            let op: u8 = match (u, opc5) {
+                (0, 0x19) => 0, // FCMGT #0: a > 0
+                (1, 0x19) => 1, // FCMGE #0: a >= 0
+                (0, 0x1B) => 2, // FCMEQ #0: a == 0
+                (1, 0x1B) => 3, // FCMLE #0: a <= 0
+                (0, 0x1D) => 4, // FCMLT #0: a < 0
+                _ => return None,
+            };
+            if size != 2 && size != 3 {
+                return None;
+            }
+            let esz: u32 = if size == 3 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let hit = if esz == 64 {
+                    let x = f64::from_bits(lane(a, 64, i));
+                    match op {
+                        0 => x > 0.0,
+                        1 => x >= 0.0,
+                        2 => x == 0.0,
+                        3 => x <= 0.0,
+                        _ => x < 0.0,
+                    }
+                } else {
+                    let x = f32::from_bits(lane(a, 32, i) as u32);
+                    match op {
+                        0 => x > 0.0,
+                        1 => x >= 0.0,
+                        2 => x == 0.0,
+                        3 => x <= 0.0,
+                        _ => x < 0.0,
+                    }
+                };
+                let w: u128 = if hit { (1u128 << esz) - 1 } else { 0 };
+                res = set_lane(res, esz, i, w as u64);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
         // FNEG / FABS (vector, T782 Step 1c build #4): bit21=1,
         // opc5==0x1F, bit10=0, bits[20:16]==0, size==2/3 (bit23==1
         // — this is what separates them from FDIV, which has
@@ -2966,6 +3587,122 @@ impl Orchestrator {
                 self.set_q128(rd, res);
             } else {
                 self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FCVTZS / FCVTZU (vector, T782 Step 1c build #13,
+        // build7-queue 04-fcvt-vector.md): bit21=1, opc5==0x17,
+        // bit10=0, bits[20:16]==1, size==2 (S) / 3 (D). Per-lane
+        // FP-to-integer, truncate toward zero, saturating at the
+        // destination width, NaN -> 0 (Rust `as` does exactly
+        // this, as in the scalar FCVTZS arm). U=0 is FCVTZS
+        // (signed), U=1 is FCVTZU (unsigned). The size==0/1 (H)
+        // forms need FP16 and decline. ADDV (Rm==17) and NEG
+        // (Rm==0) share opc5/b10 but differ in Rm, so they do
+        // not collide. Assembler-verified: fcvtzs v0.2s, v0.2s
+        // = 0x0ea1b800, fcvtzs v0.4s, v2.4s = 0x4ea1b840,
+        // fcvtzu v0.2d, v0.2d = 0x6ee1b800.
+        if b21 == 1 && opc5 == 0x17 && b10 == 0 && rm == 1 {
+            if size != 2 && size != 3 {
+                return None;
+            }
+            let esz: u32 = if size == 3 { 64 } else { 32 };
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & dmask;
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let out: u64 = if esz == 64 {
+                    let f = f64::from_bits(lane(a, 64, i));
+                    if u == 1 {
+                        f as u64
+                    } else {
+                        f as i64 as u64
+                    }
+                } else {
+                    let f = f32::from_bits(lane(a, 32, i) as u32);
+                    if u == 1 {
+                        f as u32 as u64
+                    } else {
+                        f as i32 as u64
+                    }
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FCVTN / FCVTL (vector, T782 Step 1c build #13,
+        // build7-queue 04-fcvt-vector.md): U=0, bit21=1,
+        // opc5==0x0D (FCVTN) / 0x0F (FCVTL), bit10=0,
+        // bits[20:16]==1, size==0/1. FCVTN narrows (round to
+        // nearest, ties to even): size==0 is S->H, size==1 is
+        // D->S; the source is the full 128-bit Vn and the result
+        // lands in the low half (Q=0, upper zeroed) or the high
+        // half (Q=1, FCVTN2, low half preserved). FCVTL widens
+        // (exact): size==0 is H->S, size==1 is S->D; the source
+        // is the low half (Q=0) or high half (Q=1, FCVTL2) of Vn
+        // and the destination is always the full 128-bit Vd.
+        // Assembler-verified: fcvtn v1.2s, v1.2d = 0x0e616821,
+        // fcvtn2 v2.4s, v0.2d = 0x4e616802, fcvtl v4.2d, v0.2s
+        // = 0x0e617804, fcvtl2 v0.2d, v0.4s = 0x4e617800.
+        if u == 0 && b21 == 1 && (opc5 == 0x0D || opc5 == 0x0F) && b10 == 0 && rm == 1 {
+            if size > 1 {
+                return None;
+            }
+            if opc5 == 0x0D {
+                // FCVTN / FCVTN2.
+                let src_esz: u32 = if size == 1 { 64 } else { 32 };
+                let dst_esz = src_esz / 2;
+                let nlanes = 128 / src_esz as usize;
+                let src = self.q128(rn);
+                let mut res: u128 = if q { self.q128(rd) } else { 0 };
+                let base = if q { nlanes } else { 0 };
+                for i in 0..nlanes {
+                    let out: u64 = if src_esz == 64 {
+                        let f = f64::from_bits(lane(src, 64, i));
+                        // Plain `as` narrows with round-to-nearest,
+                        // ties to even; do NOT round to integer
+                        // first (round_ties_even is FRINTN, not
+                        // FCVTN — 1.5f64 must stay 1.5f32).
+                        (f as f32).to_bits() as u64
+                    } else {
+                        let f = f32::from_bits(lane(src, 32, i) as u32);
+                        f32_to_f16_bits(f) as u64
+                    };
+                    res = set_lane(res, dst_esz, base + i, out);
+                }
+                if q {
+                    self.set_q128(rd, res);
+                } else {
+                    self.set_q64(rd, res as u64);
+                }
+            } else {
+                // FCVTL / FCVTL2.
+                let src_esz: u32 = if size == 1 { 32 } else { 16 };
+                let dst_esz = src_esz * 2;
+                let nlanes = 128 / dst_esz as usize;
+                let src = self.q128(rn);
+                let half: u128 = if q { src >> 64 } else { src & 0xFFFF_FFFF_FFFF_FFFF };
+                let mut res: u128 = 0;
+                for i in 0..nlanes {
+                    let out: u64 = if src_esz == 32 {
+                        let f = f32::from_bits(lane(half, 32, i) as u32);
+                        (f as f64).to_bits()
+                    } else {
+                        let f = f16_bits_to_f32(lane(half, 16, i) as u16);
+                        f.to_bits() as u64
+                    };
+                    res = set_lane(res, dst_esz, i, out);
+                }
+                self.set_q128(rd, res);
             }
             self.advance_pc(pc);
             return Some(Ok(()));
@@ -3357,6 +4094,148 @@ impl Orchestrator {
                     lmask
                 } else {
                     (v << shift) & lmask
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SRI (T782 Step 1c build #13, build7-queue 06-sri.md):
+        // U=1, opc5==0x08, b10==1. Shift right and insert: per
+        // lane, the result is (Vn >> shift) with the low `shift`
+        // bits taken from the OLD destination lane — the top
+        // (esize - shift) bits come from the shifted source, the
+        // low `shift` bits are preserved from Vd. shift =
+        // 2*esize - imm (same imm decode as USHR), valid 1..=esize;
+        // shift == esize leaves the lane unchanged (the shifted
+        // source contributes nothing and the preserved mask is
+        // all-ones). The esize==64 / shift==64 case is guarded
+        // like the USRA arm above (u64 >> 64 and 1u64 << 64 both
+        // misbehave). Sweep words: 0x6f2744a6 (sri v6.4s, v5.4s,
+        // #25), 0x6f3244f0 (sri v16.4s, v7.4s, #14, libandroid_
+        // runtime crypto_scrypt).
+        if u == 1 && opc5 == 0x08 {
+            let s = 2 * esz as i32 - imm;
+            if s <= 0 || s as u32 > esz {
+                return None;
+            }
+            let shift = s as u32;
+            let nlanes = datasize / esz as usize;
+            let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            let keep: u64 = if shift == 64 {
+                u64::MAX
+            } else {
+                (1u64 << shift) - 1
+            };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(src, esz, i);
+                let shifted = if shift == esz { 0 } else { v >> shift };
+                let out = (shifted | (lane(dst, esz, i) & keep)) & lmask;
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // SCVTF / UCVTF (vector, fixed-point, T782 Step 1c build
+        // #13, sweep item 5): U=0/U=1, opc5==0x1C. Each lane
+        // converts from fixed-point integer to float with fbits =
+        // 2*esz - imm fractional bits. fbits lands in 1..=esz by
+        // construction of the immh encoding, and the assembler
+        // rejects #0 (so fbits==0 never reaches this arm); esz==8
+        // has no float form and declines. The scale is an exact
+        // power of two, so one f64 round trip plus a single
+        // narrowing conversion matches ARM's single rounding.
+        // CORRECTION to the sweep: opc5 is 0x1C, not 0x1D — the
+        // assembler pins it (scvtf v0.4s, #1 = 0x4f3fe400, bits
+        // [15:11] = 11100). Sweep words: 0x4f3fe400 (scvtf v0.4s,
+        // #1), 0x6f40e400 (ucvtf v0.2d, #64).
+        if opc5 == 0x1C {
+            if esz < 16 {
+                return None;
+            }
+            let fbits = 2 * esz as i32 - imm;
+            if fbits < 1 || fbits as u32 > esz {
+                return None;
+            }
+            let scale = 2f64.powi(-fbits);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(a, esz, i);
+                let base = if u == 0 { sext(v, esz) as f64 } else { v as f64 };
+                let f = base * scale;
+                let out: u64 = match esz {
+                    16 => f32_to_f16_bits(f as f32) as u64,
+                    32 => (f as f32).to_bits() as u64,
+                    _ => f.to_bits(),
+                };
+                res = set_lane(res, esz, i, out);
+            }
+            if q {
+                self.set_q128(rd, res);
+            } else {
+                self.set_q64(rd, res as u64);
+            }
+            self.advance_pc(pc);
+            return Some(Ok(()));
+        }
+
+        // FCVTZS / FCVTZU (vector, fixed-point, T782 Step 1c build
+        // #13, sweep item 5): U=0/U=1, opc5==0x1F. Each lane
+        // converts from float to fixed-point integer with fbits =
+        // 2*esz - imm fractional bits (fbits in 1..=esz; the
+        // assembler rejects #0). Truncate toward zero, saturate
+        // to the dest range, NaN -> 0 — Rust `as` saturation
+        // matches ARM here. Sweep words: 0x4f3ffc00 (fcvtzs v0.4s,
+        // #1), 0x6f7bfc00 (fcvtzu v0.2d, #5).
+        if opc5 == 0x1F {
+            if esz < 16 {
+                return None;
+            }
+            let fbits = 2 * esz as i32 - imm;
+            if fbits < 1 || fbits as u32 > esz {
+                return None;
+            }
+            let scale = 2f64.powi(fbits);
+            let nlanes = datasize / esz as usize;
+            let a = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
+            let mut res: u128 = 0;
+            for i in 0..nlanes {
+                let v = lane(a, esz, i);
+                let base = match esz {
+                    16 => f16_bits_to_f32(v as u16) as f64,
+                    32 => f32::from_bits(v as u32) as f64,
+                    _ => f64::from_bits(v),
+                };
+                let f = base * scale;
+                let out: u64 = if u == 0 {
+                    match esz {
+                        16 => (f as i16 as u64) & 0xFFFF,
+                        32 => (f as i32 as u64) & 0xFFFF_FFFF,
+                        _ => f as i64 as u64,
+                    }
+                } else {
+                    match esz {
+                        16 => f as u16 as u64,
+                        32 => f as u32 as u64,
+                        _ => f as u64,
+                    }
                 };
                 res = set_lane(res, esz, i, out);
             }
@@ -4021,6 +4900,38 @@ impl Orchestrator {
             let b = f32::from_bits((v >> 32) as u32);
             self.set_q64(rd, (a + b).to_bits() as u64);
         }
+        self.advance_pc(pc);
+        Some(Ok(()))
+    }
+
+    // ------------------------------------------------------------------
+    // T782 Step 1c build #13: CMHI (scalar, D) — AdvSIMD scalar
+    // copy class (bits[28:24]==11110), Q=1, U=1, bit21=1,
+    // opc5==0x06, bit10==0, size==3. Unsigned scalar compare,
+    // higher: the Dd scalar is all-ones if the low 64 bits of Vn
+    // are unsigned-greater than the low 64 bits of Vm, else 0
+    // (set_q64: a scalar D write zeroes the upper half). Only
+    // the D form exists in the queue; the other scalar compare
+    // opcodes (CMGT/CMGE/CMHS/CMEQ-scalar) stay unclaimed.
+    // Sweep word: 0x7ee13402 (cmhi d2, d0, d1, libart
+    // TimingLogger::Dump).
+    // ------------------------------------------------------------------
+    fn fp_scalar_cmp(&mut self, word: u32, pc: u64) -> Option<Result<(), HaltReason>> {
+        let q = (word >> 30) & 1 == 1;
+        let u = (word >> 29) & 1;
+        let size = (word >> 22) & 0x3;
+        let b21 = (word >> 21) & 1;
+        let rm = ((word >> 16) & 0x1F) as usize;
+        let opc5 = (word >> 11) & 0x1F;
+        let b10 = (word >> 10) & 1;
+        if !q || u != 1 || size != 3 || b21 != 1 || opc5 != 0x06 || b10 != 1 {
+            return None;
+        }
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rd = (word & 0x1F) as usize;
+        let a = self.q128(rn) as u64;
+        let b = self.q128(rm) as u64;
+        self.set_q64(rd, if a > b { u64::MAX } else { 0 });
         self.advance_pc(pc);
         Some(Ok(()))
     }

@@ -674,13 +674,19 @@ struct TlbEntry {
     access: u8,
 }
 
-/// T774 software TLB state: 64 direct-mapped entries + hit counters.
+/// T774 software TLB state: 512 direct-mapped entries + hit counters.
+/// T782 Build 13 (CHS rate fix): widened 64 -> 512. Same tag
+/// comparison and invalidation as before; only capacity changes,
+/// so this is semantics-preserving. Measured 200M-step window
+/// (2.815B-3.015B, Build 12): TLB hit rate 93.63% (19,628,876
+/// walks over 200M steps, 0.098 walks/step) with 64 entries
+/// against a 40 MB jar-hash + ext4 + userspace working set.
 /// Kept behind a RefCell because translate_va_detailed takes &self (the
 /// fetch path is &self); the orchestrator is single-threaded, so a RefCell
 /// is sound here (no re-entrant TLB access: the walk never calls back into
 /// translation).
 struct SoftTlb {
-    entries: [TlbEntry; 64],
+    entries: [TlbEntry; 512],
     lookups: u64,
     hits: u64,
 }
@@ -688,7 +694,7 @@ struct SoftTlb {
 impl Default for SoftTlb {
     fn default() -> Self {
         Self {
-            entries: [TlbEntry::default(); 64],
+            entries: [TlbEntry::default(); 512],
             lookups: 0,
             hits: 0,
         }
@@ -704,7 +710,7 @@ impl SoftTlb {
         // consecutive slots (a fold like n^(n>>6) was tried first and
         // collides across a 64-page boundary: 63/64 slots for 64
         // consecutive pages, measured by the index test).
-        ((va_page >> 12) & 63) as usize
+        ((va_page >> 12) & 511) as usize
     }
 }
 
@@ -737,7 +743,7 @@ fn tlb_lookup_in(
     tlb.lookups += 1;
     // T782 Build 6: canonicalize the tag byte away (u4_mmu::canonical_va)
     // so a tagged pointer and its untagged alias share one TLB entry
-    // instead of thrashing the 64-entry cache on every Scudo access.
+    // instead of thrashing the 512-entry cache on every Scudo access.
     let va_page = u4_mmu::canonical_va(sysregs.tcr_el1, va, access) & !0xFFF;
     let e = tlb.entries[SoftTlb::index(va_page)];
     let acc = match access {
@@ -1664,7 +1670,7 @@ impl Orchestrator {
     /// T774: drop every cached translation (vmemmap installer path).
     pub fn invalidate_tlb(&self) {
         let mut tlb = self.tlb.borrow_mut();
-        tlb.entries = [TlbEntry::default(); 64];
+        tlb.entries = [TlbEntry::default(); 512];
     }
 
     /// T774-hotfix #19.3: drop every cached entry for one VA page
@@ -3113,6 +3119,106 @@ fn t768_classify(word: u32) -> usize {
             }
             self.machine.cpu[0].pc = pc.wrapping_add(4);
             return Some(Ok(()));
+        }
+
+        // 5c. T782 Build 13 (CHS rate fix): long multiply UMULL/SMULL/
+        // UMADDL/SMADDL/UMSUBL/SMSUBL + UMULH/SMULH. Measured 200M-step
+        // window: long_mul = 370,019 (6.7% of fast-path misses); top
+        // words include UMULL 0x9BA17D2A. Guard mirrors U2's 3-source
+        // decode exactly (bits 28:24 == 0x1B; op54 = bits 30:29;
+        // op31 = bits 23:21; o0 = bit 15): long family is o0 == 0,
+        // op31 == 001 (signed) or 101 (unsigned), op54 == 0 (ADD) or
+        // 1 (SUB), sf == 1. UMULH/SMULH are op31 == 110/010, op54 == 0,
+        // o0 == 0, and REQUIRE Ra == 31 (U2 traps otherwise); SUB with
+        // Ra == 31 also traps in U2 (R_MADD_LONG), so both fall through
+        // (None) here and are never claimed. Formulas mirror
+        // interpret_miss_ops exactly (u32 widening; signed via i32->i64;
+        // UMULH/SMULH via u128/i128 high half). No flags, no memory.
+        if (word >> 24) & 0x1F == 0x1B {
+            let op54 = (word >> 29) & 0x3;
+            let op31 = (word >> 21) & 0x7;
+            let o0 = (word >> 15) & 1;
+            let sf = (word >> 31) & 1;
+            if sf == 1 && o0 == 0 && (op54 == 0 || op54 == 1) && (op31 == 0b001 || op31 == 0b101) {
+                let rm = ((word >> 16) & 0x1F) as usize;
+                let ra = ((word >> 10) & 0x1F) as usize;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rd = (word & 0x1F) as usize;
+                let is_unsigned = op31 == 0b101;
+                let is_sub = op54 == 1;
+                if ra != 31 || !is_sub {
+                    let n = if rn == 31 {
+                        0
+                    } else {
+                        self.machine.cpu[0].regs[rn]
+                    };
+                    let m = if rm == 31 {
+                        0
+                    } else {
+                        self.machine.cpu[0].regs[rm]
+                    };
+                    let val = if is_unsigned {
+                        let prod = (n as u32 as u64).wrapping_mul(m as u32 as u64);
+                        if ra == 31 {
+                            prod
+                        } else {
+                            let a = self.machine.cpu[0].regs[ra];
+                            if is_sub {
+                                a.wrapping_sub(prod)
+                            } else {
+                                a.wrapping_add(prod)
+                            }
+                        }
+                    } else {
+                        let prod = (((n as u32 as i32) as i64)
+                            .wrapping_mul((m as u32 as i32) as i64))
+                            as u64;
+                        if ra == 31 {
+                            prod
+                        } else {
+                            let a = self.machine.cpu[0].regs[ra];
+                            if is_sub {
+                                a.wrapping_sub(prod)
+                            } else {
+                                a.wrapping_add(prod)
+                            }
+                        }
+                    };
+                    if rd != 31 {
+                        self.machine.cpu[0].regs[rd] = val;
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
+            if sf == 1 && o0 == 0 && op54 == 0 && (op31 == 0b110 || op31 == 0b010) {
+                let rm = ((word >> 16) & 0x1F) as usize;
+                let ra = ((word >> 10) & 0x1F) as usize;
+                let rn = ((word >> 5) & 0x1F) as usize;
+                let rd = (word & 0x1F) as usize;
+                if ra == 31 {
+                    let n = if rn == 31 {
+                        0
+                    } else {
+                        self.machine.cpu[0].regs[rn]
+                    };
+                    let m = if rm == 31 {
+                        0
+                    } else {
+                        self.machine.cpu[0].regs[rm]
+                    };
+                    let val = if op31 == 0b110 {
+                        ((n as u128).wrapping_mul(m as u128) >> 64) as u64
+                    } else {
+                        (((n as i64 as i128).wrapping_mul(m as i64 as i128)) >> 64) as u64
+                    };
+                    if rd != 31 {
+                        self.machine.cpu[0].regs[rd] = val;
+                    }
+                    self.machine.cpu[0].pc = pc.wrapping_add(4);
+                    return Some(Ok(()));
+                }
+            }
         }
 
         // 6. Logical (immediate): ANDS / TST
@@ -5208,6 +5314,83 @@ fn t768_classify(word: u32) -> usize {
             return Some(Ok(()));
         }
 
+        // 21d. T782 Build 13 (CHS rate fix): HINT + barrier no-ops.
+        // Measured 200M-step window (2.815B-3.015B, Build 12):
+        // sys_nop = 1,291,833 (23.6% of fast-path misses); the 0xD503xxxx
+        // top words are all HINT-space (BTI 0xD503245F, PAC HINTs,
+        // XPACLRI 0xD50320FF, ISB 0xD5033FDF). U2 lifts exactly these
+        // words to vec![] (u2-ir-lift: word>>12 == 0xD5032 for HINTs,
+        // == 0xD5033 for barriers, Rt == 0x1F), so claiming them here
+        // as pc+4 replicates the slow path exactly. WFI (0xD503207F)
+        // and WFE (0xD503205F) are EXCLUDED: WFI parks the vCPU
+        // (WfiYield + virtual-timer fast-forward in step_vcpu).
+        if ((word >> 12) == 0xD5032 || (word >> 12) == 0xD5033)
+            && ((word & 0x1F) == 0x1F)
+            && word != 0xD503_207F
+            && word != 0xD503_205F
+        {
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 21e. T782 Build 13 (CHS rate fix): MRS/MSR DAIF fast path.
+        // Measured 200M-step window: msr_daif = 488,696 (8.9% of
+        // fast-path misses, register + immediate forms). U2 lifts
+        // MRS Xt, DAIF to ReadSys(Daif) and MSR DAIF, Xt to
+        // WriteSys(Daif); both read/write the plain sysregs.daif
+        // field with no masking (contracts SysRegs::load/store),
+        // so this arm mirrors arm 21c exactly. DAIFSet/DAIFClr
+        // immediates are arm 21f. Claimed here, BEFORE arm 22,
+        // whose guard also matches these words and would return None.
+        if (word & 0xFFFF_FFE0) == 0xD53B_4220 {
+            // MRS Xt, DAIF.
+            let rt = (word & 0x1F) as usize;
+            if rt != 31 {
+                self.machine.cpu[0].regs[rt] = self.machine.cpu[0].sysregs.daif;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+        if (word & 0xFFFF_FFE0) == 0xD51B_4220 {
+            // MSR DAIF, Xt.
+            let rt = (word & 0x1F) as usize;
+            let val = if rt == 31 {
+                0
+            } else {
+                self.machine.cpu[0].regs[rt]
+            };
+            self.machine.cpu[0].sysregs.daif = val;
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
+        }
+
+        // 21f. T782 Build 13 (CHS rate fix): MSR DAIFSet / DAIFClr
+        // immediate. U2 lifts them to DaifRmw (mask = imm4 << 6);
+        // the interpreter does daif = (daif | set) & !clr on the
+        // same plain field. Guard mirrors U2's tuple (op0=0, op1=3,
+        // CRn=4, op2=6/7) plus Rt == 31 (fixed in the encoding; any
+        // other Rt is unallocated and must still trap). DAIFSet is
+        // the kernel's local_irq_disable shape, DAIFClr local_irq_enable.
+        if (word >> 22) & 0x3FF == 0x354
+            && (word >> 21) & 1 == 0
+            && (word >> 19) & 0x3 == 0
+            && (word >> 16) & 0x7 == 3
+            && (word >> 12) & 0xF == 4
+            && (word & 0x1F) == 0x1F
+        {
+            let op2 = (word >> 5) & 0x7;
+            if op2 == 6 || op2 == 7 {
+                let mask = (((word >> 8) & 0xF) as u64) << 6;
+                if op2 == 6 {
+                    self.machine.cpu[0].sysregs.daif |= mask;
+                } else {
+                    self.machine.cpu[0].sysregs.daif &= !mask;
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+
         // 22. T768: MRS/MSR (whitelist, valley profile: 217,393 = 10.9%).
         // The valley's five system words split 3 MRS / 2 MSR (bit21 is
         // the direction: 1 = MRS read, 0 = MSR write). MRS: TPIDR_EL0 /
@@ -5231,6 +5414,11 @@ fn t768_classify(word: u32) -> usize {
                 let val = match (op0, op1, crn, crm, op2) {
                     (3, 3, 13, 0, 2) => self.machine.cpu[0].sysregs.tpidr_el0, // TPIDR_EL0: T781b persistent.
                     (3, 3, 13, 0, 3) => self.machine.cpu[0].sysregs.tpidrro_el0, // TPIDRRO_EL0: T781b persistent.
+                    // T782 Build 13 (CHS rate fix): TPIDR_EL1, the kernel's
+                    // per-CPU base. Measured 555,183 MRS in the 200M-step
+                    // window (top words 0xD538D088/89/8A); U2 lifts it to
+                    // ReadSys(TpidrEl1) on this same persistent field.
+                    (3, 0, 13, 0, 4) => self.machine.cpu[0].sysregs.tpidr_el1,
                     (3, 0, 4, 1, 0) => self.machine.cpu[0].sysregs.sp_el0, // SP_EL0.
                     _ => return None,
                 };
@@ -5249,6 +5437,16 @@ fn t768_classify(word: u32) -> usize {
                     }
                     (3, 3, 13, 0, 3) => {
                         self.machine.cpu[0].sysregs.tpidrro_el0 = if rt == 31 {
+                            0
+                        } else {
+                            self.machine.cpu[0].regs[rt]
+                        };
+                    }
+                    // T782 Build 13 (CHS rate fix): MSR TPIDR_EL1, the
+                    // write side of the same persistent field (U2 lifts
+                    // it to WriteSys(TpidrEl1); store is raw, no mask).
+                    (3, 0, 13, 0, 4) => {
+                        self.machine.cpu[0].sysregs.tpidr_el1 = if rt == 31 {
                             0
                         } else {
                             self.machine.cpu[0].regs[rt]
@@ -9352,6 +9550,109 @@ mod tests {
     }
 
     #[test]
+    fn t782b13_hint_bti_is_nop() {
+        // BTI (0xD503245F) is the hottest single miss word in the
+        // 200M-step Build 12 window (177,710). U2 lifts HINTs to
+        // vec![]; arm 21d claims them as pc+4 with no state change.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD503_245F); // BTI
+        o.machine_mut().cpu[0].regs[5] = 0xDEAD_BEEF_DEAD_BEEF;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[5], 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_hint_isb_is_nop() {
+        // ISB (0xD5033FDF, 40,303 in the window) is a barrier in
+        // U2's vec![] class; arm 21d claims it the same way.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD503_3FDF); // ISB
+        o.machine_mut().cpu[0].regs[5] = 0x1234_5678_9ABC_DEF0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[5], 0x1234_5678_9ABC_DEF0);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_hint_wfi_is_not_claimed() {
+        // WFI (0xD503207F) must NOT be swallowed as a no-op: the
+        // slow path parks the vCPU (WfiYield). The fast path must
+        // return anything but Continue here.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD503_207F); // WFI
+        assert!(!matches!(o.step_vcpu(), StepOutcome::Continue));
+    }
+
+    #[test]
+    fn t782b13_mrs_tpidr_el1_reads_persistent() {
+        // MRS x8, TPIDR_EL1 (0xD538D088) is the hottest MRS word in
+        // the window (43,868); arm 22 gains the (3,0,13,0,4) tuple.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD538_D088);
+        o.machine_mut().cpu[0].sysregs.tpidr_el1 = 0x1234_5678_9ABC_DEF0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[8], 0x1234_5678_9ABC_DEF0);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_msr_daif_round_trip_and_rmw() {
+        // MSR DAIF, x10 (0xD51B422A) writes the plain sysregs.daif
+        // field (arm 21e); DAIFSet #2 (0xD50342DF) and DAIFClr #2
+        // (0xD50342FF) RMW it (arm 21f, mask = imm4 << 6).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0xD51B_422A); // MSR DAIF, x10
+        o.machine_mut().cpu[0].regs[10] = 0x2C0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].sysregs.daif, 0x2C0);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // DAIFSet #2 sets I (0x80); DAIFClr #2 clears it again.
+        let mut o = sp_test_orchestrator(pc, sp, 0xD503_42DF); // MSR DAIFSet, #2
+        o.machine_mut().cpu[0].sysregs.daif = 0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].sysregs.daif, 0x80);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        let mut o = sp_test_orchestrator(pc, sp, 0xD503_42FF); // MSR DAIFClr, #2
+        o.machine_mut().cpu[0].sysregs.daif = 0x2C0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].sysregs.daif, 0x240);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_umaddl_widening_multiply() {
+        // UMADDL x0, w1, w2, x3 (0x9BA20C20): x0 = x3 + (u64)w1 * (u64)w2.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9BA2_0C20);
+        o.machine_mut().cpu[0].regs[1] = 0xFFFF_FFFF;
+        o.machine_mut().cpu[0].regs[2] = 2;
+        o.machine_mut().cpu[0].regs[3] = 5;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[0], 0x2_0000_0003);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_umulh_high_half() {
+        // UMULH x0, x1, x2 (0x9BC27C20): x0 = (x1 * x2) >> 64.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x9BC2_7C20);
+        o.machine_mut().cpu[0].regs[1] = 0xFFFF_FFFF_FFFF_FFFF;
+        o.machine_mut().cpu[0].regs[2] = 2;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].regs[0], 1);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
     fn t782b12_nzcv_carry_save_restore_feeds_cinc_adcs() {
         // The bn_mul_comba8 pattern (libcrypto.so +0xfbf58, offsets
         // 0xfc08c..0xfc0ac): MRS saves the flags, an ADDS clobbers
@@ -9411,6 +9712,956 @@ mod tests {
             FLAG_N | FLAG_C
         );
         assert_eq!(o.machine().cpu[0].pstate & 0x1F, 0); // still EL0t
+    }
+
+    // ---- T782 Build 13: build7-queue families 03-09 + CMGE #0 fix ----
+    //
+    // One batched build draining the 7 unlanded non-crypto queue
+    // families (CMGT, FCVT-vector, FCMGT/FCMEQ, SRI, CMGE/SADDL,
+    // REV16/CLZ/CMHI-D, FCCMP) plus the CMGE #0 signedness fix.
+    // Every instruction word below was verified against the real
+    // assembler (aarch64-linux-gnu-as + objdump) before authoring.
+
+    #[test]
+    fn t782b13_cmgt_register_halt_word() {
+        // The live wall word: 0x4ee33400 is cmgt v0.2d, v0.2d,
+        // v3.2d (Step 4 forward run b12, halt step 4,422,906,558).
+        // Signed per-lane greater-than: 5 > 2 true, -3 > -1 false.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ee3_3400);
+        o.machine_mut().cpu[0].qregs[0] = [5, (-3i64) as u64];
+        o.machine_mut().cpu[0].qregs[3] = [2, (-1i64) as u64];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[0], [u64::MAX, 0]);
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+        // .4s: 0x4ea03421 is cmgt v1.4s, v1.4s, v0.4s.
+        // [3, -1, 0, 7] > [2, -1, 1, 7] -> [T, F, F, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_3421);
+        o.machine_mut().cpu[0].qregs[1] =
+            [0xFFFF_FFFF_0000_0003, 0x0000_0007_0000_0000];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFFF_0000_0002, 0x0000_0007_0000_0001];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x0000_0000_FFFF_FFFF, 0]
+        );
+        // .16b: 0x4e2034a1 is cmgt v1.16b, v5.16b, v0.16b. All
+        // bytes 2 > 1 -> all-ones; then byte 0 is -1, so lane 0
+        // is false and the other 15 lanes stay all-ones.
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e20_34a1);
+        o.machine_mut().cpu[0].qregs[5] =
+            [0x0202_0202_0202_0202, 0x0202_0202_0202_0202];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x0101_0101_0101_0101, 0x0101_0101_0101_0101];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [u64::MAX, u64::MAX]
+        );
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e20_34a1);
+        o.machine_mut().cpu[0].qregs[5] =
+            [0x0202_0202_0202_02FF, 0x0202_0202_0202_0202];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x0101_0101_0101_0101, 0x0101_0101_0101_0101];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0xFFFF_FFFF_FFFF_FF00, u64::MAX]
+        );
+    }
+
+    #[test]
+    fn t782b13_cmge_zero_signed_not_all_ones() {
+        // THE Build 13 fix (expert #60, DDI 0487 C7.2.26): CMGE #0
+        // is a SIGNED compare, so a negative lane is NOT >= 0.
+        // The Build #4 body returned all-ones unconditionally.
+        // v0 lanes (s32): [-1, 0, 5, INT_MIN].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let v0 = [0x0000_0000_FFFF_FFFF, 0x8000_0000_0000_0005];
+        // CMGE #0 (0x6ea08800): [F, T, T, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea0_8800);
+        o.machine_mut().cpu[0].qregs[0] = v0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFF_0000_0000, 0x0000_0000_FFFF_FFFF]
+        );
+        // CMGT #0 (0x4ea08800): [F, F, T, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_8800);
+        o.machine_mut().cpu[0].qregs[0] = v0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0, 0x0000_0000_FFFF_FFFF]
+        );
+        // CMLE #0 (0x6ea09800): [T, T, F, T].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea0_9800);
+        o.machine_mut().cpu[0].qregs[0] = v0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [u64::MAX, 0xFFFF_FFFF_0000_0000]
+        );
+        // CMLT #0 (0x4ea0a800, pre-existing arm): [T, F, F, T].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_a800);
+        o.machine_mut().cpu[0].qregs[0] = v0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0xFFFF_FFFF_0000_0000]
+        );
+        // CMEQ #0 (0x4ea09800, pre-existing arm): [F, T, F, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_9800);
+        o.machine_mut().cpu[0].qregs[0] = v0;
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFF_0000_0000, 0]
+        );
+    }
+
+    #[test]
+    fn t782b13_cmge_register_signed() {
+        // 0x4ea03c40 is cmge v0.4s, v2.4s, v0.4s (queue 07).
+        // [5, -2, 0, 9] >= [5, -1, 0, 10] -> [T, F, T, F].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_3c40);
+        o.machine_mut().cpu[0].qregs[2] =
+            [0xFFFF_FFFE_0000_0005, 0x0000_0009_0000_0000];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFFF_0000_0005, 0x0000_000A_0000_0000];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0x0000_0000_FFFF_FFFF]
+        );
+        assert_eq!(o.machine().cpu[0].pc, pc + 4);
+    }
+
+    #[test]
+    fn t782b13_fcmgt_fcmeq_register() {
+        // FCMGT (0x6ea2e421, v1.4s, v1.4s, v2.4s): [1.5, -0.0,
+        // NaN, 2.0] > [1.0, 0.0, 1.0, 2.0] -> [T, F, F, F]
+        // (NaN compares false; -0.0 > +0.0 is false).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea2_e421);
+        o.machine_mut().cpu[0].qregs[1] = [
+            (f32::NAN.to_bits() as u64) << 32 | 1.5f32.to_bits() as u64,
+            2.0f32.to_bits() as u64,
+        ];
+        // Lane order above is wrong for the low half: rebuild
+        // explicitly lane by lane below (see expected value).
+        o.machine_mut().cpu[0].qregs[1] = [
+            0x8000_0000_3FC0_0000,
+            0x4000_0000_7FC0_0000,
+        ];
+        o.machine_mut().cpu[0].qregs[2] = [
+            0x0000_0000_3F80_0000,
+            0x4000_0000_3F80_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x0000_0000_FFFF_FFFF, 0]
+        );
+        // FCMEQ (0x4e20e442, v2.4s, v2.4s, v0.4s): [1.0, -0.0,
+        // NaN, 3.0] == [1.0, 0.0, 1.0, 3.0] -> [T, T, F, T]
+        // (-0.0 == +0.0; NaN == anything is false).
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e20_e442);
+        o.machine_mut().cpu[0].qregs[2] = [
+            0x8000_0000_3F80_0000,
+            0x4040_0000_7FC0_0000,
+        ];
+        o.machine_mut().cpu[0].qregs[0] = [
+            0x0000_0000_3F80_0000,
+            0x4040_0000_3F80_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [u64::MAX, 0xFFFF_FFFF_0000_0000]
+        );
+        // FCMGE register (0x6e20e400, v0.4s, v0.4s, v0.4s,
+        // family completion): [2.0, 1.0, NaN, -1.0] >= itself
+        // -> [T, T, F, T].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6e20_e400);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0x3F80_0000_4000_0000,
+            0xBF80_0000_7FC0_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [u64::MAX, 0xFFFF_FFFF_0000_0000]
+        );
+        // FCMGT .2d (0x6ee0e400, v0.2d, v0.2d, v0.2d): [1.5, 2.5]
+        // > itself -> [F, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ee0_e400);
+        o.machine_mut().cpu[0].qregs[0] =
+            [1.5f64.to_bits(), 2.5f64.to_bits()];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[0], [0, 0]);
+    }
+
+    #[test]
+    fn t782b13_fcmp_zero_forms() {
+        // The queue word is FCMEQ #0.0 (0x4ea0d842, fcmeq v2.4s,
+        // v2.4s, #0.0) — the zero form, not the register form.
+        // [0.0, -0.0, 1.0, NaN] == 0 -> [T, T, F, F].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_d842);
+        o.machine_mut().cpu[0].qregs[2] = [
+            0x8000_0000_0000_0000,
+            0x7FC0_0000_3F80_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [u64::MAX, 0]
+        );
+        // FCMGT #0.0 (0x4ea0c800): [1.0, -1.0, 0.0, NaN] > 0
+        // -> [T, F, F, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_c800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0xBF80_0000_3F80_0000,
+            0x7FC0_0000_0000_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0]
+        );
+        // FCMLT #0.0 (0x4ea0e800): [-1.0, 1.0, -0.0, 0.0] < 0
+        // -> [T, F, F, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_e800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0x3F80_0000_BF80_0000,
+            0x0000_0000_8000_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0]
+        );
+        // FCMLE #0.0 (0x6ea0d800): [0.0, 1.0, -1.0, NaN] <= 0
+        // -> [T, F, T, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea0_d800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0x3F80_0000_0000_0000,
+            0x7FC0_0000_BF80_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0x0000_0000_FFFF_FFFF]
+        );
+        // FCMGE #0.0 (0x6ea0c800): [0.0, -1.0, 2.0, NaN] >= 0
+        // -> [T, F, T, F].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea0_c800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0xBF80_0000_0000_0000,
+            0x7FC0_0000_4000_0000,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_FFFF_FFFF, 0x0000_0000_FFFF_FFFF]
+        );
+    }
+
+    #[test]
+    fn t782b13_fcvtzs_vector() {
+        // FCVTZS .2s (0x0ea1b800, v0.2s, v0.2s): [1.9, -2.9]
+        // -> [1, -2] (truncate toward zero).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x0ea1_b800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            ((-2.9f32).to_bits() as u64) << 32 | 1.9f32.to_bits() as u64,
+            0,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFE_0000_0001, 0]
+        );
+        // FCVTZS .4s (0x4ea1b840, v0.4s, v2.4s): [NaN, 1e20,
+        // -1e20, 3.7] -> [0, i32::MAX, i32::MIN, 3] (NaN -> 0,
+        // overflow saturates).
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea1_b840);
+        o.machine_mut().cpu[0].qregs[2] = [
+            (1e20f32.to_bits() as u64) << 32 | f32::NAN.to_bits() as u64,
+            (3.7f32.to_bits() as u64) << 32 | (-1e20f32).to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x7FFF_FFFF_0000_0000, 0x0000_0003_8000_0000]
+        );
+        // FCVTZS .2d (0x4ee1b800, v0.2d, v0.2d): [9.5, -9.5]
+        // -> [9, -9].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ee1_b800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [9.5f64.to_bits(), (-9.5f64).to_bits()];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [9, 0xFFFF_FFFF_FFFF_FFF7]
+        );
+        // FCVTZU .4s (0x6ea1b800, v0.4s, v0.4s): [1.9, -1.0,
+        // NaN, 5e9] -> [1, 0, 0, u32::MAX].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea1_b800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            ((-1.0f32).to_bits() as u64) << 32 | 1.9f32.to_bits() as u64,
+            (5e9f32.to_bits() as u64) << 32 | f32::NAN.to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_0000_0001, 0xFFFF_FFFF_0000_0000]
+        );
+    }
+
+    #[test]
+    fn t782b13_fcvtn_fcvtl() {
+        // FCVTN (0x0e616821, v1.2s, v1.2d): [1.5, 2.5]f64 ->
+        // [1.5, 2.5]f32 (round to nearest, ties to even).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e61_6821);
+        o.machine_mut().cpu[0].qregs[1] =
+            [1.5f64.to_bits(), 2.5f64.to_bits()];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x4020_0000_3FC0_0000, 0]
+        );
+        // FCVTN2 (0x4e616802, v2.4s, v0.2d): [3.5, -1.5]f64 ->
+        // high half [3.5, -1.5]f32, low half preserved.
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e61_6802);
+        o.machine_mut().cpu[0].qregs[0] =
+            [3.5f64.to_bits(), (-1.5f64).to_bits()];
+        o.machine_mut().cpu[0].qregs[2] = [0x1122_3344_5566_7788, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[2],
+            [0x1122_3344_5566_7788, 0xBFC0_0000_4060_0000]
+        );
+        // FCVTL (0x0e617804, v4.2d, v0.2s): [1.5, -2.5]f32 ->
+        // [1.5, -2.5]f64 (exact widening).
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e61_7804);
+        o.machine_mut().cpu[0].qregs[0] = [
+            ((-2.5f32).to_bits() as u64) << 32 | 1.5f32.to_bits() as u64,
+            0,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[4],
+            [1.5f64.to_bits(), (-2.5f64).to_bits()]
+        );
+        // FCVTL2 (0x4e617800, v0.2d, v0.4s): high-half [7.5,
+        // -0.5]f32 -> [7.5, -0.5]f64.
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e61_7800);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0,
+            ((-0.5f32).to_bits() as u64) << 32 | 7.5f32.to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [7.5f64.to_bits(), (-0.5f64).to_bits()]
+        );
+        // FCVTN .4h (0x0e216821, v1.4h, v1.4s): [1.5, 2.5,
+        // -0.5, 0.5]f32 -> f16 [0x3E00, 0x4100, 0xB800, 0x3800].
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e21_6821);
+        o.machine_mut().cpu[0].qregs[1] = [
+            (2.5f32.to_bits() as u64) << 32 | 1.5f32.to_bits() as u64,
+            (0.5f32.to_bits() as u64) << 32 | (-0.5f32).to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x3800_B800_4100_3E00, 0]
+        );
+        // FCVTL .4s (0x0e217804, v4.4s, v0.4h): f16 [1.5, -2.5,
+        // +0.0, -0.0] -> f32 [1.5, -2.5, +0.0, -0.0].
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e21_7804);
+        o.machine_mut().cpu[0].qregs[0] = [0x8000_0000_C100_3E00, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[4],
+            [0xC020_0000_3FC0_0000, 0x8000_0000_0000_0000]
+        );
+    }
+
+    #[test]
+    fn t782b13_sri() {
+        // SRI (0x6f2744a6, v6.4s, v5.4s, #25): result lane =
+        // (Vn >> 25) | (old Vd low 25 bits).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x6f27_44a6);
+        o.machine_mut().cpu[0].qregs[5] = [
+            0x8000_0000_FFFF_FFFF,
+            0x0000_0000_1234_5678,
+        ];
+        o.machine_mut().cpu[0].qregs[6] = [
+            0x0506_0708_0102_0304,
+            0x0D0E_0F10_090A_0B0C,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[6],
+            [0x0106_0748_0102_037F, 0x010E_0F10_010A_0B0D]
+        );
+        // shift == esize is the identity for that lane: #64
+        // (0x6f4044a6, v6.2d, v5.2d, #64) leaves Vd unchanged.
+        let mut o = sp_test_orchestrator(pc, sp, 0x6f40_44a6);
+        o.machine_mut().cpu[0].qregs[5] =
+            [0x1234_5678_9ABC_DEF0, 0xFEDC_BA98_7654_3210];
+        o.machine_mut().cpu[0].qregs[6] =
+            [0x1111_1111_1111_1111, 0x2222_2222_2222_2222];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[6],
+            [0x1111_1111_1111_1111, 0x2222_2222_2222_2222]
+        );
+        // #32 (0x6f2044a6, v6.4s, v5.4s, #32) likewise.
+        let mut o = sp_test_orchestrator(pc, sp, 0x6f20_44a6);
+        o.machine_mut().cpu[0].qregs[5] =
+            [0x0000_0002_8000_0001, 0x0000_0004_0000_0003];
+        o.machine_mut().cpu[0].qregs[6] =
+            [0xB0B0_B0B0_A0A0_A0A0, 0xD0D0_D0D0_C0C0_C0C0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[6],
+            [0xB0B0_B0B0_A0A0_A0A0, 0xD0D0_D0D0_C0C0_C0C0]
+        );
+    }
+
+    #[test]
+    fn t782b13_saddl_saddw() {
+        // SADDL (0x0ea00043, v3.2d, v2.2s, v0.2s): both sources
+        // narrow, sign-extended and added: [INT_MAX, -2] + [1,
+        // INT_MIN] -> [2147483648, -2147483650].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x0ea0_0043);
+        o.machine_mut().cpu[0].qregs[2] =
+            [0xFFFF_FFFE_7FFF_FFFF, 0];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x8000_0000_0000_0001, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[3],
+            [0x0000_0000_8000_0000, 0xFFFF_FFFF_7FFF_FFFE]
+        );
+        // SADDW2 (0x4ea01021, v1.2d, v1.2d, v0.4s): wide Vn +
+        // narrow high half of Vm, saturating: [i64::MAX, 100] +
+        // [2, -200] -> [i64::MAX (saturated), -100].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_1021);
+        o.machine_mut().cpu[0].qregs[1] = [i64::MAX as u64, 100];
+        o.machine_mut().cpu[0].qregs[0] = [
+            0,
+            0xFFFF_FF38_0000_0002,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [i64::MAX as u64, 0xFFFF_FFFF_FFFF_FF9C]
+        );
+        // SADDW (0x0ea01021, v1.2d, v1.2d, v0.2s): [50, -50] +
+        // [70, -70] -> [120, -120].
+        let mut o = sp_test_orchestrator(pc, sp, 0x0ea0_1021);
+        o.machine_mut().cpu[0].qregs[1] = [50, (-50i64) as u64];
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFBA_0000_0046, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [120, 0xFFFF_FFFF_FFFF_FF88]
+        );
+        // SADDL .4s (0x0e600000, v0.4s, v0.4h, v0.4h): Q=0 reads
+        // only the LOW half of Vn, so i16 [100, -100, 100, -100]
+        // + itself -> s32 [200, -200, 200, -200] in both halves
+        // of the dest. (The high-half source lanes need SADDL2.)
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e60_0000);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0xFF9C_0064_FF9C_0064,
+            0x8000_7FFF_8000_7FFF,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FF38_0000_00C8, 0xFFFF_FF38_0000_00C8]
+        );
+        // SADDL2 (0x4e600000, v0.4s, v0.4h, v0.4h): Q=1 reads the
+        // HIGH half, i16 [32767, -32768, 32767, -32768] + itself
+        // -> s32 [65534, -65536, 65534, -65536].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e60_0000);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0xFF9C_0064_FF9C_0064,
+            0x8000_7FFF_8000_7FFF,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_0000_0000_FFFE, 0xFFFF_0000_0000_FFFE]
+        );
+    }
+
+    #[test]
+    fn t782b13_rev16_clz() {
+        // REV16 (0x0e201800, v0.8b, v0.8b): bytes swapped within
+        // each 16-bit halfword: 0x0102030405060708 ->
+        // 0x0201040306050807.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e20_1800);
+        o.machine_mut().cpu[0].qregs[0] = [0x0102_0304_0506_0708, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0201_0403_0605_0807, 0]
+        );
+        // CLZ .2s (0x2ea04801, v1.2s, v0.2s): [0x00F00000, 0]
+        // -> [8, 32] (an all-zero lane counts esize).
+        let mut o = sp_test_orchestrator(pc, sp, 0x2ea0_4801);
+        o.machine_mut().cpu[0].qregs[0] = [0x0000_0000_00F0_0000, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x0000_0020_0000_0008, 0]
+        );
+        // CLZ .4s (0x6ea04801, v1.4s, v0.4s): [0x80000000, 1,
+        // 0x0000FFFF, 0] -> [0, 31, 16, 32].
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ea0_4801);
+        o.machine_mut().cpu[0].qregs[0] = [
+            0x0000_0001_8000_0000,
+            0x0000_0000_0000_FFFF,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[1],
+            [0x0000_001F_0000_0000, 0x0000_0020_0000_0010]
+        );
+    }
+
+    #[test]
+    fn t782b13_cmhi_scalar_d() {
+        // 0x7ee13402 is cmhi d2, d0, d1 (queue 08): unsigned
+        // scalar compare, D form only. MAX > 5 -> all-ones.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x7ee1_3402);
+        o.machine_mut().cpu[0].qregs[0] = [u64::MAX, 0];
+        o.machine_mut().cpu[0].qregs[1] = [5, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[2], [u64::MAX, 0]);
+        // Equal inputs -> 0 (strictly greater-than).
+        let mut o = sp_test_orchestrator(pc, sp, 0x7ee1_3402);
+        o.machine_mut().cpu[0].qregs[0] = [5, 0];
+        o.machine_mut().cpu[0].qregs[1] = [5, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[2], [0, 0]);
+        // 0 > MAX is false -> 0.
+        let mut o = sp_test_orchestrator(pc, sp, 0x7ee1_3402);
+        o.machine_mut().cpu[0].qregs[0] = [0, 0];
+        o.machine_mut().cpu[0].qregs[1] = [u64::MAX, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[2], [0, 0]);
+    }
+
+    #[test]
+    fn t782b13_fccmp_nzcv_immediate() {
+        // THE Build 13 correction (queue 09-fccmp.md:46): when
+        // the condition is FALSE, FCCMP sets NZCV from the 4-bit
+        // nzcv immediate (nzcv << 28) — it does NOT leave NZCV
+        // unchanged.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        // fccmp s0, s0, #1, pl (0x1e205401): N=1 -> PL false ->
+        // NZCV = 0x1 << 28. (The compare s0==s0 would give EQ,
+        // 0x60000000, so this discriminates the two readings.)
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e20_5401);
+        o.machine_mut().cpu[0].pstate = FLAG_N;
+        o.machine_mut().cpu[0].qregs[0] = [1.0f32.to_bits() as u64, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            0x1000_0000
+        );
+        // fccmp d8, d20, #8, pl (0x1e745408): N=1 -> PL false ->
+        // NZCV = 0x8 << 28. (The compare 2.0 > 1.0 would give GT,
+        // 0x20000000.)
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e74_5408);
+        o.machine_mut().cpu[0].pstate = FLAG_N;
+        o.machine_mut().cpu[0].qregs[8] = [2.0f64.to_bits(), 0];
+        o.machine_mut().cpu[0].qregs[20] = [1.0f64.to_bits(), 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            0x8000_0000
+        );
+        // fccmp s9, s9, #1, eq (0x1e290521): Z=0 -> EQ false ->
+        // NZCV = 0x1 << 28.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e29_0521);
+        o.machine_mut().cpu[0].pstate = 0;
+        o.machine_mut().cpu[0].qregs[9] = [1.0f32.to_bits() as u64, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            0x1000_0000
+        );
+        // Condition TRUE: fccmp d0, d1, #0, ge (0x1e61a400):
+        // N==V -> GE true; 1.0 < 2.0 -> LT -> N=1.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e61_a400);
+        o.machine_mut().cpu[0].pstate = 0;
+        o.machine_mut().cpu[0].qregs[0] = [1.0f64.to_bits(), 0];
+        o.machine_mut().cpu[0].qregs[1] = [2.0f64.to_bits(), 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            FLAG_N
+        );
+        // Condition TRUE with EQ: fccmp s1, s0, #2, ge
+        // (0x1e20a422): N==V -> GE true; 2.0 == 2.0 -> Z=1, C=1.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e20_a422);
+        o.machine_mut().cpu[0].pstate = 0;
+        o.machine_mut().cpu[0].qregs[1] = [2.0f32.to_bits() as u64, 0];
+        o.machine_mut().cpu[0].qregs[0] = [2.0f32.to_bits() as u64, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            FLAG_Z | FLAG_C
+        );
+        // Condition TRUE with NaN: fccmp d0, d1, #8, lt
+        // (0x1e61b408): N!=V -> LT true; NaN vs 1.0 is unordered
+        // -> C=1, V=1.
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e61_b408);
+        o.machine_mut().cpu[0].pstate = FLAG_N;
+        o.machine_mut().cpu[0].qregs[0] = [f64::NAN.to_bits(), 0];
+        o.machine_mut().cpu[0].qregs[1] = [1.0f64.to_bits(), 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            FLAG_C | FLAG_V
+        );
+        // FCCMPE (0x1e210410, fccmpe s0, s1, #0, eq): Z=1 -> EQ
+        // true; 1.0 == 1.0 -> Z=1, C=1 (same as FCCMP: the engine
+        // models no FP exceptions).
+        let mut o = sp_test_orchestrator(pc, sp, 0x1e21_0410);
+        o.machine_mut().cpu[0].pstate = FLAG_Z;
+        o.machine_mut().cpu[0].qregs[0] = [1.0f32.to_bits() as u64, 0];
+        o.machine_mut().cpu[0].qregs[1] = [1.0f32.to_bits() as u64, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].pstate & FLAGS_NZCV_MASK,
+            FLAG_Z | FLAG_C
+        );
+    }
+
+    #[test]
+    fn t782b13_every_queue_word_executes() {
+        // Oracle-style sweep: every build7-queue word in families
+        // 03-09 (118 words) plus the live halt word 0x4ee33400
+        // must now execute (StepOutcome::Continue) instead of
+        // halting. Zeroed state: results are not asserted here,
+        // only that the word is claimed and executes; the family
+        // tests above assert the results.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let words: [u32; 119] = [
+            // 03-cmgt.md (36)
+            0x4e20_34a1, 0x4e21_3401, 0x4ea0_3421, 0x4ea0_3442,
+            0x4ea0_3463, 0x4ea0_3481, 0x4ea0_3483, 0x4ea0_3484,
+            0x4ea0_34a5, 0x4ea0_34c6, 0x4ea0_34e7, 0x4ea0_3604,
+            0x4ea0_3610, 0x4ea0_3625, 0x4ea0_3627, 0x4ea0_3630,
+            0x4ea0_3631, 0x4ea0_3640, 0x4ea0_3647, 0x4ea0_3650,
+            0x4ea0_3651, 0x4ea0_3652, 0x4ea1_3481, 0x4ea3_3483,
+            0x4ee0_3441, 0x4ee1_3441, 0x4ee0_3421, 0x4ee0_3444,
+            0x4ee1_3442, 0x4ee1_3443, 0x4ee2_3404, 0x4ee2_3423,
+            0x4ee2_3463, 0x4ee3_3483, 0x4ee4_3463, 0x4ee4_34a1,
+            // 04-fcvt-vector.md (12)
+            0x0e61_6821, 0x0e61_6842, 0x0e61_6883, 0x0e61_7804,
+            0x0e61_7825, 0x0e61_7a80, 0x0ea1_b800, 0x4e61_6802,
+            0x4e61_6823, 0x4e61_7800, 0x4e61_7821, 0x4ea1_b840,
+            // 05-fcmgt-fcmeq.md (18)
+            0x2ea2_e421, 0x4ea0_d842, 0x6ea1_e486, 0x6ea2_e462,
+            0x6ea4_e405, 0x6ea4_e463, 0x6eb4_e79f, 0x6eb5_e788,
+            0x6eb6_e79c, 0x6eb7_e69d, 0x6eb7_e6be, 0x6eb7_e6d4,
+            0x6eb8_e6b6, 0x6eb9_e6b7, 0x6eba_e6b5, 0x6ebb_e716,
+            0x6ebb_e737, 0x6ebb_e75d,
+            // 06-sri.md (8)
+            0x6f27_44a6, 0x6f27_4611, 0x6f29_44c7, 0x6f29_4611,
+            0x6f2d_44c7, 0x6f2d_4611, 0x6f32_44f0, 0x6f32_4611,
+            // 07-cmge-saddl.md (7)
+            0x0ea0_0043, 0x0ea0_00a0, 0x0ea2_0023, 0x4ea0_1021,
+            0x4ea0_3c40, 0x4ea0_3c80, 0x4ea5_3c84,
+            // 08-rev16-clz-cmhi.md (6)
+            0x0e20_1800, 0x2ea0_4801, 0x2ea0_4824, 0x6ea0_4801,
+            0x6ea0_4802, 0x7ee1_3402,
+            // 09-fccmp.md (31)
+            0x1e20_5401, 0x1e61_a400, 0x1e61_b408, 0x1e62_5420,
+            0x1e69_5420, 0x1e20_a422, 0x1e23_4440, 0x1e29_0521,
+            0x1e2d_8400, 0x1e2d_8420, 0x1e2d_8440, 0x1e68_5400,
+            0x1e68_5420, 0x1e68_5480, 0x1e68_54c0, 0x1e6a_b400,
+            0x1e6a_b460, 0x1e6a_b480, 0x1e6a_b4a0, 0x1e6a_b640,
+            0x1e6a_b660, 0x1e74_5408, 0x1e74_5468, 0x1e74_5488,
+            0x1e74_54a8, 0x1e74_5648, 0x1e74_5668, 0x1e7d_b408,
+            0x1e7d_b428, 0x1e7d_b488, 0x1e7d_b4c8,
+            // Live halt word (Step 4 forward run b12, not in the
+            // 03 list — same CMGT arm, different registers).
+            0x4ee3_3400,
+        ];
+        let mut o = sp_test_orchestrator(pc, sp, words[0]);
+        let s = (pc - RAM_BASE) as usize;
+        for (i, w) in words.iter().enumerate() {
+            {
+                let m = o.machine_mut();
+                m.ram[s..s + 4].copy_from_slice(&w.to_le_bytes());
+                m.cpu[0].pc = pc;
+                m.cpu[0].pstate = 0;
+            }
+            assert!(
+                matches!(o.step_vcpu(), StepOutcome::Continue),
+                "queue word {i} (0x{w:08x}) did not execute"
+            );
+        }
+    }
+
+    #[test]
+    fn t782b13_gated_families_still_halt() {
+        // Negative guard: the batch must NOT claim the families
+        // it was told to leave alone — AES/SHA256 stay
+        // HWCAP-gated (01/02) and LSE atomics stay on HOLD (10).
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        for w in [0x4e28_4802u32, 0x5e04_60e5, 0x88a0_7c41] {
+            let mut o = sp_test_orchestrator(pc, sp, w);
+            assert!(
+                matches!(o.step_vcpu(), StepOutcome::Halted(_)),
+                "gated word 0x{w:08x} executed instead of halting"
+            );
+        }
+    }
+
+    #[test]
+    fn t782b13_sqxtn_uqxtn_sqxtun() {
+        // SQXTN (0x0e214800, v0.8b, v0.8h): i16 lanes [100, -100,
+        // 127, -128, 200, -200, 32767, -32768] saturate to i8
+        // [100, -100, 127, -128, 127, -128, 127, -128].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x0e21_4800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFF80_007F_FF9C_0064, 0x8000_7FFF_FF38_00C8];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x807F_807F_807F_9C64, 0]
+        );
+        // SQXTN2 (0x4e214800, v0.16b, v0.8h): same source, the
+        // narrowed bytes land in the HIGH half, low half preserved.
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e21_4800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFF80_007F_FF9C_0064, 0x8000_7FFF_FF38_00C8];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFF80_007F_FF9C_0064, 0x807F_807F_807F_9C64]
+        );
+        // UQXTN (0x2e614800, v0.4h, v0.4s): u32 [100, 70000,
+        // 0xFFFFFFFF, 0] saturate to u16 [100, 65535, 65535, 0].
+        let mut o = sp_test_orchestrator(pc, sp, 0x2e61_4800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x0001_1170_0000_0064, 0x0000_0000_FFFF_FFFF];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_FFFF_FFFF_0064, 0]
+        );
+        // SQXTUN (0x2ea12800, v0.2s, v0.2d): i64 [-5, 5000000000]
+        // saturate to u32 [0, 4294967295].
+        let mut o = sp_test_orchestrator(pc, sp, 0x2ea1_2800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFFF_FFFF_FFFB, 0x0000_0001_2A05_F200];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFF_0000_0000, 0]
+        );
+        // SQXTN .2s (0x0ea14800, v0.2s, v0.2d): i64 [2^31,
+        // -2^31-1] saturate to i32 [2147483647, -2147483648].
+        let mut o = sp_test_orchestrator(pc, sp, 0x0ea1_4800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x0000_0000_8000_0000, 0xFFFF_FFFF_7FFF_FFFF];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x8000_0000_7FFF_FFFF, 0]
+        );
+    }
+
+    #[test]
+    fn t782b13_abs_vector() {
+        // ABS .16b (0x4e20b800): i8 lanes, INT_MIN (-128) maps to
+        // itself (0x80) — the wrap, not a saturate.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e20_b800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0x017F_80FF_807F_0100, 0xFE7F_8164_9C05_FB00];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x017F_8001_807F_0100, 0x027F_7F64_6405_0500]
+        );
+        // ABS .4s (0x4ea0b800): [1, -1, INT_MIN, INT_MAX] ->
+        // [1, 1, 2147483648, 2147483647].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ea0_b800);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFFF_0000_0001, 0x7FFF_FFFF_8000_0000];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0001_0000_0001, 0x7FFF_FFFF_8000_0000]
+        );
+        // ABS .2d (0x4ee0b800): [5, i64::MIN] -> [5, i64::MIN].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ee0_b800);
+        o.machine_mut().cpu[0].qregs[0] = [5, i64::MIN as u64];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [5, i64::MIN as u64]
+        );
+    }
+
+    #[test]
+    fn t782b13_fixed_point_converts() {
+        // SCVTF .4s #1 (0x4f3fe400): s32 [8, -8, 1, -1] * 2^-1
+        // -> f32 [4.0, -4.0, 0.5, -0.5].
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        let mut o = sp_test_orchestrator(pc, sp, 0x4f3f_e400);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFF8_0000_0008, 0xFFFF_FFFF_0000_0001];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xC080_0000_4080_0000, 0xBF00_0000_3F00_0000]
+        );
+        // SCVTF .2d #64 (0x4f40e400): i64 [2, -2] * 2^-64 ->
+        // f64 [2^-63, -2^-63].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4f40_e400);
+        o.machine_mut().cpu[0].qregs[0] = [2, (-2i64) as u64];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x3C00_0000_0000_0000, 0xBC00_0000_0000_0000]
+        );
+        // UCVTF .4s #3 (0x6f3de400): u32 [8, 0xFFFFFFFF, 0, 24]
+        // * 2^-3 -> f32 [1.0, 536870912.0, 0.0, 3.0] (the 2^32-1
+        // lane rounds to 2^29 on the f32 conversion).
+        let mut o = sp_test_orchestrator(pc, sp, 0x6f3d_e400);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xFFFF_FFFF_0000_0008, 0x0000_0018_0000_0000];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x4E00_0000_3F80_0000, 0x4040_0000_0000_0000]
+        );
+        // FCVTZS .4s #1 (0x4f3ffc00): f32 [1.5, -1.5, 0.5, -0.5]
+        // * 2, truncate -> s32 [3, -3, 1, -1].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4f3f_fc00);
+        o.machine_mut().cpu[0].qregs[0] = [
+            ((-1.5f32).to_bits() as u64) << 32 | 1.5f32.to_bits() as u64,
+            ((-0.5f32).to_bits() as u64) << 32 | 0.5f32.to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xFFFF_FFFD_0000_0003, 0xFFFF_FFFF_0000_0001]
+        );
+        // FCVTZS .2d #63 (0x4f41fc00): f64 [1.0, -1.0] * 2^63 ->
+        // saturate to [i64::MAX, i64::MIN].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4f41_fc00);
+        o.machine_mut().cpu[0].qregs[0] =
+            [1.0f64.to_bits(), (-1.0f64).to_bits()];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [i64::MAX as u64, i64::MIN as u64]
+        );
+        // FCVTZU .4s #3 (0x6f3dfc00): f32 [1.0, -1.0, NaN, 100.0]
+        // * 8 -> u32 [8, 0, 0, 800] (negative and NaN go to 0).
+        let mut o = sp_test_orchestrator(pc, sp, 0x6f3d_fc00);
+        o.machine_mut().cpu[0].qregs[0] = [
+            ((-1.0f32).to_bits() as u64) << 32 | 1.0f32.to_bits() as u64,
+            (100.0f32.to_bits() as u64) << 32 | f32::NAN.to_bits() as u64,
+        ];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0x0000_0000_0000_0008, 0x0000_0320_0000_0000]
+        );
+        // FCVTZS .8h #15 (0x4f11fc00): f16 [1.5, -1.5, 0.5, -0.5,
+        // 2.0, -2.0, 0.0, -0.0] * 2^15, truncate, saturate to i16
+        // -> [32767, -32768, 16384, -16384, 32767, -32768, 0, 0].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4f11_fc00);
+        o.machine_mut().cpu[0].qregs[0] =
+            [0xB800_3800_BE00_3E00, 0x8000_0000_C000_4000];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(
+            o.machine().cpu[0].qregs[0],
+            [0xC000_4000_8000_7FFF, 0x0000_0000_8000_7FFF]
+        );
+    }
+
+    #[test]
+    fn t782b13_guard_fixes_undefined_words_halt() {
+        // Sweep items S2/S3/S4: architecturally UNDEFINED words
+        // that Build 12 executed must now halt loudly.
+        let pc = RAM_BASE + 0x1000;
+        let sp = RAM_BASE + 0x2000;
+        for w in [
+            0x0ee0_8400u32, // ADD .1d (S3)
+            0x0e60_5800, // CNT size=1 (S2)
+            0x0ea0_5800, // CNT size=2 (S2)
+            0x2ee0_8c00, // CMEQ .1d (S4)
+            0x2ee0_3800, // CMHS .1d (S4)
+            0x2ee0_a400, // UMAXP .1d (S4)
+            0x2ee0_ac00, // UMINP .1d (S4)
+        ] {
+            let mut o = sp_test_orchestrator(pc, sp, w);
+            assert!(
+                matches!(o.step_vcpu(), StepOutcome::Halted(_)),
+                "undefined word 0x{w:08x} executed instead of halting"
+            );
+        }
+        // Positive controls: the valid forms next to each guard
+        // still execute. CNT .16b (0x4e205800): byte 0xFF counts
+        // 8, the rest 0.
+        let mut o = sp_test_orchestrator(pc, sp, 0x4e20_5800);
+        o.machine_mut().cpu[0].qregs[0] = [0xFF, 0];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[0], [8, 0]);
+        // ADD .2d (0x4ee08400): [3, 4] + [3, 4] = [6, 8].
+        let mut o = sp_test_orchestrator(pc, sp, 0x4ee0_8400);
+        o.machine_mut().cpu[0].qregs[0] = [3, 4];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[0], [6, 8]);
+        // CMEQ .2d (0x6ee08c00): [5, 5] == itself -> all-ones.
+        let mut o = sp_test_orchestrator(pc, sp, 0x6ee0_8c00);
+        o.machine_mut().cpu[0].qregs[0] = [5, 5];
+        assert!(matches!(o.step_vcpu(), StepOutcome::Continue));
+        assert_eq!(o.machine().cpu[0].qregs[0], [u64::MAX, u64::MAX]);
     }
 
     // ---- GB-20: MMU data-access translation in WasmHost ----
