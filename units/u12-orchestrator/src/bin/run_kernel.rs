@@ -130,6 +130,7 @@ fn print_help() {
     println!("Options:");
     println!("  --kernel <PATH>       Path to ARM64 kernel Image (default: /mnt/sdb1/aosp/Image)");
     println!("  --dtb <PATH>          Path to device tree blob (optional; x0 set to DTB address if given)");
+    println!("  --dtb-as-is         Load the --dtb blob as-is; skip the T570 substitution of a <2000-byte DTB with the QEMU runtime DTB");
     println!("  --initrd <PATH>       Path to initramfs CPIO (optional; loaded at 0x4800_0000 per Track B layout)");
     println!("  --blk <SLOT:PATH[:ro]>  Attach a virtio-blk device (slot 8..=10, repeatable; e.g. --blk 8:/path/system.img:ro)");
     println!("  --max-steps <N>       Step budget cap (default: 2000000)");
@@ -196,6 +197,7 @@ fn main() {
     let mut break_hit: u64 = 1;
     let mut break_hits_seen: u64 = 0;
     let mut guest_quirks_enabled = false;
+    let mut dtb_as_is = false;
     let mut dump_around: Option<usize> = None;
     let mut dump_console = false;
     let mut console_output: Option<String> = None;
@@ -282,6 +284,9 @@ fn main() {
             }
             "--enable-guest-quirks" => {
                 guest_quirks_enabled = true;
+            }
+            "--dtb-as-is" => {
+                dtb_as_is = true;
             }
             "--dump-around" => {
                 i += 1;
@@ -512,7 +517,14 @@ fn main() {
             // If the raw un-enriched minimal DTB is provided, align it to QEMU's
             // Cortex-A53 virt runtime DTB so guest RAM at DTB_LOAD_ADDR matches QEMU.
             const QEMU_VIRT_RUNTIME_DTB: &[u8] = include_bytes!("../../../../guest-image/qemu-virt-runtime.dtb");
-            let dtb_bytes: &[u8] = if raw_dtb_bytes.len() < 2000 {
+            // T783: the in-tree DTB (1,481 B Build 21; 1,842 B with the
+            // virtio-blk nodes) is a complete DTB, but the T570 size
+            // heuristic (< 2000 bytes) cannot tell it from the old
+            // 1,465-byte minimal DTB and would silently substitute the
+            // QEMU runtime DTB — which has NO virtio-mmio nodes, so the
+            // guest never probes the --blk devices. --dtb-as-is loads the
+            // given DTB verbatim; the default (substitute) is unchanged.
+            let dtb_bytes: &[u8] = if raw_dtb_bytes.len() < 2000 && !dtb_as_is {
                 println!(
                     "[boot] Aligning minimal DTB ({} bytes) to QEMU Cortex-A53 virt runtime DTB ({} bytes)",
                     raw_dtb_bytes.len(),
@@ -520,6 +532,12 @@ fn main() {
                 );
                 QEMU_VIRT_RUNTIME_DTB
             } else {
+                if dtb_as_is && raw_dtb_bytes.len() < 2000 {
+                    println!(
+                        "[boot] DTB as-is (--dtb-as-is): loading {} bytes without QEMU alignment",
+                        raw_dtb_bytes.len()
+                    );
+                }
                 &raw_dtb_bytes
             };
             let off = (DTB_LOAD_ADDR - RAM_BASE) as usize;

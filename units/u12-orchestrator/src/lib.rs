@@ -7991,6 +7991,7 @@ impl WasmHost<'_> {
                 || (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa)
                 || (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa)
                 || (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&pa)
+                || in_blk_mmio_window(pa)
                 || self
                     .blks
                     .iter()
@@ -8006,6 +8007,16 @@ impl WasmHost<'_> {
         }
         Ok(())
     }
+}
+
+/// T783: true when `pa` falls in a DTB-declared virtio-blk slot window
+/// (slots 8-10), whether or not a --blk device is attached there. The
+/// guest kernel probes every DTB-declared virtio-mmio node; an unattached
+/// slot must behave like the T770 GPU window (reads 0, stores
+/// acknowledged) instead of trapping the boot.
+fn in_blk_mmio_window(pa: u64) -> bool {
+    let (lo, hi) = virtio_blk::blk_mmio_window();
+    (lo..hi).contains(&pa)
 }
 
 /// Translate a guest physical address to a RAM offset (M0: MMU disabled,
@@ -8093,6 +8104,15 @@ impl HostOps for WasmHost<'_> {
         // T781: virtio-blk windows (slots 8-10, above the GPU window).
         if let Some(r) = self.blk_mmio_load(pa, size) {
             return r;
+        }
+        // T783: a DTB-declared slot with no --blk device attached reads
+        // as 0 (T770 GPU-window precedent): the guest virtio-mmio probe
+        // skips the slot instead of trapping the boot.
+        if in_blk_mmio_window(pa) {
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(format!("mem_load: bad blk size {size}"));
+            }
+            return Ok(0);
         }
         if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa) {
             let offset = (pa - GICD_BASE) & !3;
@@ -8190,6 +8210,7 @@ impl HostOps for WasmHost<'_> {
                 || (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa2)
                 || (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa2)
                 || (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&pa2)
+                || in_blk_mmio_window(pa2)
                 || self
                     .blks
                     .iter()
@@ -8284,6 +8305,14 @@ impl HostOps for WasmHost<'_> {
         if let Some(r) = self.blk_mmio_store(pa, size, val) {
             return r;
         }
+        // T783: stores to a DTB-declared slot with no device attached are
+        // acknowledged with no effect (T770 GPU-window precedent).
+        if in_blk_mmio_window(pa) {
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(format!("mem_store: bad blk size {size}"));
+            }
+            return Ok(());
+        }
         if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa) {
             let offset = pa - GICD_BASE;
             let val_u32 = val as u32;
@@ -8354,6 +8383,7 @@ impl HostOps for WasmHost<'_> {
                 || (GPU_BASE..GPU_BASE + GPU_SIZE).contains(&pa2)
                 || (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&pa2)
                 || (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&pa2)
+                || in_blk_mmio_window(pa2)
                 || self
                     .blks
                     .iter()
@@ -8813,6 +8843,35 @@ mod tests {
         // Nonsense widths still rejected.
         let r = with_host(&mut p, |h| h.mem_store(GPU_DATA as i64, 3, 0x41));
         assert!(r.is_err(), "3-byte GPU store must still be rejected");
+    }
+
+    // ---- virtio-blk slots (T783: in-tree DTB declares slots 8-10) ----
+
+    #[test]
+    fn blk_mmio_unattached_slots_read_zero() {
+        let mut p = host_parts(SysRegs::default());
+        // No --blk devices attached: every slot window reads as 0.
+        for base in [0x0A00_1000i64, 0x0A00_1200, 0x0A00_1400] {
+            for size in [1i64, 2, 4, 8] {
+                let got = with_host(&mut p, |h| h.mem_load(base, size));
+                assert_eq!(got, Ok(0), "blk slot {base:#x} {size}-byte load must return 0");
+            }
+            // Last word of the window still returns 0.
+            let got = with_host(&mut p, |h| h.mem_load(base + 0x200 - 4, 4));
+            assert_eq!(got, Ok(0));
+        }
+        // Nonsense widths still rejected, like the GPU path.
+        let r = with_host(&mut p, |h| h.mem_load(0x0A00_1000i64, 3));
+        assert!(r.is_err(), "3-byte blk load must still be rejected");
+    }
+
+    #[test]
+    fn blk_mmio_unattached_slots_accept_stores() {
+        let mut p = host_parts(SysRegs::default());
+        for base in [0x0A00_1000i64, 0x0A00_1200, 0x0A00_1400] {
+            let r = with_host(&mut p, |h| h.mem_store(base, 4, 0x1122_3344));
+            assert!(r.is_ok(), "blk slot {base:#x} 4-byte store must be accepted");
+        }
     }
 
     // ---- timer (U5, injected clock) ----
