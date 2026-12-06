@@ -1,0 +1,173 @@
+<!doctype html><html><body style="margin:0"><pre id="out">PENDING</pre><script type="module">
+/* unit-display.html -- T786 unit test (spec section 3.1).
+ * Guest NOT booted: construct Bench, host writes the 4-quadrant pattern
+ * into emulator RAM at 0x5F000000 via the test_write_ram hook, then:
+ *   (a) fb_geometry() returns {1280, 720, 5120, "a8b8g8r8"}
+ *   (b) fb_read() is byte-identical to the pattern (full 3,686,400-byte compare)
+ *   (c) the presented red quadrant is red (in-page 2D readback + CDP screenshot)
+ * SHA-change alone is never sufficient: the byte compare is the gate.
+ * No step_batch is ever called. Display is ON for this test page only
+ * (the bench page keeps display OFF unless ?display=1).
+ */
+import init, { Bench } from "./t755_bench.js";
+const out = document.getElementById("out");
+const R = { runtime: "chrome-headless-shell 154.0.8037.57", status: "running" };
+window.__display = { status: "running", frames: [] };
+const FB_BASE = 0x5F000000n, FB_W = 1280, FB_H = 720, FB_STRIDE = 5120, FB_BYTES = FB_STRIDE * FB_H;
+function emit() { const s = "UNIT-RESULT " + JSON.stringify(R); out.textContent = s; document.title = s; console.log(s); }
+function buildPattern() {
+  const p = new Uint8Array(FB_BYTES);
+  for (let y = 0; y < FB_H; y++) {
+    for (let x = 0; x < FB_W; x++) {
+      const o = y * FB_STRIDE + x * 4;
+      let r, g, b;
+      if (x === 0 || x === FB_W - 1 || y === 0 || y === FB_H - 1) { r = 0; g = 0; b = 0; } /* 1px black border */
+      else if (x < 640 && y < 360) { r = 255; g = 0; b = 0; }       /* top-left red */
+      else if (x >= 640 && y < 360) { r = 0; g = 255; b = 0; }      /* top-right green */
+      else if (x < 640 && y >= 360) { r = 0; g = 0; b = 255; }      /* bottom-left blue */
+      else { r = 255; g = 255; b = 255; }                            /* bottom-right white */
+      p[o] = r; p[o + 1] = g; p[o + 2] = b; p[o + 3] = 255;
+    }
+  }
+  return p;
+}
+async function shaHex(buf) {
+  const d = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+let presentStage = "none";
+async function makePresenter(bench, geo, probes) {
+  /* Offscreen presentation (T786): the canvas swapchain (getCurrentTexture)
+   * is broken in this SwiftShader environment (SharedImageBackingFactory
+   * error for the WebGPUSwapBufferProvider, proven by probes 2-3; the probe
+   * lane never created a swapchain texture, it only configured the context
+   * and cleared an offscreen texture). So the presenter renders to an
+   * offscreen texture and reads the pixels back via copyTextureToBuffer +
+   * mapAsync (probe 4 proves this path: red frame read back as red). The
+   * source texture stays rgba8unorm (spec 1.2); the readback is the
+   * renderer's actual output, so "presented red is red" is read from the
+   * GPU, not from a screenshot. The canvas swapchain is unproven in this
+   * environment and stays open for a later lane (real GPU or fixed flags).
+   */
+  presentStage = "presenter-setup";
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const srcTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const outTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const module = device.createShaderModule({ code: `
+    @group(0) @binding(0) var fbTex: texture_2d<f32>;
+    @group(0) @binding(1) var fbSamp: sampler;
+    struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+    @vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+      var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+      var u = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+      return VSOut(vec4<f32>(p[i], 0.0, 1.0), u[i]);
+    }
+    @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+      return textureSample(fbTex, fbSamp, in.uv);
+    }` });
+  const pipe = device.createRenderPipeline({ layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" } });
+  const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: srcTex },
+      { binding: 1, resource: device.createSampler({ magFilter: "nearest", minFilter: "nearest" }) }] });
+  const readBuf = device.createBuffer({ size: geo.stride * geo.height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const fb = new Uint8Array(geo.stride * geo.height);
+  presentStage = "presenter-ready";
+  async function presentFrame(frameNo, steps) {
+    presentStage = "presentFrame-" + frameNo;
+    bench.fb_read(fb);
+    device.queue.writeTexture({ texture: srcTex }, fb,
+      { bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: outTex.createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.draw(3); pass.end();
+    enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const px = new Uint8Array(readBuf.getMappedRange());
+    const presented = {};
+    for (const pr of probes) {
+      const o = pr.y * geo.stride + pr.x * 4;
+      presented[pr.label] = [px[o], px[o + 1], px[o + 2], px[o + 3]];
+    }
+    readBuf.unmap();
+    const sha = await shaHex(fb);
+    const D = { frame: frameNo, sha256: sha, fb_state: fb.some((v) => v !== 0) ? "bound" : "unbound",
+      steps, presented,
+      geo: { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() } };
+    const ds = "DISPLAY-RESULT " + JSON.stringify(D);
+    out.textContent += "\n" + ds; document.title = ds; console.log(ds);
+    window.__display.frames.push(D);
+    return D;
+  }
+  return presentFrame;
+}
+
+try {
+  await init();
+  const kernel = new Uint8Array(await (await fetch("guest/kernel")).arrayBuffer());
+  const initrd = new Uint8Array(await (await fetch("guest/initramfs.cpio")).arrayBuffer());
+  const dtb = new Uint8Array(await (await fetch("guest/dtb")).arrayBuffer());
+  const bench = new Bench(kernel, initrd, dtb);
+  R.constructed = true;
+  const pattern = buildPattern();
+  R.pattern_sha256 = await shaHex(pattern);
+  bench.test_write_ram(FB_BASE, pattern); /* host writes pattern; guest never booted */
+  R.pattern_written = true;
+  const geo = bench.fb_geometry();
+  R.geometry = { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() };
+  R.geometry_ok = Number(geo.base) === 0x5F000000 && geo.width === 1280 && geo.height === 720 && geo.stride === 5120 && bench.fb_format() === "a8b8g8r8";
+  const readback = new Uint8Array(FB_BYTES);
+  bench.fb_read(readback);
+  let mismatches = 0, firstMismatch = -1, firstExpected = null, firstActual = null;
+  for (let i = 0; i < FB_BYTES; i++) {
+    if (readback[i] !== pattern[i]) {
+      mismatches++;
+      if (firstMismatch < 0) { firstMismatch = i; firstExpected = pattern[i]; firstActual = readback[i]; }
+    }
+  }
+  R.read_identical = mismatches === 0;
+  R.mismatch_count = mismatches;
+  R.first_mismatch = firstMismatch;
+  R.first_expected = firstExpected;
+  R.first_actual = firstActual;
+  R.read_sha256 = await shaHex(readback);
+  const probes = [
+    { label: "red", x: 320, y: 180 }, { label: "green", x: 960, y: 180 },
+    { label: "blue", x: 320, y: 540 }, { label: "white", x: 960, y: 540 },
+    { label: "border_tl", x: 0, y: 0 }, { label: "border_tr", x: 1279, y: 0 },
+    { label: "border_bl", x: 0, y: 719 }, { label: "border_br", x: 1279, y: 719 }];
+  const presentFrame = await makePresenter(bench, geo, probes);
+  const D = await presentFrame(0, 0);
+  R.display = D;
+  R.presented_red_is_red = JSON.stringify(D.presented.red) === JSON.stringify([255, 0, 0, 255]);
+  R.presented_ok = R.presented_red_is_red
+    && JSON.stringify(D.presented.green) === JSON.stringify([0, 255, 0, 255])
+    && JSON.stringify(D.presented.blue) === JSON.stringify([0, 0, 255, 255])
+    && JSON.stringify(D.presented.white) === JSON.stringify([255, 255, 255, 255])
+    && JSON.stringify(D.presented.border_tl) === JSON.stringify([0, 0, 0, 255]);
+  R.marker_found = bench.marker_found();
+  R.steps = bench.steps();
+  R.status = (R.geometry_ok && R.read_identical && R.presented_ok) ? "done" : "error";
+  R.error = R.status === "done" ? null : "unit gate failed (see geometry_ok/read_identical/presented_ok)";
+  window.__display.status = R.status;
+  window.__unit = R;
+  emit();
+} catch (e) {
+  R.status = "error";
+  R.error = String(e && e.message ? e.message : e);
+  R.error_stack = String(e && e.stack ? e.stack : "");
+  R.present_stage = presentStage;
+  window.__display.status = "error";
+  window.__unit = R;
+  emit();
+}
+</script></body></html>

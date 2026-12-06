@@ -1,0 +1,222 @@
+<!doctype html><html><body><pre id="out">PENDING</pre><script type="module">
+/* bench-t781c.html — T781c Step 6 CHS bench page. Adapted from T780
+ * www/bench-golden.html (same loop, CAP, WALL_MS). Differences:
+ *  - fetches the three mini block images and calls bench.set_block()
+ *    (slots 8/9/10) before the first step_batch. set_block is provided
+ *    by the pre-staged template bench-lib-t781c.rs (repair 2026-12-01);
+ *    chs-bench-t781c.sh fails fast (exit 3) if it is absent.
+ *  - initramfs is the FIXED SLIM cpio (68b32748c294 uncompressed;
+ *    b801852bc5c1 is the .gz). The stop marker is [PATHN-TRACK-B]
+ *    (PID 1): the kernel line "Run /init as init process" prints BEFORE
+ *    /init executes any EL0 instruction (slim-uart2.log: 8.116s, 9 ms
+ *    before the SIGSEGV at 8.125s) and must NOT stop the bench.
+ *    BLOCK-MOUNT-PASS is recorded in the UART, not gated here (mounts
+ *    are gate-proven natively in Step 5).
+ */
+import init, { Bench } from "./t755_bench.js";
+const out = document.getElementById("out");
+const R = { runtime: "chrome-headless-shell 154.0.8037.57", status: "running" };
+function emit() { const s = "BENCH-RESULT " + JSON.stringify(R); out.textContent = s; document.title = s; console.log(s); }
+try {
+  await init();
+  const tF0 = performance.now();
+  const kernel = new Uint8Array(await (await fetch("guest/kernel")).arrayBuffer());
+  const initrd = new Uint8Array(await (await fetch("guest/initramfs.cpio")).arrayBuffer());
+  const dtb = new Uint8Array(await (await fetch("guest/dtb")).arrayBuffer());
+  const system = new Uint8Array(await (await fetch("guest/system.img")).arrayBuffer());
+  const vendor = new Uint8Array(await (await fetch("guest/vendor.img")).arrayBuffer());
+  const userdata = new Uint8Array(await (await fetch("guest/userdata.img")).arrayBuffer());
+  R.fetch_ms = performance.now() - tF0;
+  R.kernel_bytes = kernel.length; R.initrd_bytes = initrd.length; R.dtb_bytes = dtb.length;
+  R.system_bytes = system.length; R.vendor_bytes = vendor.length; R.userdata_bytes = userdata.length;
+  const tC0 = performance.now();
+  const bench = new Bench(kernel, initrd, dtb);
+  bench.set_block(8, system, true);    /* vda system ro, 0x0A001000, IRQ 56 */
+  bench.set_block(9, vendor, true);    /* vdb vendor ro, 0x0A001200, IRQ 57 */
+  bench.set_block(10, userdata, false);/* vdc userdata rw, 0x0A001400, IRQ 58 */
+  R.construct_ms = performance.now() - tC0;
+  const BATCH = 1000000, WALL_MS = 1500000;
+  /* CAP: step budget. Default 4,500,000,000 (was 3,500,000,000; run 2
+   * ended AT the old cap, PC 0x400e38 inside sha256_block, marker not
+   * found -- not a stall; Build 7 Step 6 also ended AT the 3.5B cap,
+   * framework.jar MATCH + crng init done only).
+   * CORRECTION (findings-t782-triage-chs-cap.md sec 3,
+   * findings-t782-chs-mips-gap.md sec 7 item 7): the expert #47
+   * derivation below UNDER-estimated the marker step by ~750M
+   * (subtotal 2,920,691,281 vs measured marker 3,674,820,847: short
+   * by 754,129,566; even after the 1.2x margin the 3.5B cap fell
+   * ~175M short of the native marker step). The suspect is the 100M
+   * post-hash bound: natively, services.jar MATCH through the PID1
+   * marker spans the final ~400M steps, not 100M.
+   * MEASURED (native Build 2c, canonical-runs/step1c-b2c-slim-5b):
+   *   marker step in (3,674,000,000, 3,674,820,847] -- services.jar
+   *   MATCH, BLOCK-MOUNT-PASS and the PID1 marker all land in the
+   *   final 820,847 steps of the 3,674,820,847-step run total.
+   *   CHS-scaled marker ~3,931,000,000 (3,674,820,847 x 1.0697, the
+   *   measured CHS-vs-native step overhead at the same guest point).
+   * CAP 4,500,000,000: +825,179,153 over the native marker (22.5%),
+   * +~569,000,000 over the CHS-scaled estimate (14.5%).
+   * Old derivation (expert #47, findings-t782-expert47-hygiene.md),
+   * kept for the record -- its 100M post-hash bound was the miss:
+   *   jars: framework.jar 40,089,999 B + services.jar 20,926,684 B
+   *     = 61,016,683 B = 953,387 sha256_block calls (64 B/block + final
+   *     padded block per file; /init hashes framework first, then
+   *     services; no jar line had printed by 1e9 steps).
+   *   per block ~2,800 steps: sha256_block executes 2,733 instructions
+   *     per call (93 prologue + 64-round loop 35 + 63x41 + 22 epilogue,
+   *     counted from the objdump; 1 step ~= 1 instruction, cross-checked
+   *     by the native b2 boot EL0 deltas) + ~66 sha256_update overhead
+   *     (copy loop + memcpy + block-full path) per block.
+   *   hashing 953,387 x 2,800 = 2,669,483,600 steps.
+   *   pre-hash baseline 151,207,681 steps (native b2 boot to the first
+   *     sha256_block call; T780 golden 142,648,074 steps to /init entry
+   *     cross-checks it -- T780 hashed no jars, 6,656 B initrd).
+   *   post-hash to marker 100,000,000 (generous bound, unmeasured).
+   *   subtotal 2,920,691,281 x 1.2 margin (IRQ + rate variance) =
+   *     3,504,829,537 -> CAP 3,500,000,000.
+   * Wall check at the measured 7.26 MIPS (Build 7 Step 6): 4.5e9 steps
+   * ~= 620 s, under WALL_MS 1,500 s and the CDP driver TIMEOUT_S
+   * 1,700 s (even at the slower run-2 rate 5.22 MIPS: 862 s).
+   * Override for one run with ?cap=<steps> in the page URL; the CDP
+   * driver uses the plain URL, so the default applies.
+   */
+  const CAP = Number(new URLSearchParams(location.search).get("cap")) || 4500000000;
+  let peakHeap = performance.memory ? performance.memory.usedJSHeapSize : null;
+  const samples = [];
+  const tStart = performance.now();
+  let total = 0;
+  /* warm-up 100k steps (wasmi block-cache warm) */
+  let d = bench.step_batch(100000); total += d;
+  if (performance.memory) peakHeap = Math.max(peakHeap, performance.memory.usedJSHeapSize);
+  for (let i = 0; i < 2 && !bench.marker_found() && !bench.halted() && total < CAP; i++) {
+    const t0 = performance.now();
+    d = bench.step_batch(BATCH); total += d;
+    const el = performance.now() - t0;
+    samples.push({ batch_steps: d, elapsed_ms: el, mips: d / (el / 1000) / 1e6 });
+    if (performance.memory) peakHeap = Math.max(peakHeap, performance.memory.usedJSHeapSize);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  let batchNo = 2; /* warm-up + 2 sampled for-loop batches already ran */
+  while (!bench.marker_found() && !bench.halted() && total < CAP && performance.now() - tStart < WALL_MS) {
+    const t0 = performance.now();
+    d = bench.step_batch(BATCH); total += d;
+    const el = performance.now() - t0;
+    batchNo++;
+    /* 100-batch sampler (findings-t782-chs-mips-gap.md sec 7 item 1):
+     * every 100th batch records elapsed ms + total steps + PC +
+     * uart_len, so the re-run yields the actual step-rate profile and
+     * locates the rate drop. For-loop samples above keep their old
+     * shape; EL per-sample comes with the counter-export patch
+     * (bench.el(), chs-counter-exports-t782.patch). */
+    if (batchNo % 100 === 0) samples.push({ batch_no: batchNo, batch_steps: d, elapsed_ms: el, mips: d / (el / 1000) / 1e6, total_steps: total, pc: bench.pc(), el: bench.el(), uart_len: bench.uart_len() });
+    if (performance.memory) peakHeap = Math.max(peakHeap, performance.memory.usedJSHeapSize);
+    if (batchNo % 10 === 0) await new Promise(r => setTimeout(r, 0));
+    if (d < BATCH) break;
+    window.__bench = { status: "running", steps: total, wall_ms: performance.now() - tStart, uart_len: bench.uart_len(), pc: bench.pc() };
+  }
+
+  /* --- simplefb -> WebGPU display (bridge spec section 1.4; OFF unless ?display=1) ---
+   * Display is OFF during CHS/speed runs: a 10 Hz readback inside a
+   * benchmark pollutes the MIPS number (section 1.3 switch). When enabled,
+   * this block runs ONLY after the step loop above returns — i.e. at a
+   * step_batch boundary, on the main thread — so a read can never
+   * interleave with a guest write (tearing impossible by construction,
+   * section 2.3). Texture format is rgba8unorm (section 1.2): a8b8g8r8
+   * bytes in LE memory are R,G,B,A. bgra8unorm would swap red and blue
+   * (F7). Frame proof gates on MARKER_PID1 / BLOCK-MOUNT-PASS, never on
+   * the kernel "Run /init as init process" line (expert #31 false-green
+   * flag). One frame only in this draft: the 10 Hz tick loop is a later
+   * spec, gated on a measured SwiftShader cost.
+   */
+  const DISPLAY = new URLSearchParams(location.search).get("display") === "1";
+  if (DISPLAY) {
+    const geo = bench.fb_geometry(); // throws unless simple-framebuffer + okay + a8b8g8r8
+    const adapter = await navigator.gpu.requestAdapter(); // plain only (probe lane)
+    const device = await adapter.requestDevice();
+    const canvas = document.createElement("canvas");
+    canvas.width = geo.width; canvas.height = geo.height;
+    document.body.appendChild(canvas);
+    const ctx = canvas.getContext("webgpu");
+    ctx.configure({ device, format: "rgba8unorm" }); // section 1.2, NOT bgra8unorm
+    const tex = device.createTexture({ size: [geo.width, geo.height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const fb = new Uint8Array(geo.stride * geo.height); // reused, never re-allocated
+    bench.fb_read(fb); // snapshot at call time; bench is between batches here
+    device.queue.writeTexture({ texture: tex }, fb,
+      { bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    const module = device.createShaderModule({ code: `
+      @group(0) @binding(0) var fbTex: texture_2d<f32>;
+      @group(0) @binding(1) var fbSamp: sampler;
+      struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+        var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+        var u = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+        return VSOut(vec4<f32>(p[i], 0.0, 1.0), u[i]);
+      }
+      @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+        return textureSample(fbTex, fbSamp, in.uv);
+      }` });
+    const pipe = device.createRenderPipeline({ layout: "auto",
+      vertex: { module, entryPoint: "vs" },
+      fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+      primitive: { topology: "triangle-list" } });
+    const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: tex },
+        { binding: 1, resource: device.createSampler({ magFilter: "nearest", minFilter: "nearest" }) }] });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.draw(3); pass.end();
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    const digest = await crypto.subtle.digest("SHA-256", fb);
+    const sha = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const bound = fb.some((v) => v !== 0); // F1: zeros are a legitimate pre-bind state
+    const D = { frame: 0, sha256: sha, fb_state: bound ? "bound" : "unbound", steps: total,
+      geo: { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() } };
+    const ds = "DISPLAY-RESULT " + JSON.stringify(D);
+    out.textContent += "\n" + ds; document.title = ds; console.log(ds);
+    R.display = D;
+  }
+  R.status = "done";
+  R.wall_ms = performance.now() - tStart;
+  R.total_steps = total;
+  R.mips_samples = samples;
+  R.marker_found = bench.marker_found();
+  R.marker_which = bench.marker_which();
+  R.halted = bench.halted();
+  R.halt_reason = bench.halt_reason();
+  R.pc = bench.pc();
+  R.uart_len = bench.uart_len();
+  R.uart_tail = bench.uart_tail(500);
+  R.block_cache_len = bench.block_cache_len();
+  R.irq_in = bench.irq_in(); R.irq_out = bench.irq_out();
+  R.tlb_lookups = bench.tlb_lookups(); R.tlb_hits = bench.tlb_hits();
+  R.tlb_hit_rate = bench.tlb_lookups() ? bench.tlb_hits() / bench.tlb_lookups() : null;
+  R.t768_fast_hit = bench.t768_fast_hit(); R.t768_miss = bench.t768_miss();
+  R.el0_steps = bench.el0_steps(); R.el1_steps = bench.el1_steps();
+  R.svc_count = bench.svc_count();
+  R.prefetch_abort_count = bench.prefetch_abort_count();
+  R.data_abort_count = bench.data_abort_count();
+  R.brk_count = bench.brk_count();
+  R.peak_usedJSHeapSize = peakHeap;
+  R.jsHeapSizeLimit = performance.memory ? performance.memory.jsHeapSizeLimit : null;
+} catch (e) {
+  R.status = "error"; R.error = (e && e.message) || String(e);
+  R.stack = (e && e.stack) || "";
+}
+window.__bench = R;
+emit();
+</script></body></html>
+
+<!--
+  Build 9 CHS staging note (2 Dec 2026, bookkeeping lane t782-bookkeeping-b10;
+  STAGING ONLY - no bench was run, no wasm-pack, no browser in this lane):
+  - CHS counter patch t782/chs-counter-exports-t782.patch md5
+    3163a6ce85541556c0cd3d7ff81fff35 (6,634 B) still NOT READY:
+    set_t768_profile(bool) + current_el() are still absent in Build 9 source
+    (findings-t782-build9-followups.md 711f9f3e, item 4).
+  - Build 10 adds both methods; the patch applies only after that.
+  - This file's executable JS is unchanged by this lane.
+-->

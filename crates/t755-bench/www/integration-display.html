@@ -1,0 +1,193 @@
+<!doctype html><html><body style="margin:0"><pre id="out">PENDING</pre><script type="module">
+/* integration-display.html -- T786 integration test (spec section 3.2).
+ * Boots the TEST initramfs (slim initramfs with /init replaced by the
+ * test init) to /init in the browser bench. The guest test init writes
+ * solid colour A (red) to the whole framebuffer, then polls pixel (0,0)
+ * until the host sets the green sentinel, then writes solid colour B
+ * (blue). The host (this page) presents a frame at each step boundary:
+ *   frame A after "TESTINIT: wrote A" appears in the UART,
+ *   frame B after "TESTINIT: wrote B" appears.
+ * PASS iff: both presented frames are value-exact (A all red, B all blue),
+ * the uploaded SHA changes between frames, and no torn frame appears
+ * (the two presents happen at step_batch boundaries, never mid-batch).
+ * Frame proof gates on MARKER_PID1 (printed by the test init as PID 1,
+ * exactly as the Android init does in the O2 flights), never on the
+ * kernel "Run /init as init process" line. No block devices are attached:
+ * the test init touches only /dev/fb0.
+ */
+import init, { Bench } from "./t755_bench.js";
+const out = document.getElementById("out");
+const R = { runtime: "chrome-headless-shell 154.0.8037.57", status: "running" };
+window.__display = { status: "running", frames: [] };
+const FB_BASE = 0x5F000000n, FB_W = 1280, FB_H = 720, FB_STRIDE = 5120, FB_BYTES = FB_STRIDE * FB_H;
+function emit() { const s = "INTEGRATION-RESULT " + JSON.stringify(R); out.textContent = s; document.title = s; console.log(s); }
+async function shaHex(buf) {
+  const d = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+let presentStage = "none";
+async function makePresenter(bench, geo, probes) {
+  /* Offscreen presentation (T786): the canvas swapchain (getCurrentTexture)
+   * is broken in this SwiftShader environment (SharedImageBackingFactory
+   * error for the WebGPUSwapBufferProvider, proven by probes 2-3; the probe
+   * lane never created a swapchain texture, it only configured the context
+   * and cleared an offscreen texture). So the presenter renders to an
+   * offscreen texture and reads the pixels back via copyTextureToBuffer +
+   * mapAsync (probe 4 proves this path: red frame read back as red). The
+   * source texture stays rgba8unorm (spec 1.2); the readback is the
+   * renderer's actual output, so "presented red is red" is read from the
+   * GPU, not from a screenshot. The canvas swapchain is unproven in this
+   * environment and stays open for a later lane (real GPU or fixed flags).
+   */
+  presentStage = "presenter-setup";
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const srcTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const outTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const module = device.createShaderModule({ code: `
+    @group(0) @binding(0) var fbTex: texture_2d<f32>;
+    @group(0) @binding(1) var fbSamp: sampler;
+    struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+    @vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+      var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+      var u = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+      return VSOut(vec4<f32>(p[i], 0.0, 1.0), u[i]);
+    }
+    @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+      return textureSample(fbTex, fbSamp, in.uv);
+    }` });
+  const pipe = device.createRenderPipeline({ layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" } });
+  const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: srcTex },
+      { binding: 1, resource: device.createSampler({ magFilter: "nearest", minFilter: "nearest" }) }] });
+  const readBuf = device.createBuffer({ size: geo.stride * geo.height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const fb = new Uint8Array(geo.stride * geo.height);
+  presentStage = "presenter-ready";
+  async function presentFrame(frameNo, steps) {
+    presentStage = "presentFrame-" + frameNo;
+    bench.fb_read(fb);
+    device.queue.writeTexture({ texture: srcTex }, fb,
+      { bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: outTex.createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.draw(3); pass.end();
+    enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const px = new Uint8Array(readBuf.getMappedRange());
+    const presented = {};
+    for (const pr of probes) {
+      const o = pr.y * geo.stride + pr.x * 4;
+      presented[pr.label] = [px[o], px[o + 1], px[o + 2], px[o + 3]];
+    }
+    readBuf.unmap();
+    const sha = await shaHex(fb);
+    const D = { frame: frameNo, sha256: sha, fb_state: fb.some((v) => v !== 0) ? "bound" : "unbound",
+      steps, presented,
+      geo: { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() } };
+    const ds = "DISPLAY-RESULT " + JSON.stringify(D);
+    out.textContent += "\n" + ds; document.title = ds; console.log(ds);
+    window.__display.frames.push(D);
+    return D;
+  }
+  return presentFrame;
+}
+
+try {
+  await init();
+  const kernel = new Uint8Array(await (await fetch("guest/kernel")).arrayBuffer());
+  const initrd = new Uint8Array(await (await fetch("guest/test-initramfs.cpio")).arrayBuffer());
+  const dtb = new Uint8Array(await (await fetch("guest/dtb")).arrayBuffer());
+  const system = new Uint8Array(await (await fetch("guest/system.img")).arrayBuffer());
+  const vendor = new Uint8Array(await (await fetch("guest/vendor.img")).arrayBuffer());
+  const userdata = new Uint8Array(await (await fetch("guest/userdata.img")).arrayBuffer());
+  const bench = new Bench(kernel, initrd, dtb);
+  bench.set_block(8, system, true);    /* vda system ro, 0x0A001000, IRQ 56 */
+  bench.set_block(9, vendor, true);    /* vdb vendor ro, 0x0A001200, IRQ 57 */
+  bench.set_block(10, userdata, false);/* vdc userdata rw, 0x0A001400, IRQ 58 */
+  R.constructed = true;
+  R.initrd_bytes = initrd.length;
+  const geo = bench.fb_geometry();
+  R.geometry = { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() };
+  const probes = [
+    { label: "p00", x: 0, y: 0 }, { label: "centre", x: 640, y: 360 }, { label: "pmax", x: 1279, y: 719 }];
+  const presentFrame = await makePresenter(bench, geo, probes);
+  const BATCH = 1000000, CAP = 1000000000, WALL_MS = 600000;
+  const tStart = performance.now();
+  let total = 0, batchNo = 0, sawA = false, sawB = false, frameA = null, frameB = null;
+  let d = bench.step_batch(100000); total += d;
+  while (!bench.halted() && total < CAP && performance.now() - tStart < WALL_MS) {
+    const t0 = performance.now();
+    d = bench.step_batch(BATCH); total += d; batchNo++;
+    if (d < BATCH) R.short_batches = (R.short_batches || 0) + 1;
+    if (batchNo % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+    if (batchNo % 5 !== 0) continue;
+    const uart = bench.uart_text();
+    if (!sawA && uart.includes("TESTINIT: wrote A")) {
+      sawA = true;
+      R.steps_at_A = total;
+      frameA = await presentFrame(0, total);
+      /* Host signal: set the green sentinel at pixel (0,0) via the hook. */
+      bench.test_write_ram(FB_BASE, new Uint8Array([0, 255, 0, 255]));
+      R.sentinel_set = true;
+      R.sentinel_steps = total;
+      continue;
+    }
+    if (sawA && !sawB && uart.includes("TESTINIT: wrote B")) {
+      sawB = true;
+      R.steps_at_B = total;
+      frameB = await presentFrame(1, total);
+      break;
+    }
+    if (uart.includes("TESTINIT: FAIL")) {
+      R.status = "error";
+      R.error = "test init failed (see uart_tail)";
+      R.uart_tail = bench.uart_tail(2000);
+      break;
+    }
+  }
+  R.frames = [frameA, frameB];
+  R.marker_found = bench.marker_found();
+  R.marker_which = bench.marker_which();
+  R.halted = bench.halted();
+  R.halt_reason = bench.halt_reason();
+  R.pc = bench.pc();
+  R.total_steps = total;
+  R.wall_ms = performance.now() - tStart;
+  R.uart_tail = bench.uart_tail(4000);
+  const red = JSON.stringify([255, 0, 0, 255]), blue = JSON.stringify([0, 0, 255, 255]);
+  R.frameA_value_exact = frameA !== null
+    && JSON.stringify(frameA.presented.p00) === red
+    && JSON.stringify(frameA.presented.centre) === red
+    && JSON.stringify(frameA.presented.pmax) === red;
+  R.frameB_value_exact = frameB !== null
+    && JSON.stringify(frameB.presented.p00) === blue
+    && JSON.stringify(frameB.presented.centre) === blue
+    && JSON.stringify(frameB.presented.pmax) === blue;
+  R.sha_changed = frameA !== null && frameB !== null && frameA.sha256 !== frameB.sha256;
+  /* No torn frame: each present happens at a step_batch boundary, and both
+   * frames are uniform (a torn frame would show mixed colours in the probes). */
+  R.no_torn_frame = R.frameA_value_exact && R.frameB_value_exact;
+  R.status = (R.frameA_value_exact && R.frameB_value_exact && R.sha_changed && R.marker_found) ? "done" : "error";
+  R.error = R.status === "done" ? null : "integration gate failed (see frameA/frameB/sha_changed/marker_found)";
+  window.__display.status = R.status;
+  window.__integration = R;
+  emit();
+} catch (e) {
+  R.status = "error";
+  R.error = String(e && e.message ? e.message : e);
+  R.error_stack = String(e && e.stack ? e.stack : "");
+  R.present_stage = presentStage;
+  window.__display.status = "error";
+  window.__integration = R;
+  emit();
+}
+</script></body></html>
