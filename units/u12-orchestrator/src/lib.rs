@@ -18287,7 +18287,7 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].regs[17], 0x1111_1111_1111_1111);
         assert_eq!(o.machine().cpu[0].regs[16], 0x2222_2222_2222_2222);
-        assert_eq!(o.exclusive, Some((0x400FF8, 16)));
+        assert_eq!(o.exclusive, None); // cleared on exception entry (T792)
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
@@ -18382,8 +18382,11 @@ mod tests {
         // within-element straddle): `ldxp` at 0x400FF8 arms the
         // monitor; `stxp w17, x2, x3, [x4]` is then stepped with
         // x4=0x400FFC (unaligned). The fix faults before the monitor
-        // comparison, so nothing is written, Ws is untouched, and the
-        // monitor survives the faulted instruction.
+        // comparison, so nothing is written and Ws is untouched.
+        // T792 group 3: the alignment fault enters an exception,
+        // and exception entry clears the exclusive monitor, so
+        // the monitor does NOT survive (previous expectation
+        // encoded the missing-clear bug).
         let mut o = b6_mmu_on_orchestrator();
         b6_write_words_pa(&mut o, RAM_BASE + 0x100000, &[0xC87F_4091, 0xC831_0C82]);
         o.machine_mut().cpu[0].regs[4] = 0x400FF8;

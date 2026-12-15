@@ -417,7 +417,7 @@ fn t768_ld_st_reg_offset() {
     orch.machine.cpu[0].regs[10] = DATA;
     orch.machine.cpu[0].regs[5] = 0xFFFF_FFFF_0000_0002; // W5 = 2 (UXTW)
     write_mem(&mut orch, DATA + 16, &0x0123_4567_89AB_CDEFu64.to_le_bytes());
-    step1(&mut orch, 0xF865_5149); // LDR x9, [x10, w5, UXTW #3]
+    step1(&mut orch, 0xF865_5949); // LDR x9, [x10, w5, UXTW #3] (T792: was 0xF865_5149, bits[11:10]=00 not 10; assembler-verified f8655949. The old word is in LSE-atomic space and is now claimed by the LDSMIN executor.)
     assert_eq!(orch.machine.cpu[0].regs[9], 0x0123_4567_89AB_CDEF);
     let mut orch = fresh();
     orch.machine.cpu[0].regs[0] = DATA;
