@@ -927,6 +927,30 @@ mod tests {
         assert_eq!(s.load(SysReg::CntvTvalEl0), 5_000);
     }
 
+
+    #[test]
+    fn t792_5_tval_sign_extends() {
+        // T792: CNTP_TVAL_EL0/CNTV_TVAL_EL0 are signed 32-bit.
+        // Writing 0xFFFF_FFFF (-1) must set CVAL = counter - 1
+        // (fire immediately), not counter + 4,294,967,295.
+        let mut s = SysRegs::default();
+        s.cntpct_el0 = 1_000_000;
+        s.store(SysReg::CntpTvalEl0, 0xFFFF_FFFF);
+        assert_eq!(s.load(SysReg::CntpCvalEl0), 999_999);
+        // Read sign-extends: TVAL = -1 reads as 0xFFFF_FFFF_FFFF_FFFF.
+        assert_eq!(s.load(SysReg::CntpTvalEl0), 0xFFFF_FFFF_FFFF_FFFF);
+        // Positive write still works.
+        s.store(SysReg::CntpTvalEl0, 500);
+        assert_eq!(s.load(SysReg::CntpCvalEl0), 1_000_500);
+        assert_eq!(s.load(SysReg::CntpTvalEl0), 500);
+        // Virtual twin.
+        s.cntvoff_el2 = 50;
+        s.cntpct_el0 = 1_000;
+        s.store(SysReg::CntvTvalEl0, 0xFFFF_FFFF);
+        assert_eq!(s.load(SysReg::CntvCvalEl0), 949);
+        assert_eq!(s.load(SysReg::CntvTvalEl0), 0xFFFF_FFFF_FFFF_FFFF);
+    }
+
     #[test]
     fn p3_gic_defaults_are_boot_sane() {
         // P3 slice A: SRE=1 so the kernel takes the sysreg GIC path;
