@@ -26,7 +26,10 @@
 //! Boot protocol mirrors units/u12-orchestrator/src/bin/run_kernel.rs
 //! EXACTLY (1c684ee): kernel at RAM_BASE+0x80000 (TEXT_OFFSET), pc =
 //! RAM_BASE+0x80000, sp=0, regs[4]=entry, pstate=0x4000_0005 (EL1h, Z),
-//! initrd at 0x4800_0000, DTB at 0x4820_0000, x0=DTB. Raw DTB used as-is
+//! initrd at 0x4800_0000, DTB at 0x4B40_0000 (T790: matches run_kernel
+//! DTB_LOAD_ADDR; the old 0x4820_0000 sat inside the real 52,936,008 B
+//! initramfs, which ends at 0x4B27BD48, so the DTB overwrote CPIO bytes),
+//! x0=DTB. Raw DTB used as-is
 //! (t741-modified is 2049 B >= 2000, so the QEMU-runtime-DTB swap in
 //! run_kernel.rs does not trigger). guest_quirks OFF (native default).
 //! Markers scanned: the native runner's PID-1 markers ONLY
@@ -46,7 +49,10 @@ use wasm_bindgen::prelude::*;
 
 pub const TEXT_OFFSET: u64 = 0x80000;
 pub const INITRD_LOAD_PA: u64 = 0x4800_0000;
-pub const DTB_LOAD_PA: u64 = 0x4820_0000;
+/// T790: 0x4B40_0000, clear of the real initramfs end (0x4B27BD48 for
+/// the 52,936,008 B image at INITRD_LOAD_PA). Was 0x4820_0000, inside
+/// the initramfs: the DTB copy overwrote CPIO bytes.
+pub const DTB_LOAD_PA: u64 = 0x4B40_0000;
 pub const MARKER_PID1: &[u8] = b"[PATHN-TRACK-B] ARM64 STATIC /INIT LAUNCHED (PID 1)";
 pub const MARKER_M3: &[u8] = b"M3-PID1 ";
 
@@ -337,6 +343,13 @@ impl Bench {
             return Err(JsValue::from_str("kernel does not fit in RAM"));
         }
         ram[k_off..k_off + kernel.len()].copy_from_slice(kernel);
+        // T790: initrd must not run into the DTB window.
+        assert!(
+            INITRD_LOAD_PA + initrd.len() as u64 <= DTB_LOAD_PA,
+            "initrd end {:#x} overlaps DTB_LOAD_PA {:#x}",
+            INITRD_LOAD_PA + initrd.len() as u64,
+            DTB_LOAD_PA
+        );
         let i_off = (INITRD_LOAD_PA - RAM_BASE) as usize;
         if i_off + initrd.len() > ram.len() {
             return Err(JsValue::from_str("initrd does not fit in RAM"));
@@ -370,8 +383,10 @@ impl Bench {
     /// Mirrors run_kernel.rs --blk attach (orch.blks.push(dev)).
     /// Slots: 8 system ro (0x0A001000, IRQ 56), 9 vendor ro
     /// (0x0A001200, IRQ 57), 10 userdata rw (0x0A001400, IRQ 58).
-    pub fn set_block(&mut self, slot: u32, data: &[u8], read_only: bool) {
-        let dev = VirtioBlk::new_mem(slot_base(slot), slot_irq(slot), data.to_vec(), read_only);
+    pub fn set_block(&mut self, slot: u32, data: Vec<u8>, read_only: bool) {
+        // T790: data arrives owned (wasm-bindgen copied the JS Uint8Array
+        // into wasm memory once); move it, no second to_vec() copy.
+        let dev = VirtioBlk::new_mem(slot_base(slot), slot_irq(slot), data, read_only);
         self.orch.blks.push(dev);
     }
 
@@ -479,16 +494,17 @@ impl Bench {
     }
 
     /// Step up to n vCPU steps. Returns steps actually executed in this call.
-    /// Stops early on Halted / WfiYield / marker (mirrors run_kernel.rs:
-    /// first WFI ends the run — the timer IRQ path is the emulator's job,
-    /// not the harness's to paper over).
+    /// Stops early on Halted / WfiYield / marker. T790: a WfiYield only
+    /// ends this batch (yield); it must NOT latch halt_reason, or halted()
+    /// stays true forever and the JS loop can never resume after WFI.
+    /// Only a real Halted outcome latches halt_reason.
     pub fn step_batch(&mut self, n: u32) -> u32 {
         let mut done: u32 = 0;
         for _ in 0..n {
             match self.orch.step_vcpu() {
                 StepOutcome::Continue => { done += 1; }
-                StepOutcome::WfiYield { addr } => {
-                    self.halt_reason = format!("WfiYield@{addr:#x}");
+                StepOutcome::WfiYield { addr: _ } => {
+                    // Yield only: do not poison halted() (T790).
                     break;
                 }
                 StepOutcome::Halted(reason) => {
