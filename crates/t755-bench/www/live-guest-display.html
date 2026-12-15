@@ -1,0 +1,305 @@
+<!doctype html><html><body style="margin:0"><pre id="out">PENDING</pre><script type="module">
+/* live-guest-display.html -- T793 whole-image attach leg (adapted T787 page) (spec section 3.3).
+ * Full Android boot (T782 lineage) to boot_completed in the browser bench
+ * with display enabled, 10 Hz offscreen readback.
+ * PASS iff: (a) fb_state reaches "bound" and stays there; (b) presented
+ * frames are non-zero and change across reads >=10 s apart; (c) at a chosen
+ * step boundary, the presented frame's SHA equals a host-side fb_read of
+ * the same RAM region at the same boundary; (d) the frame is NOT a solid
+ * colour: distinct pixel count above the lane-chosen threshold (256).
+ * Launcher3 starting is NOT required for PASS; its presence/absence is
+ * recorded from the presented frame content (no logcat on kmsg).
+ * The canvas swapchain is NOT attempted here (ENV-SWAPCHAIN wall: the
+ * offscreen path is the proven presentation path in this environment).
+ * Boot gates (defined BEFORE the flight from the native b13-fwd UART,
+ * t782/step4-runs/t782-step4-b13-fwd/uart.log, 40,342 bytes):
+ *   /init start (guest-origin, real init): "init: init first stage started!"
+ *   mounts: "EXT4-fs (vda/vdb/vdc): mounted filesystem"
+ *   init progressing: "init: init second stage started!" +
+ *     "init: processing action (...)" lines.
+ *   boot_completed: "init: processing action (sys.boot_completed=1)"
+ *     (trigger exists at /system/etc/init/hw/init.rc:1224, verified by
+ *     debugfs read of the repacked image).
+ * MARKER_PID1 / BLOCK-MOUNT-PASS do NOT apply with the real init: the
+ * PATHN marker and BLOCK-MOUNT-PASS are printed by the TEST inits only
+ * (6.6 KB static cpio / slim-initramfs mount-test init); the native
+ * b13-fwd UART carries neither line, and the real Android init prints
+ * neither. marker_found() is therefore expected false for the whole
+ * flight; it is NOT a boot gate here. The kernel "Run /init as init
+ * process" line is never used as a gate either.
+ * Boot inputs (corrected from raw sources; the brief's simplified list
+ * names the native O2-measurement config, not a display boot):
+ *   kernel t720-Image (SHA prefix 70d3859d), system t778/repacked-c.img
+ *   (SHA-256 0b68d28f), vendor fe0bc359 (134,217,728 B), userdata 09aa3921
+ *   pristine (536,870,912 B, staged as a copy), initramfs = the STRIPPED
+ *   initramfs (52,936,008 B, the real Android init -- the brief's 7ac9babb
+ *   is a test-only static init that loops after printing markers, and
+ *   slim-initramfs is a mount-test init that never execs the real init;
+ *   both would fail the boot by construction), dtb =
+ *   t781-modified-fstab-suffix.dtb (3,031 B: framebuffer node + 3 virtio
+ *   slots + /firmware/android/fstab the real init needs).
+ * The display page must NOT break on a short step_batch return (T786
+ * lesson: a short return means the guest idles in WFI, not that it
+ * stopped). Short returns are counted, never a stop condition.
+ * Construction is the whole-image probe: the full 2 GiB system image is
+ * fetched as one ArrayBuffer and copied into wasm memory by set_block
+ * (data.to_vec()). JS arrays are nulled after each set_block so peak JS
+ * heap stays near one image (~2.14 GiB), not all images at once. If
+ * construction OOMs, the catch below records it as an honest FAIL.
+ */
+import init, { Bench } from "./t755_bench.js";
+const out = document.getElementById("out");
+const R = { runtime: "chrome-headless-shell 154.0.8037.57", status: "running" };
+window.__display = { status: "running", frames: [] };
+window.__liveguest = R;
+const FB_BASE = 0x5F000000n, FB_W = 1280, FB_H = 720, FB_STRIDE = 5120, FB_BYTES = FB_STRIDE * FB_H;
+const DISTINCT_THRESHOLD = 256;
+function emit() { const s = "LIVEGUEST-RESULT " + JSON.stringify(R); out.textContent = s; document.title = s; console.log(s); }
+async function shaHex(buf) {
+  const d = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+let presentStage = "none";
+async function makePresenter(bench, geo, probes) {
+  /* Offscreen presentation (T786-proven, probe 4 path): render to an
+   * offscreen rgba8unorm texture, read back via copyTextureToBuffer +
+   * mapAsync. No canvas swapchain (ENV-SWAPCHAIN wall). */
+  presentStage = "presenter-setup";
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const srcTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const outTex = device.createTexture({ size: [geo.width, geo.height], format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const module = device.createShaderModule({ code: `
+    @group(0) @binding(0) var fbTex: texture_2d<f32>;
+    @group(0) @binding(1) var fbSamp: sampler;
+    struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+    @vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+      var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+      var u = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+      return VSOut(vec4<f32>(p[i], 0.0, 1.0), u[i]);
+    }
+    @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+      return textureSample(fbTex, fbSamp, in.uv);
+    }` });
+  const pipe = device.createRenderPipeline({ layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" } });
+  const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: srcTex },
+      { binding: 1, resource: device.createSampler({ magFilter: "nearest", minFilter: "nearest" }) }] });
+  const readBuf = device.createBuffer({ size: geo.stride * geo.height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const fb = new Uint8Array(geo.stride * geo.height);
+  presentStage = "presenter-ready";
+  async function presentFrame(frameNo, steps, scanDistinct) {
+    const tP0 = performance.now();
+    presentStage = "presentFrame-" + frameNo;
+    bench.fb_read(fb);
+    const shaRam = await shaHex(fb);
+    device.queue.writeTexture({ texture: srcTex }, fb,
+      { bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: outTex.createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.draw(3); pass.end();
+    enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: geo.stride }, { width: geo.width, height: geo.height });
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const px = new Uint8Array(readBuf.getMappedRange());
+    const presented = {};
+    for (const pr of probes) {
+      const o = pr.y * geo.stride + pr.x * 4;
+      presented[pr.label] = [px[o], px[o + 1], px[o + 2], px[o + 3]];
+    }
+    const shaPresented = await shaHex(px);
+    let distinct = null;
+    if (scanDistinct) {
+      const seen = new Set();
+      const v = new Uint32Array(px.buffer, px.byteOffset, px.length / 4);
+      for (let i = 0; i < v.length; i++) seen.add(v[i]);
+      distinct = seen.size;
+    }
+    readBuf.unmap();
+    const nonzero = fb.some((v) => v !== 0);
+    const D = { frame: frameNo, sha_ram: shaRam, sha_presented: shaPresented,
+      sha_match: shaRam === shaPresented, distinct, fb_state: nonzero ? "bound" : "unbound",
+      steps, presented, present_ms: performance.now() - tP0,
+      geo: { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() } };
+    return D;
+  }
+  return presentFrame;
+}
+
+const EXPECTED = { kernel: 20396544, initrd: 52936008, dtb: 3031, system: 2059816960, vendor: 134217728, userdata: 536870912 };
+R.expected_bytes = EXPECTED;
+R.fetch_bytes = {};
+async function fetchChecked(name, url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error("fetch " + name + " HTTP " + resp.status);
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  R.fetch_bytes[name] = buf.length;
+  console.log("FETCH " + name + " bytes=" + buf.length + " expected=" + EXPECTED[name]);
+  if (buf.length !== EXPECTED[name]) throw new Error("byte count mismatch " + name + ": " + buf.length + " != " + EXPECTED[name]);
+  return buf;
+}
+try {
+  await init();
+  let kernel = await fetchChecked("kernel", "guest/kernel");
+  let initrd = await fetchChecked("initrd", "guest/initramfs.cpio");
+  let dtb = await fetchChecked("dtb", "guest/dtb");
+  const bench = new Bench(kernel, initrd, dtb);
+  kernel = null; initrd = null; dtb = null;
+  let system = await fetchChecked("system", "guest/system.img");
+  bench.set_block(8, system, true);    /* vda system ro, 0x0A001000, IRQ 56 */
+  system = null;
+  let vendor = await fetchChecked("vendor", "guest/vendor.img");
+  bench.set_block(9, vendor, true);    /* vdb vendor ro, 0x0A001200, IRQ 57 */
+  vendor = null;
+  let userdata = await fetchChecked("userdata", "guest/userdata.img");
+  bench.set_block(10, userdata, false);/* vdc userdata rw, 0x0A001400, IRQ 58 */
+  userdata = null;
+  R.constructed = true;
+  const geo = bench.fb_geometry();
+  R.geometry = { base: Number(geo.base), width: geo.width, height: geo.height, stride: geo.stride, format: bench.fb_format() };
+  const probes = [
+    { label: "p00", x: 0, y: 0 }, { label: "centre", x: 640, y: 360 }, { label: "pmax", x: 1279, y: 719 }];
+  const presentFrame = await makePresenter(bench, geo, probes);
+  const BATCH = 1000000, CAP = 25000000000, WALL_MS = 85 * 60 * 1000;
+  const tStart = performance.now();
+  let total = 0, batchNo = 0, shortBatches = 0;
+  let firstStage = null, secondStage = null;
+  let ext4 = { vda: null, vdb: null, vdc: null };
+  let bootCompleted = null, bootCompletedLine = null;
+  let firstBound = null, boundStays = true, lastState = "unbound";
+  let presents = 0, presentMsTotal = 0, presentMsMax = 0, lastPresentWall = 0;
+  let proof1 = null, proof2 = null, proofReread = null;
+  let tickSamples = [];
+  let lastHeartbeat = 0, lastSampleWall = 0, lastScanWall = -10000, proof1Wall = null;
+  function noteTail(tail, nowWall) {
+    if (!firstStage && tail.includes("init first stage started!"))
+      firstStage = { steps: total, wall_ms: Math.round(nowWall) };
+    if (!secondStage && tail.includes("init second stage started!"))
+      secondStage = { steps: total, wall_ms: Math.round(nowWall) };
+    for (const dev of ["vda", "vdb", "vdc"]) {
+      if (!ext4[dev] && tail.includes("EXT4-fs (" + dev + "): mounted filesystem"))
+        ext4[dev] = { steps: total, wall_ms: Math.round(nowWall) };
+    }
+    if (!bootCompleted && tail.includes("processing action (sys.boot_completed=1)")) {
+      const line = tail.split("\n").find((l) => l.includes("processing action (sys.boot_completed=1)")) || "";
+      bootCompleted = { steps: total, wall_ms: Math.round(nowWall) };
+      bootCompletedLine = line.trim();
+    }
+  }
+  while (!bench.halted() && total < CAP && performance.now() - tStart < WALL_MS) {
+    const d = bench.step_batch(BATCH); total += d; batchNo++;
+    if (d < BATCH) shortBatches++;
+    if (batchNo % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+    const nowWall = performance.now() - tStart;
+    /* 10 Hz tick: present when >=100 ms wall since the last present. */
+    if (nowWall - lastPresentWall >= 100) {
+      const scan = (!proof1 && nowWall - lastScanWall >= 5000);
+      if (scan) lastScanWall = nowWall;
+      const pf = await presentFrame(presents, total, scan);
+      presents++;
+      presentMsTotal += pf.present_ms;
+      presentMsMax = Math.max(presentMsMax, pf.present_ms);
+      lastPresentWall = performance.now() - tStart;
+      if (pf.fb_state === "bound") {
+        if (!firstBound) {
+          firstBound = { steps: total, wall_ms: Math.round(nowWall), frame: pf.frame, sha_presented: pf.sha_presented };
+          window.__display.frames.push({ frame: "first-bound", sha_ram: pf.sha_ram, sha_presented: pf.sha_presented, fb_state: pf.fb_state, steps: total, presented: pf.presented });
+        }
+      } else if (lastState === "bound") {
+        boundStays = false;
+      }
+      if (!proof1 && pf.fb_state === "bound" && pf.distinct !== null && pf.distinct > DISTINCT_THRESHOLD) {
+        proof1 = pf; proof1Wall = nowWall;
+        window.__display.frames.push(proof1);
+        const fb2 = new Uint8Array(FB_BYTES);
+        bench.fb_read(fb2);
+        const sha2 = await shaHex(fb2);
+        proofReread = { sha_ram_reread: sha2, match_proof1_ram: sha2 === proof1.sha_ram };
+        R.proof1_steps = total;
+        console.log("PROOF1 steps=" + total + " distinct=" + pf.distinct + " sha=" + pf.sha_presented.slice(0,8));
+      }
+      lastState = pf.fb_state;
+      if (nowWall - lastSampleWall >= 30000) {
+        tickSamples.push({ wall_ms: Math.round(nowWall), steps: total, sha_presented: pf.sha_presented.slice(0, 8), fb_state: pf.fb_state });
+        if (tickSamples.length > 40) tickSamples.shift();
+        lastSampleWall = nowWall;
+      }
+    }
+    if (batchNo % 5 !== 0) continue;
+    const tail = bench.uart_tail(16000);
+    noteTail(tail, nowWall);
+    if (proof1 && !proof2 && nowWall >= proof1Wall + 10000) {
+      proof2 = await presentFrame("proof-2", total, true);
+      window.__display.frames.push(proof2);
+      console.log("PROOF2 steps=" + total + " distinct=" + proof2.distinct + " sha=" + proof2.sha_presented.slice(0,8));
+      break;
+    }
+    if (nowWall - lastHeartbeat >= 60000) {
+      console.log("HEARTBEAT t=" + Math.round(nowWall / 1000) + "s steps=" + total +
+        " presents=" + presents + " boot_completed=" + (bootCompleted ? "yes" : "no") +
+        " fb=" + lastState + " short=" + shortBatches);
+      lastHeartbeat = nowWall;
+    }
+  }
+  R.first_stage = firstStage;
+  R.second_stage = secondStage;
+  R.ext4_mounts = ext4;
+  R.boot_completed = bootCompleted;
+  R.boot_completed_line = bootCompletedLine;
+  R.first_bound = firstBound;
+  R.fb_stays_bound = boundStays && firstBound !== null;
+  R.proof1 = proof1;
+  R.proof_reread = proofReread;
+  R.proof2 = proof2;
+  R.distinct_threshold = DISTINCT_THRESHOLD;
+  R.tick_samples = tickSamples;
+  R.presents = presents;
+  R.present_ms_total = Math.round(presentMsTotal);
+  R.present_ms_mean = presents ? +(presentMsTotal / presents).toFixed(2) : 0;
+  R.present_ms_max = Math.round(presentMsMax);
+  R.present_overhead_frac = +((presentMsTotal / Math.max(1, performance.now() - tStart))).toFixed(4);
+  R.short_batches = shortBatches;
+  R.marker_found = bench.marker_found();
+  R.marker_which = bench.marker_which();
+  R.halted = bench.halted();
+  R.halt_reason = bench.halt_reason();
+  R.pc = bench.pc();
+  R.total_steps = total;
+  R.wall_ms = Math.round(performance.now() - tStart);
+  R.mips = +(total / ((performance.now() - tStart) / 1000) / 1e6).toFixed(4);
+  const uartFull = bench.uart_text();
+  R.uart_len = uartFull.length;
+  R.uart_tail = uartFull.slice(-4000);
+  const a = firstBound !== null && R.fb_stays_bound;
+  const b = proof1 !== null && proof2 !== null &&
+    proof1.sha_presented !== proof2.sha_presented &&
+    proof1.fb_state === "bound" && proof2.fb_state === "bound";
+  const c = proof1 !== null && proof1.sha_match && proofReread !== null && proofReread.match_proof1_ram;
+  const dd = proof1 !== null && proof1.distinct !== null && proof1.distinct > DISTINCT_THRESHOLD;
+  R.criteria = { a_fb_bound_stays: a, b_frames_change: b, c_presented_eq_ram: c, d_not_solid: dd };
+  R.launcher3 = proof1 !== null
+    ? "frame content only (no logcat on kmsg): distinct=" + proof1.distinct + ", see proof-frame PNG"
+    : "not reached (no proof frame)";
+  R.status = (a && b && c && dd) ? "done" : "error";
+  R.error = R.status === "done" ? null :
+    ("live-guest gate failed: boot_completed_recorded=" + (bootCompleted !== null) +
+     " a=" + a + " b=" + b + " c=" + c + " d=" + dd);
+  window.__display.status = R.status;
+  emit();
+} catch (e) {
+  R.status = "error";
+  R.error = String(e && e.message ? e.message : e);
+  R.error_stack = String(e && e.stack ? e.stack : "");
+  R.present_stage = presentStage;
+  window.__display.status = "error";
+  emit();
+}
+</script></body></html>
