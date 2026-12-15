@@ -3951,7 +3951,13 @@ fn t768_classify(word: u32) -> usize {
         // lduminb w0, w1, [x2] = 0x38207041,
         // stumax x1, [x2] = 0xf821605f. Other LSE ops (LDADD etc.)
         // keep their existing U2 honest trap / SWP lift.
+        // bit21 == 1 is fixed for LSE atomics and separates them
+        // from load/store unscaled immediate (STUR/LDUR share
+        // bits[29:24]==111000 and bits[11:10]==00, bit21=0);
+        // without it the kernel's stur w19, [x29, #-28]
+        // (0xb81e43b3) was claimed as LDSMAX and boot died.
         if (word >> 24) & 0x3F == 0b111000
+            && (word >> 21) & 1 == 1
             && (word >> 15) & 1 == 0
             && (word >> 10) & 0x3 == 0
             && ((word >> 12) & 0x7) >= 0b100
@@ -19441,6 +19447,23 @@ mod tests {
             u64::from_le_bytes(o.machine().ram[s..s + 8].try_into().unwrap()),
             5
         );
+        // Guard: STUR/LDUR (unscaled immediate, bit21=0) must not
+        // be claimed by the LSE arm. stur w19, [x29, #-28] =
+        // 0xb81e43b3 (kernel word that exposed the missing
+        // bit21 guard); ldur w20, [x29, #-28] = 0xb85e43b4.
+        let mut o = sp_test_orchestrator(pc, sp, 0xb81e_43b3);
+        o.machine_mut().cpu[0].regs[29] = addr + 28;
+        o.machine_mut().cpu[0].regs[19] = 0xDEAD_BEEF;
+        t781b_step(&mut o);
+        assert_eq!(
+            u32::from_le_bytes(o.machine().ram[s..s + 4].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        let mut o = sp_test_orchestrator(pc, sp, 0xb85e_43b4);
+        o.machine_mut().cpu[0].regs[29] = addr + 28;
+        o.machine_mut().ram[s..s + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        t781b_step(&mut o);
+        assert_eq!(o.machine().cpu[0].regs[20], 0x1234_5678);
     }
 
 }
