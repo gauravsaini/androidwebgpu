@@ -2452,6 +2452,8 @@ fn t768_classify(word: u32) -> usize {
         // 1101 0110 100 11111 0000 00 11111 00000 (0xD69F03E0)
         // Restores PC from ELR_EL1 and PSTATE from SPSR_EL1.
         if word == 0xD69F_03E0 {
+            // T792 group 3: ERET clears the exclusive monitor.
+            self.exclusive = None;
             let elr = self.machine.cpu[0].sysregs.elr_el1;
             let spsr = self.machine.cpu[0].sysregs.spsr_el1;
             let source_mode = self.machine.cpu[0].pstate & 0x1F;
@@ -2492,13 +2494,11 @@ fn t768_classify(word: u32) -> usize {
             let rn = ((word >> 5) & 0x1F) as usize;
             let rd = (word & 0x1F) as usize;
             let imm = (imm12 as u64) << (if sh == 1 { 12 } else { 0 });
-            // Rn=31 means SP for ADD/SUB (S=0), XZR for ADDS/SUBS/CMP/CMN (S=1).
+            // Rn=31 means SP in the immediate form for BOTH S=0
+            // and S=1 (CMP/CMN SP, #imm); Rd=31 is SP only when
+            // S=0, XZR when S=1 (T792 group 1).
             let rn_val = if rn == 31 {
-                if s == 1 {
-                    0
-                } else {
-                    self.machine.cpu[0].sp
-                }
+                self.machine.cpu[0].sp
             } else {
                 self.machine.cpu[0].regs[rn]
             };
@@ -2592,7 +2592,8 @@ fn t768_classify(word: u32) -> usize {
                 let imm6 = ((word >> 10) & 0x3F) as u8;
                 let rn = ((word >> 5) & 0x1F) as usize;
                 let rd = (word & 0x1F) as usize;
-                // Rn=31: SP for S=0 (ADD/SUB), XZR for S=1 (ADDS/SUBS/CMP/CMN).
+                // Shifted-register form: Rn/Rd=31 are XZR for both
+                // S values (never SP; T792 group 1 guard).
                 // Rm=31 is always XZR (zero).
                 let rm_val = if rm == 31 {
                     0
@@ -2738,13 +2739,11 @@ fn t768_classify(word: u32) -> usize {
                         }
                     };
                     let op2 = extended << imm3;
-                    // Rn=31: SP for S=0 (ADD/SUB), XZR for S=1 (ADDS/SUBS/CMP/CMN).
+                    // Rn=31 is SP in the extended form for both
+                    // S values (CMP SP, Wm, extend); Rd=31 is XZR
+                    // when S=1 (T792 group 1).
                     let rn_val = if rn == 31 {
-                        if s == 1 {
-                            0
-                        } else {
-                            self.machine.cpu[0].sp
-                        }
+                        self.machine.cpu[0].sp
                     } else {
                         self.machine.cpu[0].regs[rn]
                     };
@@ -2811,13 +2810,10 @@ fn t768_classify(word: u32) -> usize {
                         _ => (w as i32) as u32,             // SXTW (0b110)
                     };
                     let op2 = extended << imm3;
-                    // Rn=31: WSP for S=0 (ADD/SUB), WZR for S=1 (CMP/CMN).
+                    // Rn=31 is WSP in the extended form for both
+                    // S values (CMP WSP, Wm, extend) (T792 group 1).
                     let rn_val: u32 = if rn == 31 {
-                        if s == 1 {
-                            0
-                        } else {
-                            self.machine.cpu[0].sp as u32
-                        }
+                        self.machine.cpu[0].sp as u32
                     } else {
                         self.machine.cpu[0].regs[rn] as u32
                     };
@@ -3593,8 +3589,12 @@ fn t768_classify(word: u32) -> usize {
         // between LDXR and STXR does not clear the monitor here (ARM
         // requires it). Single-vCPU boot atomics never do this; the
         // monitor lives in the orchestrator, not the contract state.
+        // bit21 (o1) == 0 for the single form; CASP has o1=1 and
+        // bits[14:10]==11111 too, and was silently executed here
+        // as a halfword exclusive before T792 group 4 (arm 6c4).
         if (word >> 24) & 0x3F == 0b001000
             && (word >> 23) & 1 == 0
+            && (word >> 21) & 1 == 0
             && (word >> 10) & 0x1F == 0b11111
         {
             let size = (word >> 30) & 0x3;
@@ -3827,6 +3827,216 @@ fn t768_classify(word: u32) -> usize {
                 self.machine.cpu[0].pc = pc.wrapping_add(4);
                 return Some(Ok(()));
             }
+        }
+
+        // 6c4. CASP / CASPA / CASPL / CASPAL (T792 group 4):
+        // compare-and-swap pair. Encoding: 0 sz 001000 0 L 1 Rs o0
+        // 11111 Rn Rt -- bits[31]=0, sz=bit30 (1=X pair, 0=W pair),
+        // bits[29:24]==0b001000, bit23=0, L=bit22 (acquire),
+        // bit21=1, o0=bit15 (release), bits[14:10]==11111, Rs is
+        // even (expected pair Rs/Rs+1), Rt is even (new pair
+        // Rt/Rt+1; the +1 registers are implied, no Rt2 field). Semantics: old = [Rn] pair; if old == Rs pair
+        // then [Rn] = Rt pair; Rs pair = old either way. Acquire/
+        // release ordering is a NOP single-vCPU. Alignment fault
+        // like the exclusive pair arm. Assembler-verified:
+        // casp x0, x1, x2, x3, [x4] = 0x48207c82,
+        // casp w0, w1, w2, w3, [x4] = 0x08207c82.
+        if (word >> 31) & 1 == 0
+            && (word >> 24) & 0x3F == 0b001000
+            && (word >> 23) & 1 == 0
+            && (word >> 21) & 1 == 1
+            && (word >> 10) & 0x1F == 0b11111
+        {
+            let elem_bytes: u64 = if (word >> 30) & 1 == 1 { 8 } else { 4 };
+            let rs = ((word >> 16) & 0x1F) as usize;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rt = (word & 0x1F) as usize;
+            // Rs/Rt name even registers (pair is Rs/Rs+1, Rt/Rt+1).
+            if rs % 2 == 0 && rt % 2 == 0 {
+                let va = if rn == 31 {
+                    self.machine.cpu[0].sp
+                } else {
+                    self.machine.cpu[0].regs[rn]
+                };
+                if va % (2 * elem_bytes) != 0 {
+                    return Some(Err(self.alignment_fault(va, Access::Write)));
+                }
+                let pa0 = match self.translate_data_orch(va, Access::Write) {
+                    Ok(pa) => pa,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                let pa1 = match self.translate_data_orch(va.wrapping_add(elem_bytes), Access::Write)
+                {
+                    Ok(pa) => pa,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                let off0 = match self.ram_offset(pa0, elem_bytes) {
+                    Ok(off) => off,
+                    Err(_) => {
+                        return Some(Err(HaltReason::WasmTrap {
+                            addr: va,
+                            message: "casp outside RAM".to_string(),
+                        }))
+                    }
+                };
+                let off1 = match self.ram_offset(pa1, elem_bytes) {
+                    Ok(off) => off,
+                    Err(_) => {
+                        return Some(Err(HaltReason::WasmTrap {
+                            addr: va.wrapping_add(elem_bytes),
+                            message: "casp outside RAM".to_string(),
+                        }))
+                    }
+                };
+                let mask: u64 = if elem_bytes == 8 { u64::MAX } else { 0xFFFF_FFFF };
+                let read_elem = |ram: &[u8], off: usize| -> u64 {
+                    if elem_bytes == 8 {
+                        u64::from_le_bytes(ram[off..off + 8].try_into().unwrap())
+                    } else {
+                        u32::from_le_bytes(ram[off..off + 4].try_into().unwrap()) as u64
+                    }
+                };
+                let old0 = read_elem(&self.machine.ram, off0);
+                let old1 = read_elem(&self.machine.ram, off1);
+                let reg = |cpu: &CpuState, r: usize| -> u64 {
+                    if r == 31 {
+                        0
+                    } else {
+                        cpu.regs[r] & mask
+                    }
+                };
+                let exp0 = reg(&self.machine.cpu[0], rs);
+                let exp1 = reg(&self.machine.cpu[0], rs + 1);
+                if old0 == exp0 && old1 == exp1 {
+                    let new0 = reg(&self.machine.cpu[0], rt);
+                    let new1 = reg(&self.machine.cpu[0], rt + 1);
+                    if is_kernel_text_va(va) {
+                        self.invalidate_code_cache();
+                    }
+                    if elem_bytes == 8 {
+                        self.machine.ram[off0..off0 + 8].copy_from_slice(&new0.to_le_bytes());
+                        self.machine.ram[off1..off1 + 8].copy_from_slice(&new1.to_le_bytes());
+                    } else {
+                        self.machine.ram[off0..off0 + 4]
+                            .copy_from_slice(&(new0 as u32).to_le_bytes());
+                        self.machine.ram[off1..off1 + 4]
+                            .copy_from_slice(&(new1 as u32).to_le_bytes());
+                    }
+                }
+                if rs != 31 {
+                    self.machine.cpu[0].regs[rs] = old0;
+                }
+                if rs + 1 != 31 {
+                    self.machine.cpu[0].regs[rs + 1] = old1;
+                }
+                self.machine.cpu[0].pc = pc.wrapping_add(4);
+                return Some(Ok(()));
+            }
+        }
+
+        // 6c5. LSE atomic min/max (T792 group 4): LDSMAX/LDSMIN/
+        // LDUMAX/LDUMIN and the Rt=31 store forms STSMAX etc.
+        // Encoding: size 111000 A R Rs o3 opc Rn Rt -- size =
+        // bits[31:30] (B/H/W/X), bits[29:24]==0b111000, A=bit23,
+        // R=bit22 (acquire/release, NOP single-vCPU), Rs =
+        // bits[20:16] (operand), bit15=0, opc=bits[14:12]
+        // (100=LDSMAX, 101=LDSMIN, 110=LDUMAX, 111=LDUMIN),
+        // bits[11:10]==00. Semantics: old = [Rn]; [Rn] =
+        // min/max(old, Rs) at the access width (signed for
+        // LDSMAX/LDSMIN, unsigned for LDUMAX/LDUMIN); Rt = old
+        // zero-extended (Rt=31 discards, the ST* alias).
+        // Assembler-verified: ldsmax x0, x1, [x2] = 0xf8204041,
+        // ldsmin w0, w1, [x2] = 0xb8205041,
+        // ldumax x0, x1, [x2] = 0xf8206041,
+        // lduminb w0, w1, [x2] = 0x38207041,
+        // stumax x1, [x2] = 0xf821605f. Other LSE ops (LDADD etc.)
+        // keep their existing U2 honest trap / SWP lift.
+        if (word >> 24) & 0x3F == 0b111000
+            && (word >> 15) & 1 == 0
+            && (word >> 10) & 0x3 == 0
+            && ((word >> 12) & 0x7) >= 0b100
+        {
+            let size = (word >> 30) & 0x3;
+            let opc = (word >> 12) & 0x7;
+            let rs = ((word >> 16) & 0x1F) as usize;
+            let rn = ((word >> 5) & 0x1F) as usize;
+            let rt = (word & 0x1F) as usize;
+            let nbytes: u64 = 1 << size;
+            let va = if rn == 31 {
+                self.machine.cpu[0].sp
+            } else {
+                self.machine.cpu[0].regs[rn]
+            };
+            if va % nbytes != 0 {
+                return Some(Err(self.alignment_fault(va, Access::Write)));
+            }
+            let pa = match self.translate_data_orch(va, Access::Write) {
+                Ok(pa) => pa,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let off = match self.ram_offset(pa, nbytes) {
+                Ok(off) => off,
+                Err(_) => {
+                    return Some(Err(HaltReason::WasmTrap {
+                        addr: va,
+                        message: "lse min/max outside RAM".to_string(),
+                    }))
+                }
+            };
+            let mask: u64 = if nbytes == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (nbytes * 8)) - 1
+            };
+            let old: u64 = match size {
+                0 => self.machine.ram[off] as u64,
+                1 => u16::from_le_bytes(self.machine.ram[off..off + 2].try_into().unwrap())
+                    as u64,
+                2 => u32::from_le_bytes(self.machine.ram[off..off + 4].try_into().unwrap())
+                    as u64,
+                _ => u64::from_le_bytes(self.machine.ram[off..off + 8].try_into().unwrap()),
+            };
+            let operand: u64 = if rs == 31 {
+                0
+            } else {
+                self.machine.cpu[0].regs[rs] & mask
+            };
+            let sext = |v: u64| -> i64 {
+                let sh = 64 - (nbytes * 8) as u32;
+                ((v << sh) as i64) >> sh
+            };
+            let new: u64 = match opc {
+                0b100 => {
+                    if sext(old) >= sext(operand) {
+                        old
+                    } else {
+                        operand
+                    }
+                }
+                0b101 => {
+                    if sext(old) <= sext(operand) {
+                        old
+                    } else {
+                        operand
+                    }
+                }
+                0b110 => old.max(operand),
+                _ => old.min(operand),
+            } & mask;
+            if is_kernel_text_va(va) {
+                self.invalidate_code_cache();
+            }
+            match size {
+                0 => self.machine.ram[off] = new as u8,
+                1 => self.machine.ram[off..off + 2].copy_from_slice(&(new as u16).to_le_bytes()),
+                2 => self.machine.ram[off..off + 4].copy_from_slice(&(new as u32).to_le_bytes()),
+                _ => self.machine.ram[off..off + 8].copy_from_slice(&new.to_le_bytes()),
+            }
+            if rt != 31 {
+                self.machine.cpu[0].regs[rt] = old;
+            }
+            self.machine.cpu[0].pc = pc.wrapping_add(4);
+            return Some(Ok(()));
         }
 
         // 6c2. Store-release / load-acquire: STLR/LDLR.
@@ -4896,7 +5106,12 @@ fn t768_classify(word: u32) -> usize {
                     } else {
                         (res as u32) as u64
                     };
-                    if rd != 31 {
+                    // T792 group 2: logical-immediate Rd=31 is
+                    // SP/WSP for AND/ORR/EOR (MOV SP, #imm is ORR
+                    // SP, XZR, #imm); ANDS Rd=31 stays XZR (arm 6).
+                    if rd == 31 {
+                        self.machine.cpu[0].sp = res;
+                    } else {
                         self.machine.cpu[0].regs[rd] = res;
                     }
                     self.machine.cpu[0].pc = pc.wrapping_add(4);
@@ -5361,6 +5576,12 @@ fn t768_classify(word: u32) -> usize {
             && word != 0xD503_207F
             && word != 0xD503_205F
         {
+            // T792 group 3: CLREX (0xD5033x5F, imm4 in bits[11:8])
+            // clears the exclusive monitor; other HINT/barrier
+            // words in this arm are plain NOPs.
+            if word & !0xF00 == 0xD503_305F {
+                self.exclusive = None;
+            }
             self.machine.cpu[0].pc = pc.wrapping_add(4);
             return Some(Ok(()));
         }
@@ -5651,12 +5872,9 @@ fn t768_classify(word: u32) -> usize {
             };
             let rn = ((word >> 5) & 0x1F) as usize;
             let rd = (word & 0x1F) as usize;
+            // T792 group c: DUP (general) Rn=31 is XZR/WZR, not SP.
             let src = if rn == 31 {
-                if elem_bits == 64 {
-                    self.machine.cpu[0].sp
-                } else {
-                    0 // Wn == 31 is WZR
-                }
+                0
             } else if elem_bits == 64 {
                 self.machine.cpu[0].regs[rn]
             } else {
@@ -5954,6 +6172,8 @@ fn t768_classify(word: u32) -> usize {
         };
         let source_pc = cpu.pc;
         let vector_pc = (cpu.sysregs.vbar_el1 & !0x7FF).wrapping_add(vector_offset);
+        // T792 group 3: exception entry clears the exclusive monitor.
+        self.exclusive = None;
         let cpu = &mut self.machine.cpu[0];
 
         cpu.sysregs.elr_el1 = source_pc;
@@ -6039,6 +6259,8 @@ fn t768_classify(word: u32) -> usize {
         let is_write = matches!(access, Access::Write);
         let esr = Self::compute_data_abort_esr(is_el1, is_write, df.dfsc());
 
+        // T792 group 3: exception entry clears the exclusive monitor.
+        self.exclusive = None;
         let cpu = &mut self.machine.cpu[0];
         cpu.sysregs.elr_el1 = faulting_pc;
         cpu.sysregs.far_el1 = faulting_va;
@@ -6110,6 +6332,8 @@ fn t768_classify(word: u32) -> usize {
         let vector_pc = (cpu.sysregs.vbar_el1 & !0x7FF).wrapping_add(vector_offset);
 
         let esr = Self::compute_prefetch_abort_esr(is_el1, df.dfsc());
+        // T792 group 3: exception entry clears the exclusive monitor.
+        self.exclusive = None;
         let cpu = &mut self.machine.cpu[0];
         cpu.sysregs.elr_el1 = faulting_pc;
         cpu.sysregs.far_el1 = faulting_pc;
@@ -6178,6 +6402,8 @@ fn t768_classify(word: u32) -> usize {
         let vector_pc = (cpu.sysregs.vbar_el1 & !0x7FF).wrapping_add(vector_offset);
 
         let esr = Self::compute_svc_esr(imm);
+        // T792 group 3: exception entry clears the exclusive monitor.
+        self.exclusive = None;
         let cpu = &mut self.machine.cpu[0];
         cpu.sysregs.elr_el1 = faulting_pc.wrapping_add(4);
         cpu.sysregs.esr_el1 = esr;
@@ -6244,6 +6470,8 @@ fn t768_classify(word: u32) -> usize {
 
         let esr = Self::compute_brk_esr(imm);
 
+        // T792 group 3: exception entry clears the exclusive monitor.
+        self.exclusive = None;
         let cpu = &mut self.machine.cpu[0];
         cpu.sysregs.elr_el1 = faulting_pc;
         // Note: FAR_EL1 is UNTOUCHED on BRK debug exceptions per ARM ARM and QEMU.
@@ -18861,15 +19089,15 @@ mod tests {
 
     #[test]
     fn t792_d_fmadd_family_signs() {
-        // d1=2, d2=3, d3=10: FMADD=16, FMSUB=10-6=4,
-        // FNMADD=-6+10=4, FNMSUB=-10-6=-16.
+        // d1=2, d2=3, d3=10: FMADD=6+10=16, FMSUB=10-6=4,
+        // FNMADD=-(6+10)=-16, FNMSUB=6-10=-4.
         let pc = RAM_BASE + 0x1000;
         let sp = RAM_BASE + 0x2000;
         for (word, want) in [
             (0x1f42_0c20u32, 16.0f64),  // fmadd d0, d1, d2, d3
             (0x1f42_8c20, 4.0),         // fmsub d0, d1, d2, d3
-            (0x1f62_0c20, 4.0),         // fnmadd d0, d1, d2, d3
-            (0x1f62_8c20, -16.0),       // fnmsub d0, d1, d2, d3
+            (0x1f62_0c20, -16.0),       // fnmadd d0, d1, d2, d3
+            (0x1f62_8c20, -4.0),        // fnmsub d0, d1, d2, d3
         ] {
             let mut o = sp_test_orchestrator(pc, sp, word);
             o.machine_mut().cpu[0].qregs[1] = [(2.0f64).to_bits(), 0];
