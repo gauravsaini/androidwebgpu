@@ -311,13 +311,14 @@ impl SysRegs {
             SysReg::CntkctlEl1 => self.cntkctl_el1,
             SysReg::TpidrEl2 => self.tpidr_el2,
             // CNTP_TVAL_EL0 / CNTV_TVAL_EL0 are honest aliases of CVAL:
-            // read = low 32 bits of (compare − counter).
+            // read = SIGN-EXTENDED low 32 bits of (compare - counter)
+            // (T792 group 5: TVAL is a signed 32-bit value).
             SysReg::CntpTvalEl0 => {
-                self.cntp_cval_el0.wrapping_sub(self.cntpct_el0) as u32 as u64
+                self.cntp_cval_el0.wrapping_sub(self.cntpct_el0) as u32 as i32 as i64 as u64
             }
             SysReg::CntvTvalEl0 => {
                 let vct = self.cntpct_el0.wrapping_sub(self.cntvoff_el2);
-                self.cntv_cval_el0.wrapping_sub(vct) as u32 as u64
+                self.cntv_cval_el0.wrapping_sub(vct) as u32 as i32 as i64 as u64
             }
             // P3 slice E (FP/SIMD).
             SysReg::Fpcr => self.fpcr,
@@ -475,14 +476,17 @@ impl SysRegs {
             SysReg::CntkctlEl1 => self.cntkctl_el1 = val,
             SysReg::TpidrEl2 => self.tpidr_el2 = val,
             // TVAL is an alias view of CVAL: writing TVAL sets
-            // CVAL = counter + value[31:0] (the architectural definition).
+            // CVAL = counter + SignExtend(value[31:0]) (T792 group
+            // 5: zero-extension turned a -1 write into a
+            // ~4.29e9-tick stall instead of firing immediately).
             SysReg::CntpTvalEl0 => {
-                self.cntp_cval_el0 =
-                    self.cntpct_el0.wrapping_add(val & 0xffff_ffff)
+                self.cntp_cval_el0 = self
+                    .cntpct_el0
+                    .wrapping_add(val as u32 as i32 as i64 as u64)
             }
             SysReg::CntvTvalEl0 => {
                 let vct = self.cntpct_el0.wrapping_sub(self.cntvoff_el2);
-                self.cntv_cval_el0 = vct.wrapping_add(val & 0xffff_ffff)
+                self.cntv_cval_el0 = vct.wrapping_add(val as u32 as i32 as i64 as u64)
             }
             // P3 slice E (FP/SIMD).
             SysReg::Fpcr => self.fpcr = val,
@@ -915,10 +919,11 @@ mod tests {
         assert_eq!(s.load(SysReg::CntpTvalEl0), 62_500_000);
         s.cntpct_el0 = 1_500_000; // counter advances: TVAL shrinks.
         assert_eq!(s.load(SysReg::CntpTvalEl0), 62_000_000);
-        // Wrapped case: CVAL below counter reads as 32-bit wrap.
+        // Wrapped case: CVAL below counter reads sign-extended
+        // (T792): 100 - 200 = -100.
         s.store(SysReg::CntpCvalEl0, 100);
         s.cntpct_el0 = 200;
-        assert_eq!(s.load(SysReg::CntpTvalEl0), 0xffff_ffff - 99);
+        assert_eq!(s.load(SysReg::CntpTvalEl0), (-100i64) as u64);
         // Virtual TVAL subtracts the offset from the counter first.
         s.cntvoff_el2 = 50;
         s.cntpct_el0 = 1_000;

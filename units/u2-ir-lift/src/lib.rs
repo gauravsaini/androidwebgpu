@@ -1094,6 +1094,15 @@ fn lift_data_proc(word: u32) -> Vec<IrOp> {
         let rn = ((word >> 5) & 0x1F) as u8;
         let rd = (word & 0x1F) as u8;
         if let Some(imm) = decode_bitmasks(n, imms, immr, sf) {
+            // T792 group 2: AND/ORR/EOR immediate with Rd=31 writes
+            // SP, which the IR cannot express (dst=31 drops as XZR).
+            // Trap honestly instead of silently dropping MOV SP,#imm;
+            // the orchestrator fast path executes these words, so
+            // this only fires if a word reaches the lifter directly.
+            // ANDS (opc=11) Rd=31 is XZR and lifts normally.
+            if rd == 31 && opc != 0b11 {
+                return trap(R_DP_UNSUPPORTED);
+            }
             let is_32 = !sf;
             return match opc {
                 0b00 | 0b11 => vec![
