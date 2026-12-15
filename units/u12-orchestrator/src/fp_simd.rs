@@ -221,6 +221,33 @@ impl Orchestrator {
         }
     }
 
+    /// Data-processing GP read: r31 is XZR (T792 group c). Only
+    /// load/store base/writeback addressing names SP; FP/SIMD
+    /// data-processing (FMOV, INS, UMOV, FCVT dest, SCVTF source)
+    /// and register-offset index Rm name XZR.
+    #[inline]
+    fn read_gp_xzr(&self, r: usize, is64: bool) -> u64 {
+        if r == 31 {
+            0
+        } else if is64 {
+            self.machine.cpu[0].regs[r]
+        } else {
+            self.machine.cpu[0].regs[r] as u32 as u64
+        }
+    }
+
+    /// Data-processing GP write: r31 is XZR, write dropped (T792 c).
+    #[inline]
+    fn write_gp_xzr(&mut self, r: usize, v: u64, is64: bool) {
+        if r != 31 {
+            if is64 {
+                self.machine.cpu[0].regs[r] = v;
+            } else {
+                self.machine.cpu[0].regs[r] = v as u32 as u64;
+            }
+        }
+    }
+
     #[inline]
     fn advance_pc(&mut self, pc: u64) {
         self.machine.cpu[0].pc = pc.wrapping_add(4);
@@ -965,7 +992,7 @@ impl Orchestrator {
                     (true, false) => t as u32 as u64,
                 }
             };
-            self.write_gp(rd, val, sf);
+            self.write_gp_xzr(rd, val, sf);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1181,7 +1208,7 @@ impl Orchestrator {
                 (true, false, true) => f32::from_bits(fbits as u32) as u64,
                 (true, false, false) => f32::from_bits(fbits as u32) as u32 as u64,
             };
-            self.write_gp(rd, val, sf);
+            self.write_gp_xzr(rd, val, sf);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1219,7 +1246,7 @@ impl Orchestrator {
                     (true, false) => r as u32 as u64,
                 }
             };
-            self.write_gp(rd, val, sf);
+            self.write_gp_xzr(rd, val, sf);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1271,7 +1298,7 @@ impl Orchestrator {
                     (true, false) => r as u32 as u64,
                 }
             };
-            self.write_gp(rd, val, sf);
+            self.write_gp_xzr(rd, val, sf);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1281,7 +1308,7 @@ impl Orchestrator {
 
         // SCVTF / UCVTF: op3==2/3, b11_10==0, sub6==0x00.
         if b11_10 == 0 && sub6 == 0x00 && (op3 == 2 || op3 == 3) {
-            let src = self.read_gp(rn, sf);
+            let src = self.read_gp_xzr(rn, sf);
             let bits: u64 = if op3 == 2 {
                 // SCVTF (signed).
                 if is_d {
@@ -1335,10 +1362,10 @@ impl Orchestrator {
             if op3 == 6 {
                 // FP -> GP.
                 let v = self.machine.cpu[0].qregs[rn][0];
-                self.write_gp(rd, if is_d { v } else { v as u32 as u64 }, is_d);
+                self.write_gp_xzr(rd, if is_d { v } else { v as u32 as u64 }, is_d);
             } else {
                 // GP -> FP.
-                let v = self.read_gp(rn, is_d);
+                let v = self.read_gp_xzr(rn, is_d);
                 self.set_q64(rd, v);
             }
             self.advance_pc(pc);
@@ -1501,25 +1528,30 @@ impl Orchestrator {
             let a = f64::from_bits(self.machine.cpu[0].qregs[rn][0]);
             let b = f64::from_bits(self.machine.cpu[0].qregs[rm][0]);
             let c = f64::from_bits(self.machine.cpu[0].qregs[ra][0]);
-            let sa = if o1 { -a } else { a };
-            let sc = if o3 { -c } else { c };
+            // ARM (T792 group d; old code negated a on o1 and c
+            // on o3, inverting three of four): FMADD (o1,o3)=
+            // (0,0): a*b+c; FMSUB (0,1): c-a*b; FNMADD (1,0):
+            // -a*b-c; FNMSUB (1,1): a*b-c. So the product is
+            // negated iff o1!=o3 and the addend iff o1.
+            let sa = if o1 != o3 { -a } else { a };
+            let sc = if o1 { -c } else { c };
             self.set_q64(rd, sa.mul_add(b, sc).to_bits());
         } else {
             let a = f32::from_bits(self.machine.cpu[0].qregs[rn][0] as u32);
             let b = f32::from_bits(self.machine.cpu[0].qregs[rm][0] as u32);
             let c = f32::from_bits(self.machine.cpu[0].qregs[ra][0] as u32);
-            let sa = if o1 { -a } else { a };
-            let sc = if o3 { -c } else { c };
+            let sa = if o1 != o3 { -a } else { a };
+            let sc = if o1 { -c } else { c };
             self.set_q64(rd, sa.mul_add(b, sc).to_bits() as u64);
         }
         self.advance_pc(pc);
         Some(Ok(()))
     }
 
-    // Scalar by-element FMUL (T782 Step 1c build #4): top byte 0x5F
-    // (U==0). The scalar-shift class shares 0x5F/0x7F and declines
-    // here (SHL-scalar stays a trap). Only FMUL (opcode 9) is
-    // implemented; FMLA/FMLS (opcodes 1/5) decline. CORRECTED
+    // Scalar by-element FMUL/FMLA/FMLS (T782 Step 1c build #4;
+    // FMLA/FMLS added T792 group g, fused via mul_add): top byte
+    // 0x5F (U==0), opcodes 9/1/5. The scalar-shift class shares
+    // 0x5F/0x7F and declines here (SHL-scalar stays a trap). CORRECTED
     // 2026-12-01: the element size is bits[23:22] (2=S, 3=D) — Q
     // is always 1 in this class, not the size bit. The indexed
     // source register Rm is 5 bits: M (bit20) is the high bit
@@ -1536,7 +1568,7 @@ impl Orchestrator {
         let b21 = (word >> 21) & 1 == 1;
         let opcode = (word >> 12) & 0xF;
         let b10 = (word >> 10) & 1 == 1;
-        if u || b10 || opcode != 9 {
+        if u || b10 || (opcode != 9 && opcode != 1 && opcode != 5) {
             return None;
         }
         let is_d = match size {
@@ -1558,10 +1590,24 @@ impl Orchestrator {
         let b = lane(self.q128(rm), esz, idx);
         if is_d {
             let a = f64::from_bits(self.machine.cpu[0].qregs[rn][0]);
-            self.set_q64(rd, (a * f64::from_bits(b)).to_bits());
+            let y = f64::from_bits(b);
+            let old = f64::from_bits(self.machine.cpu[0].qregs[rd][0]);
+            let out = match opcode {
+                9 => a * y,
+                1 => a.mul_add(y, old),
+                _ => (-a).mul_add(y, old),
+            };
+            self.set_q64(rd, out.to_bits());
         } else {
             let a = f32::from_bits(self.machine.cpu[0].qregs[rn][0] as u32);
-            self.set_q64(rd, (a * f32::from_bits(b as u32)).to_bits() as u64);
+            let y = f32::from_bits(b as u32);
+            let old = f32::from_bits(self.machine.cpu[0].qregs[rd][0] as u32);
+            let out = match opcode {
+                9 => a * y,
+                1 => a.mul_add(y, old),
+                _ => (-a).mul_add(y, old),
+            };
+            self.set_q64(rd, out.to_bits() as u64);
         }
         self.advance_pc(pc);
         Some(Ok(()))
@@ -1700,10 +1746,11 @@ impl Orchestrator {
             return None;
         }
         // op: 0=FMUL, 1=FMLA, 2=MUL, 3=MLA, 4=UMLAL, 5=UMULL,
-        // 6=SQDMULH, 7=SQRDMULH.
+        // 6=SQDMULH, 7=SQRDMULH, 8=FMLS (T792 group g).
         let op = match (u, opcode) {
             (false, 9) => 0u8,  // FMUL
             (false, 1) => 1,   // FMLA
+            (false, 5) => 8,   // FMLS
             (false, 8) => 2,   // MUL
             (true, 0) => 3,    // MLA
             (true, 2) => 4,    // UMLAL
@@ -1712,7 +1759,7 @@ impl Orchestrator {
             (false, 13) => 7,  // SQRDMULH
             _ => return None,
         };
-        let is_fp = op <= 1;
+        let is_fp = op <= 1 || op == 8;
         let is_long = op == 4 || op == 5;
         // Element size + index + Rm. Long ops: size 2 only.
         // H (size 1): Rm is bits[19:16], idx=(H<<2)|(L<<1)|M.
@@ -1771,13 +1818,21 @@ impl Orchestrator {
                     let x = f64::from_bits(lane(a, 64, i));
                     let y = f64::from_bits(b);
                     let o = f64::from_bits(lane(old, 64, i));
-                    let out = if op == 0 { x * y } else { o + x * y };
+                    let out = match op {
+                        0 => x * y,
+                        1 => x.mul_add(y, o), // FMLA fused (T792 g)
+                        _ => (-x).mul_add(y, o), // FMLS fused
+                    };
                     res = set_lane(res, 64, i, out.to_bits());
                 } else {
                     let x = f32::from_bits(lane(a, 32, i) as u32);
                     let y = f32::from_bits(b as u32);
                     let o = f32::from_bits(lane(old, 32, i) as u32);
-                    let out = if op == 0 { x * y } else { o + x * y };
+                    let out = match op {
+                        0 => x * y,
+                        1 => x.mul_add(y, o), // FMLA fused (T792 g)
+                        _ => (-x).mul_add(y, o), // FMLS fused
+                    };
                     res = set_lane(res, 32, i, out.to_bits() as u64);
                 }
             } else {
@@ -1930,7 +1985,7 @@ impl Orchestrator {
                 return None;
             }
             let val = lane(self.q128(rn), esz, idx);
-            self.write_gp(rd, val, q);
+            self.write_gp_xzr(rd, val, q);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -1958,7 +2013,7 @@ impl Orchestrator {
                 (32, true) => (raw as u32 as i32) as i64 as u64,
                 _ => return None,
             };
-            self.write_gp(rd, val, q);
+            self.write_gp_xzr(rd, val, q);
             self.advance_pc(pc);
             return Some(Ok(()));
         }
@@ -3432,13 +3487,13 @@ impl Orchestrator {
 
         // SADDW / SADDW2 (T782 Step 1c build #13, build7-queue
         // 07-cmge-saddl.md): U=0, bit21=1, opc5=0x02, bit10=0.
-        // Signed saturating add wide: the destination is ALWAYS
+        // Signed add wide: the destination is ALWAYS
         // the full 128-bit Vd (set_q128); Vn is wide (wesz lanes)
         // and the narrow source is the LOW half (Q=0, SADDW) or
         // HIGH half (Q=1, SADDW2) of Vm at the narrow esize,
-        // sign-extended and added with saturation at the wide
-        // width. The signed twin of the UADDW/UADDW2 arm below
-        // (which wraps; SADDW saturates per the ARM ARM).
+        // sign-extended and added WRAPPING at the wide width
+        // (T792 group f: ARM SADDW does not saturate; the old
+        // saturating helper is only a no-op for SADDL).
         // size 0/1/2 = narrow 8/16/32; size==3 has no valid
         // form. Sweep word: 0x4ea01021 (saddw2 v1.2d, v1.2d,
         // v0.4s, libandroid_runtime SkRegion translate).
@@ -3454,13 +3509,13 @@ impl Orchestrator {
             let vn = self.q128(rn);
             let vm = self.q128(rm);
             let half: u128 = if q { vm >> 64 } else { vm & 0xFFFF_FFFF_FFFF_FFFF };
+            let dmask2: u64 = if wesz == 64 { u64::MAX } else { (1u64 << wesz) - 1 };
             let mut res: u128 = 0;
             for i in 0..nlanes {
-                let out = sat_add_wide(
-                    sext(lane(vn, wesz, i), wesz),
-                    sext(lane(half, nesz, i), nesz),
-                    wesz,
-                );
+                let out = (sext(lane(vn, wesz, i), wesz) as i128
+                    + sext(lane(half, nesz, i), nesz) as i128)
+                    as u64
+                    & dmask2;
                 res = set_lane(res, wesz, i, out);
             }
             self.set_q128(rd, res);
@@ -4142,8 +4197,8 @@ impl Orchestrator {
 
         // SSUBW / USUBW (T782 B17): opc5==0x06, b21=1, b10==0 —
         // the subtract twins of SADDW/UADDW: Rd = widen(Vn) -
-        // widen(Vm-half). SSUBW (U=0) saturates to the signed
-        // wesz range (i128 clamp); USUBW (U=1) wraps.
+        // widen(Vm-half). Both WRAP at the wide width (T792
+        // group f: ARM SSUBW does not saturate).
         if b21 == 1 && opc5 == 0x06 && b10 == 0 {
             let nesz = match size {
                 0 => 8u32,
@@ -4162,11 +4217,10 @@ impl Orchestrator {
                 let out: u64 = if u == 1 {
                     lane(vn, wesz, i).wrapping_sub(lane(half, nesz, i)) & dmask2
                 } else {
-                    let d = sext(lane(vn, wesz, i), wesz) as i128
-                        - sext(lane(half, nesz, i), nesz) as i128;
-                    let lo = -(1i128 << (wesz - 1));
-                    let hi = (1i128 << (wesz - 1)) - 1;
-                    (d.clamp(lo, hi) as u64) & dmask2
+                    (sext(lane(vn, wesz, i), wesz) as i128
+                        - sext(lane(half, nesz, i), nesz) as i128)
+                        as u64
+                        & dmask2
                 };
                 res = set_lane(res, wesz, i, out);
             }
@@ -4288,9 +4342,9 @@ impl Orchestrator {
                                 // FMIN: propagate a canonical NaN.
                                 if x.is_nan() || y.is_nan() { f64::NAN } else { x.min(y) }
                             }
-                            10 => f64::from_bits(lane(old, 64, i)) + x * y, // FMLA
-                            11 => f64::from_bits(lane(old, 64, i)) - x * y, // FMLS
-                            12 => 2.0 - x * y, // FRECPS
+                            10 => x.mul_add(y, f64::from_bits(lane(old, 64, i))), // FMLA fused (T792 g)
+                            11 => (-x).mul_add(y, f64::from_bits(lane(old, 64, i))), // FMLS fused
+                            12 => (-x).mul_add(y, 2.0), // FRECPS fused
                             _ => unreachable!(),
                         };
                         res = set_lane(res, 64, i, out.to_bits());
@@ -4313,9 +4367,9 @@ impl Orchestrator {
                                 // FMIN: propagate a canonical NaN.
                                 if x.is_nan() || y.is_nan() { f32::NAN } else { x.min(y) }
                             }
-                            10 => f32::from_bits(lane(old, 32, i) as u32) + x * y, // FMLA
-                            11 => f32::from_bits(lane(old, 32, i) as u32) - x * y, // FMLS
-                            12 => 2.0 - x * y, // FRECPS
+                            10 => x.mul_add(y, f32::from_bits(lane(old, 32, i) as u32)), // FMLA fused (T792 g)
+                            11 => (-x).mul_add(y, f32::from_bits(lane(old, 32, i) as u32)), // FMLS fused
+                            12 => (-x).mul_add(y, 2.0), // FRECPS fused
                             _ => unreachable!(),
                         };
                         res = set_lane(res, 32, i, out.to_bits() as u64);
@@ -4710,7 +4764,7 @@ impl Orchestrator {
         // this arm fills the documented 64-bit gap. esz==64 with
         // Q==0 (.1d) has no valid form (the assembler rejects it)
         // and declines. Wd (32-bit) sources zero-extend via read_gp;
-        // Xd takes the full 64 bits (SP for Rn==31). Sweep words
+        // Xd takes the full 64 bits (XZR for Rn==31, T792). Sweep words
         // 0x0e040d00 (dup v0.2s, w8) etc. (linker64, 25 sites).
         if u == 0 && b21 == 0 && opc5 == 0x01 && b10 == 1 && !q {
             let imm5 = (word >> 16) & 0x1F;
@@ -4721,7 +4775,7 @@ impl Orchestrator {
             if idx != 0 || esz == 64 {
                 return None;
             }
-            let val = self.read_gp(rn, false) & ((1u64 << esz) - 1);
+            let val = self.read_gp_xzr(rn, false) & ((1u64 << esz) - 1);
             let nlanes = datasize / esz as usize;
             let mut res: u128 = 0;
             for i in 0..nlanes {
@@ -4739,8 +4793,8 @@ impl Orchestrator {
         // the bits above it the element index; an index past the
         // datasize declines. The vector-logic arm needs bit21==1,
         // so it does not collide; INS (element) is U=1. Wd sources
-        // zero-extend via read_gp; Xd takes the full 64 bits (SP
-        // for Rn==31). Sweep words 0x4e181d82 (mov v2.d[1], x12)
+        // zero-extend via read_gp; Xd takes the full 64 bits (XZR
+        // for Rn==31, T792). Sweep words 0x4e181d82 (mov v2.d[1], x12)
         // etc. (linker64, 60 sites).
         if u == 0 && b21 == 0 && opc5 == 0x03 && b10 == 1 {
             let imm5 = (word >> 16) & 0x1F;
@@ -4751,7 +4805,7 @@ impl Orchestrator {
             if idx >= datasize / esz as usize {
                 return None;
             }
-            let val = self.read_gp(rn, esz == 64);
+            let val = self.read_gp_xzr(rn, esz == 64);
             let mut res = self.q128(rd) & dmask;
             res = set_lane(res, esz, idx, val);
             if q {
@@ -5031,10 +5085,10 @@ impl Orchestrator {
 
         // SRI (T782 Step 1c build #13, build7-queue 06-sri.md):
         // U=1, opc5==0x08, b10==1. Shift right and insert: per
-        // lane, the result is (Vn >> shift) with the low `shift`
-        // bits taken from the OLD destination lane — the top
-        // (esize - shift) bits come from the shifted source, the
-        // low `shift` bits are preserved from Vd. shift =
+        // lane, the TOP `shift` bits are preserved from the OLD
+        // destination lane and the low (esize - shift) bits are
+        // (Vn >> shift) (T792 group e: the mask was inverted,
+        // preserving the low bits instead). shift =
         // 2*esize - imm (same imm decode as USHR), valid 1..=esize;
         // shift == esize leaves the lane unchanged (the shifted
         // source contributes nothing and the preserved mask is
@@ -5053,10 +5107,11 @@ impl Orchestrator {
             let src = self.q128(rn) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
             let dst = self.q128(rd) & if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFF };
             let lmask: u64 = if esz == 64 { u64::MAX } else { (1u64 << esz) - 1 };
+            // Keep the top `shift` bits of old Vd.
             let keep: u64 = if shift == 64 {
                 u64::MAX
             } else {
-                (1u64 << shift) - 1
+                lmask & (!0u64 << (esz - shift))
             };
             let mut res: u128 = 0;
             for i in 0..nlanes {
@@ -5990,9 +6045,11 @@ impl Orchestrator {
     // AdvSIMD scalar copy class (bits[28:24]==11110), Q=1, bit21=1,
     // Rm==0b00001, opc5==0x17, bit10==0, size==2 (S) / 3 (D)
     // (bit23==1 is part of the opcode; bit22 selects S/D). Converts
-    // the integer in Vn to FP in Vd: U=0 is FCVTZS (signed source),
-    // U=1 is FCVTZU (unsigned source). (The vector twin is the
-    // UCVTF/SCVTF-vector arm in fp_simd_3reg.) Sweep words:
+    // the FP value in Vn to an integer in Vd, truncating toward
+    // zero and saturating (T792 group b: this arm previously
+    // executed the reverse int->FP op, which is SCVTF/UCVTF at
+    // opc5==0x1B in fp_scalar_cvt): U=0 is FCVTZS (signed dest),
+    // U=1 is FCVTZU (unsigned dest). Sweep words:
     // 0x5ea1b801 (fcvtzs s1, s0), 0x5ee1b801 (fcvtzs d1, d0),
     // 0x7ea1b801 (fcvtzu s1, s0).
     // ------------------------------------------------------------------
@@ -6010,16 +6067,22 @@ impl Orchestrator {
         let rn = ((word >> 5) & 0x1F) as usize;
         let rd = (word & 0x1F) as usize;
         let v = self.q128(rn);
+        // Rust float->int `as` truncates toward zero, saturates,
+        // and maps NaN to 0, matching ARM FCVTZS/FCVTZU.
         let bits: u64 = if size == 3 {
+            let f = f64::from_bits(v as u64);
             if u == 1 {
-                ((v as u64) as f64).to_bits()
+                f as u64
             } else {
-                ((v as u64 as i64) as f64).to_bits()
+                f as i64 as u64
             }
-        } else if u == 1 {
-            ((v as u32) as f32).to_bits() as u64
         } else {
-            ((v as u32 as i32) as f32).to_bits() as u64
+            let f = f32::from_bits(v as u32);
+            if u == 1 {
+                f as u32 as u64
+            } else {
+                f as i32 as u32 as u64
+            }
         };
         self.set_q64(rd, bits);
         self.advance_pc(pc);
@@ -6181,17 +6244,21 @@ impl Orchestrator {
         let rn = ((word >> 5) & 0x1F) as usize;
         let rt = (word & 0x1F) as usize;
         let base = self.read_gp(rn, true);
-        // bit24==1,bit23==0: unsigned offset. bit24==1,bit23==1: pre-index.
-        // bit24==0,bit23==1: post-index. bit24==0,bit23==0 is invalid.
+        // Index modes (bits[24:23]): 0b10 signed offset, 0b11
+        // pre-index, 0b01 post-index, 0b00 non-temporal. imm7 is
+        // ALWAYS sign-extended (T792 group a: the signed-offset
+        // mode previously added the unsigned imm7, corrupting
+        // every negative-offset LDP/STP, e.g. [x29, #-224]).
         let (addr, wb) = if bit24 == 1 && bit23 == 0 {
-            (base.wrapping_add((imm7 as u64).wrapping_mul(8)), None)
+            (base.wrapping_add((imm7_sext as u64).wrapping_mul(8)), None)
         } else if bit24 == 1 && bit23 == 1 {
             let a = base.wrapping_add((imm7_sext as u64).wrapping_mul(8));
             (a, Some(a))
         } else if bit24 == 0 && bit23 == 1 {
             (base, Some(base.wrapping_add((imm7_sext as u64).wrapping_mul(8))))
         } else {
-            return None;
+            // Non-temporal (LDNP/STNP D): signed offset, no wb.
+            (base.wrapping_add((imm7_sext as u64).wrapping_mul(8)), None)
         };
         if is_load {
             // Load both halves before writing either register, so a fault
@@ -6252,8 +6319,9 @@ impl Orchestrator {
         let rn = ((word >> 5) & 0x1F) as usize;
         let rt = (word & 0x1F) as usize;
         let base = self.read_gp(rn, true);
+        // Signed-offset mode sign-extends imm7 (T792 group a).
         let (addr, wb) = if bit24 == 1 && bit23 == 0 {
-            (base.wrapping_add((imm7 as u64).wrapping_mul(4)), None)
+            (base.wrapping_add((imm7_sext as u64).wrapping_mul(4)), None)
         } else if bit24 == 1 && bit23 == 1 {
             let a = base.wrapping_add((imm7_sext as u64).wrapping_mul(4));
             (a, Some(a))
@@ -6399,12 +6467,12 @@ impl Orchestrator {
             let option = (word >> 13) & 0x7;
             let s = (word >> 12) & 1 == 1;
             let idx = match option {
-                0b011 => self.read_gp(rm, true), // LSL: 64-bit index.
-                0b010 => self.read_gp(rm, false), // UXTX: 32-bit index.
+                0b011 => self.read_gp_xzr(rm, true), // LSL: 64-bit index, Rm=31 is XZR.
+                0b010 => self.read_gp_xzr(rm, false), // UXTX: 32-bit index.
                 // T782 Step 1b: SXTW sign-extends Wm; SXTX is a 64-bit
                 // index (same as LSL with S applied below).
-                0b110 => ((self.read_gp(rm, false) as u32 as i32) as i64) as u64,
-                0b111 => self.read_gp(rm, true),
+                0b110 => ((self.read_gp_xzr(rm, false) as u32 as i32) as i64) as u64,
+                0b111 => self.read_gp_xzr(rm, true),
                 _ => return None,
             };
             let shift = if s { nbytes.trailing_zeros() } else { 0 };
