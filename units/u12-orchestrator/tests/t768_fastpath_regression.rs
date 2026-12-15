@@ -423,10 +423,10 @@ fn t768_ld_st_reg_offset() {
     orch.machine.cpu[0].regs[0] = DATA;
     orch.machine.cpu[0].regs[1] = 8;
     write_mem(&mut orch, DATA + 8, &0xFFFF_8000u32.to_le_bytes());
-    step1(&mut orch, 0xB8A1_6008); // LDRSW x8, [x0, x1]
+    step1(&mut orch, 0xB8A1_6808); // LDRSW x8, [x0, x1] (T792: was 0xB8A1_6008, bits[11:10]=00; assembler-verified b8a16808)
     assert_eq!(orch.machine.cpu[0].regs[8], 0xFFFF_FFFF_FFFF_8000);
     let mut orch = fresh();
-    step1(&mut orch, 0xF8A0_6000); // PRFM [x0, x0] (register, no-op)
+    step1(&mut orch, 0xF8A0_6800); // PRFM [x0, x0] (register, no-op; T792 assembler-verified f8a06800)
     assert_eq!(orch.machine.cpu[0].pc, PC0 + 4);
 }
 

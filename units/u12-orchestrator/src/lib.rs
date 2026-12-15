@@ -18287,7 +18287,7 @@ mod tests {
         t781b_step(&mut o);
         assert_eq!(o.machine().cpu[0].regs[17], 0x1111_1111_1111_1111);
         assert_eq!(o.machine().cpu[0].regs[16], 0x2222_2222_2222_2222);
-        assert_eq!(o.exclusive, None); // cleared on exception entry (T792)
+        assert_eq!(o.exclusive, Some((0x400FF8, 16)));
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
         assert_eq!(o.machine().cpu[0].pc, 0x1004);
     }
@@ -18402,7 +18402,7 @@ mod tests {
         assert_eq!(o.machine().cpu[0].sysregs.far_el1, 0x400FFC);
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x200FF8), 0x1111_1111_1111_1111);
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x300000), 0x2222_2222_2222_2222);
-        assert_eq!(o.exclusive, Some((0x400FF8, 16)));
+        assert_eq!(o.exclusive, None); // cleared on exception entry (T792 group 3)
         assert_eq!(b6_read_pa(&o, RAM_BASE + 0x201000), 0xDEAD_BEEF_DEAD_BEEF);
     }
 
